@@ -395,3 +395,105 @@ func TestSaveLocalAttachmentBytes(t *testing.T) {
 		t.Fatalf("expected ELF rejection")
 	}
 }
+
+func TestReadSafeLocalAttachmentCredentialDenylistAndSameRootSymlink(t *testing.T) {
+	curiaHome := t.TempDir()
+	attDir := filepath.Join(curiaHome, "attachments")
+	if err := os.MkdirAll(attDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create sensitive files inside curiaHome (same AllowedRoot!) and hidden dirs.
+	sensitiveFiles := []string{
+		filepath.Join(curiaHome, "daemon.token"),
+		filepath.Join(curiaHome, "bridge.token"),
+		filepath.Join(curiaHome, "credentials.json"),
+		filepath.Join(curiaHome, "secrets.json"),
+		filepath.Join(curiaHome, "GEMINI.md"),
+		filepath.Join(curiaHome, ".env"),
+		filepath.Join(curiaHome, ".env.production"),
+		filepath.Join(curiaHome, ".netrc"),
+		filepath.Join(curiaHome, ".npmrc"),
+		filepath.Join(curiaHome, "server.pem"),
+		filepath.Join(curiaHome, "private.key"),
+		filepath.Join(curiaHome, ".aws", "credentials"),
+		filepath.Join(curiaHome, ".gnupg", "trust.txt"),
+		filepath.Join(curiaHome, ".ssh", "config.txt"),
+	}
+	for _, p := range sensitiveFiles {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("top-secret-content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// 1. Direct read rejected in BOTH AllowedRoots and non-AllowedRoots modes.
+		if _, _, _, _, err := ReadSafeLocalAttachment(p, AttachmentSyncOptions{
+			AllowNonImage: true,
+			AllowedRoots:  []string{curiaHome},
+		}); err == nil {
+			t.Fatalf("expected AllowedRoots read of sensitive file %s to be rejected", p)
+		}
+		if _, _, _, _, err := ReadSafeLocalAttachment(p, AttachmentSyncOptions{
+			AllowNonImage: true,
+		}); err == nil {
+			t.Fatalf("expected direct read of sensitive file %s to be rejected", p)
+		}
+	}
+
+	// 2. Same-root symlink attack: `<curiaHome>/attachments/leak.txt -> ../daemon.token` (and GEMINI.md, secrets.json, .env.production, server.pem).
+	sameRootLinks := []struct {
+		linkName string
+		target   string
+	}{
+		{"leak-token.txt", filepath.Join("..", "daemon.token")},
+		{"leak-gemini.md", filepath.Join("..", "GEMINI.md")},
+		{"leak-secrets.json", filepath.Join("..", "secrets.json")},
+		{"leak-env.txt", filepath.Join("..", ".env.production")},
+		{"leak-pem.txt", filepath.Join("..", "server.pem")},
+		{"leak-aws.txt", filepath.Join("..", ".aws", "credentials")},
+	}
+	for _, tc := range sameRootLinks {
+		lp := filepath.Join(attDir, tc.linkName)
+		if err := os.Symlink(tc.target, lp); err != nil {
+			t.Fatal(err)
+		}
+		// Must be rejected even when curiaHome is in AllowedRoots and AllowNonImage is true!
+		if _, _, _, _, err := ReadSafeLocalAttachment(lp, AttachmentSyncOptions{
+			AllowNonImage: true,
+			AllowedRoots:  []string{curiaHome},
+		}); err == nil || !strings.Contains(err.Error(), "protected") {
+			t.Fatalf("expected same-root symlink %s -> %s to be rejected as protected, got: %v", lp, tc.target, err)
+		}
+		// Must also be rejected in non-AllowedRoots mode!
+		if _, _, _, _, err := ReadSafeLocalAttachment(lp, AttachmentSyncOptions{
+			AllowNonImage: true,
+		}); err == nil || !strings.Contains(err.Error(), "protected") {
+			t.Fatalf("expected non-root symlink %s -> %s to be rejected as protected, got: %v", lp, tc.target, err)
+		}
+	}
+
+	// 3. Broken symlink must be strictly rejected (EvalSymlinks failure never falls back).
+	brokenLink := filepath.Join(attDir, "broken.png")
+	if err := os.Symlink(filepath.Join(curiaHome, "does-not-exist.png"), brokenLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := ReadSafeLocalAttachment(brokenLink, AttachmentSyncOptions{AllowedRoots: []string{curiaHome}}); err == nil {
+		t.Fatalf("expected broken symlink in AllowedRoots to be rejected")
+	}
+	if _, _, _, _, err := ReadSafeLocalAttachment(brokenLink, AttachmentSyncOptions{}); err == nil {
+		t.Fatalf("expected broken symlink outside AllowedRoots to be rejected")
+	}
+
+	// 4. Legitimate regular file inside AllowedRoots still works!
+	goodTxt := filepath.Join(attDir, "notes.txt")
+	if err := os.WriteFile(goodTxt, []byte("hello world\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, data, mime, _, err := ReadSafeLocalAttachment(goodTxt, AttachmentSyncOptions{
+		AllowNonImage: true,
+		AllowedRoots:  []string{curiaHome},
+	}); err != nil || mime != "text/plain" || string(data) != "hello world\n" {
+		t.Fatalf("legitimate attachment rejected: err=%v mime=%q data=%q", err, mime, string(data))
+	}
+}

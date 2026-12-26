@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,7 +18,10 @@ import (
 const (
 	defaultClipboardProbeTimeout = 300 * time.Millisecond
 	defaultClipboardReadTimeout  = 3 * time.Second
+	defaultClipboardWaitDelay    = 200 * time.Millisecond
 )
+
+var errClipboardTooLarge = fmt.Errorf("clipboard image exceeds %d-byte limit", remote.MaxRemoteAttachmentBytes)
 
 // ClipboardImage holds an image read from the local OS clipboard.
 type ClipboardImage struct {
@@ -84,26 +88,30 @@ func (r *OSClipboardReader) runCmd(ctx context.Context, name string, args ...str
 		return r.RunCmd(ctx, name, args...)
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = defaultClipboardWaitDelay
 	var out bytes.Buffer
-	// Cap captured clipboard output at MaxRemoteAttachmentBytes + 1 to prevent OOM.
-	cmd.Stdout = &limitedWriter{w: &out, max: remote.MaxRemoteAttachmentBytes + 1}
+	// Cap captured clipboard output at MaxRemoteAttachmentBytes to prevent OOM
+	// and abort immediately with an explicit size-limit error instead of io.ErrShortWrite.
+	lw := &limitedWriter{w: &out, max: remote.MaxRemoteAttachmentBytes}
+	cmd.Stdout = lw
 	err := cmd.Run()
+	if lw.exceeded || errors.Is(err, errClipboardTooLarge) {
+		return nil, errClipboardTooLarge
+	}
 	return out.Bytes(), err
 }
 
 type limitedWriter struct {
-	w   io.Writer
-	max int64
-	n   int64
+	w        io.Writer
+	max      int64
+	n        int64
+	exceeded bool
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
-	if l.n >= l.max {
-		return len(p), nil
-	}
-	rem := l.max - l.n
-	if int64(len(p)) > rem {
-		p = p[:rem]
+	if l.n+int64(len(p)) > l.max {
+		l.exceeded = true
+		return 0, errClipboardTooLarge
 	}
 	n, err := l.w.Write(p)
 	l.n += int64(n)
@@ -200,6 +208,9 @@ func (r *OSClipboardReader) readDarwin(ctx context.Context) (*ClipboardImage, bo
 		rCtx, cancel := context.WithTimeout(ctx, r.readTimeout())
 		data, rerr := r.runCmd(rCtx, bin, "-")
 		cancel()
+		if errors.Is(rerr, errClipboardTooLarge) {
+			return nil, true, rerr
+		}
 		if rerr == nil && len(data) > 0 && remote.SniffAttachmentMIME(data) != "" {
 			return buildClipboardImage(data, "image/png")
 		}

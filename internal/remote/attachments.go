@@ -309,6 +309,23 @@ func ValidateAttachmentPayload(data []byte, filename, declaredMIME string, maxBy
 	return resolvedMIME, cleanName, nil
 }
 
+var deniedAttachmentBasenames = map[string]bool{
+	"daemon.token":     true,
+	"bridge.token":     true,
+	".env":             true,
+	".netrc":           true,
+	".npmrc":           true,
+	"id_rsa":           true,
+	"id_ed25519":       true,
+	"id_ecdsa":         true,
+	"authorized_keys":  true,
+	"known_hosts":      true,
+	"credentials":      true,
+	"credentials.json": true,
+	"secrets.json":     true,
+	"gemini.md":        true,
+}
+
 func isDeniedAttachmentPath(absPath string) bool {
 	clean := filepath.Clean(absPath)
 	lower := strings.ToLower(clean)
@@ -317,13 +334,17 @@ func isDeniedAttachmentPath(absPath string) bool {
 			return true
 		}
 	}
-	if strings.Contains(lower, string(filepath.Separator)+".ssh"+string(filepath.Separator)) {
+	base := strings.ToLower(filepath.Base(clean))
+	if deniedAttachmentBasenames[base] {
 		return true
 	}
-	base := strings.ToLower(filepath.Base(clean))
-	switch base {
-	case "daemon.token", "bridge.token", "id_rsa", "id_ed25519", "id_ecdsa", "authorized_keys", "known_hosts":
+	if strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
 		return true
+	}
+	for _, seg := range strings.Split(lower, string(os.PathSeparator)) {
+		if seg == ".ssh" || seg == ".aws" || seg == ".gnupg" {
+			return true
+		}
 	}
 	return false
 }
@@ -406,30 +427,41 @@ func ReadSafeLocalAttachment(rawPath string, opts AttachmentSyncOptions) (resolv
 		if !st.Mode().IsRegular() {
 			return "", nil, "", "", fmt.Errorf("attachment %q is not a regular file", rawPath)
 		}
+		candidate := filepath.Join(matchedRoot, relPath)
+		realP, rerr := filepath.EvalSymlinks(candidate)
+		if rerr != nil {
+			return "", nil, "", "", fmt.Errorf("resolve symlink for attachment %q: %w", rawPath, rerr)
+		}
+		if isDeniedAttachmentPath(realP) {
+			return "", nil, "", "", fmt.Errorf("refusing to read protected path %q", rawPath)
+		}
 		f, err = rootDir.OpenFile(relPath, os.O_RDONLY|openNonBlockFlag, 0)
 		if err != nil {
 			return "", nil, "", "", fmt.Errorf("open attachment %q: %w", rawPath, err)
 		}
-		resolvedPath = filepath.Join(matchedRoot, relPath)
+		resolvedPath = realP
 	} else {
-		// Pre-check stat (resolving symlinks) so FIFOs/devices/directories are rejected up front,
+		// Resolve symlinks strictly before opening so protected targets (e.g. ~/.ssh, daemon.token,
+		// .env*, *.pem, *.key, GEMINI.md) can never be bypassed via symlinks, and never fall back
+		// to opening the raw path if EvalSymlinks fails.
+		realP, rerr := filepath.EvalSymlinks(abs)
+		if rerr != nil {
+			return "", nil, "", "", fmt.Errorf("resolve symlink for attachment %q: %w", rawPath, rerr)
+		}
+		if isDeniedAttachmentPath(realP) {
+			return "", nil, "", "", fmt.Errorf("refusing to read protected symlink target for %q", rawPath)
+		}
+		// Pre-check stat so FIFOs/devices/directories are rejected up front,
 		// AND open with O_NONBLOCK + re-check f.Stat() on the fd to close any TOCTOU window.
-		st, serr := os.Stat(abs)
+		st, serr := os.Stat(realP)
 		if serr != nil {
 			return "", nil, "", "", fmt.Errorf("stat attachment %q: %w", rawPath, serr)
 		}
 		if !st.Mode().IsRegular() {
 			return "", nil, "", "", fmt.Errorf("attachment %q is not a regular file", rawPath)
 		}
-		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-			if isDeniedAttachmentPath(realP) {
-				return "", nil, "", "", fmt.Errorf("refusing to read protected symlink target for %q", rawPath)
-			}
-			resolvedPath = realP
-		} else {
-			resolvedPath = abs
-		}
-		f, err = os.OpenFile(abs, os.O_RDONLY|openNonBlockFlag, 0)
+		resolvedPath = realP
+		f, err = os.OpenFile(realP, os.O_RDONLY|openNonBlockFlag, 0)
 		if err != nil {
 			return "", nil, "", "", fmt.Errorf("open attachment %q: %w", rawPath, err)
 		}
@@ -591,8 +623,13 @@ func (s *AttachmentSyncer) ensureSFTPLocked(ctx context.Context, remoteDirOverri
 		if s.remoteDir != "" {
 			rDir = s.remoteDir
 		} else {
+			stopGetwdCancel := context.AfterFunc(ctx, func() {
+				_ = s.sftpSess.Close()
+			})
 			wd, err := s.sftpCli.Getwd()
+			stopGetwdCancel()
 			if err != nil {
+				s.resetLocked()
 				if ctx.Err() != nil {
 					return nil, nil, "", ctx.Err()
 				}

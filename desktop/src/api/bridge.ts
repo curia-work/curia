@@ -16,6 +16,7 @@ import type {
   WindowActivityState,
   WorkbenchDesktopBridge,
 } from '../types/protocol';
+import { createTauriBridge, isTauriRuntime } from './tauriBridge';
 
 const STORAGE_KEY = 'curia.desktop.servers.v1';
 const ACTIVE_SERVER_STORAGE_KEY = 'curia.desktop.active_server_id';
@@ -725,7 +726,7 @@ export function getDesktopBridge(): WorkbenchDesktopBridge {
     }
   }
   if (!cachedFallback) {
-    cachedFallback = createBrowserBridge();
+    cachedFallback = isTauriRuntime() ? createTauriBridge() : createBrowserBridge();
   }
   return cachedFallback;
 }

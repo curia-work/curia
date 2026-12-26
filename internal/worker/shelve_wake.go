@@ -924,6 +924,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 			}
 			return nil
 		})
+		m.arrangeLocalWorkerSidebar(cfg)
 		qWord := ""
 		if opts.Quiet {
 			qWord = " quietly"
@@ -960,6 +961,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 	}
 
 	if verdict == "dialog" {
+		m.arrangeLocalWorkerSidebar(cfg)
 		action := ag.EvaluateDialog(screen)
 		hint := ""
 		if action.Hint != "" {
@@ -1038,9 +1040,21 @@ func (m *Manager) confirmWake(ctx context.Context, name, paneID string, ag agent
 			return "claude exited", screen, oldSID
 		}
 
-		// Auto-answer known dialogs.
+		// Auto-answer known dialogs (strictly enforcing exact registered dir match for trust dialogs).
 		if action := ag.EvaluateDialog(screen); action.Kind != "" && action.Kind != "none" {
-			if action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind] {
+			allowAuto := action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind]
+			if allowAuto && action.Kind == "trust" {
+				expectedDir := ""
+				isRemote := false
+				if w, _ := m.Registry.Lookup(name, true); w != nil {
+					expectedDir = w.String("dir")
+					isRemote = strings.TrimSpace(w.String("host")) != ""
+				}
+				if ok, _ := verifyStartupTrustDialog(screen, ag.Spec().ID, expectedDir, isRemote); !ok {
+					allowAuto = false
+				}
+			}
+			if allowAuto {
 				answeredKinds[action.Kind] = true
 				_ = m.Tmux.SendKeys(tmuxSock, paneID, action.Keys...)
 				continue

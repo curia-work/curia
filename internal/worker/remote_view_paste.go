@@ -464,6 +464,9 @@ func (p *RemotePasteProxy) processInBracketed(ctx context.Context, rem []byte, o
 		}
 		tailLen := len(endSeq) - 1
 		split := len(p.pasteBuf) - tailLen
+		if split < 0 {
+			split = 0
+		}
 		if split > 0 {
 			if _, err := out.Write(p.pasteBuf[:split]); err != nil {
 				return nil, err

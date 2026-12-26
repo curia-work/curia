@@ -731,6 +731,93 @@ Host mock-rv
 	}
 }
 
+func TestClipboardLimitedWriterExplicitErrorAndTinyPasteBuffer(t *testing.T) {
+	// 1. limitedWriter returns explicit errClipboardTooLarge instead of io.ErrShortWrite.
+	var dst bytes.Buffer
+	lw := &limitedWriter{w: &dst, max: 8}
+	if n, err := lw.Write([]byte("12345")); err != nil || n != 5 {
+		t.Fatalf("first write failed: n=%d err=%v", n, err)
+	}
+	if _, err := lw.Write([]byte("6789")); !errors.Is(err, errClipboardTooLarge) || !lw.exceeded {
+		t.Fatalf("expected errClipboardTooLarge on overflow, got err=%v exceeded=%v", err, lw.exceeded)
+	}
+
+	// 2. Tiny MaxPasteBufferBytes (< len(bracketedPasteEnd)-1) must not panic in processInBracketed.
+	proxy := NewRemotePasteProxy(RemotePasteProxyOptions{
+		MaxPasteBufferBytes: 2,
+		EscFlushDelay:       10 * time.Millisecond,
+	})
+	input := "\x1b[200~hello world\x1b[201~after"
+	got := runProxyChunks(t, proxy, [][]byte{[]byte(input)}, 0)
+	if got != input {
+		t.Fatalf("tiny buffer passthrough mismatch: got %q, want %q", got, input)
+	}
+}
+
+func TestSyncRemoteAttachmentViaDaemonCancelAndTimeoutNoDoubleFallback(t *testing.T) {
+	// Use a short temp dir so Unix socket path stays under 108 bytes.
+	home, err := os.MkdirTemp("", "curia-uds-to-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+
+	sockPath := config.ControlSocketPath(home)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Stall server accepts connection and holds it open without replying.
+	doneSrv := make(chan struct{})
+	go func() {
+		defer close(doneSrv)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	mgr := NewManager(Options{Home: home})
+	defer mgr.Shutdown()
+
+	// 1. Timeout must return handled=true with timeout error (preventing double upload via direct SSH!).
+	tCtx, tCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer tCancel()
+	start := time.Now()
+	_, handled, serr := mgr.syncRemoteAttachmentViaDaemon(tCtx, RemoteHostConfig{Target: "gce-dev"}, "/tmp/a.png", false)
+	if !handled || serr == nil {
+		t.Fatalf("expected handled=true with timeout error, got handled=%v err=%v", handled, serr)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("UDS timeout did not cancel promptly: took %v", time.Since(start))
+	}
+
+	// 2. Explicit cancellation (e.g. SIGTERM) must abort immediately and return handled=true.
+	cCtx, cCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cCancel()
+	}()
+	start = time.Now()
+	_, handled, serr = mgr.syncRemoteAttachmentViaDaemon(cCtx, RemoteHostConfig{Target: "gce-dev"}, "/tmp/a.png", false)
+	if !handled || !errors.Is(serr, context.Canceled) {
+		t.Fatalf("expected handled=true with context.Canceled, got handled=%v err=%v", handled, serr)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("UDS cancel did not abort promptly: took %v", time.Since(start))
+	}
+	_ = ln.Close()
+	<-doneSrv
+}
+
 // Keep unused imports checked.
 var (
 	_ = io.EOF

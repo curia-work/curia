@@ -413,16 +413,17 @@ func dirWritable(dir string) bool {
 
 // DoctorReport is the structured JSON report returned by `curia doctor`.
 type DoctorReport struct {
-	OK             bool           `json:"ok"`
-	Ready          bool           `json:"ready"`
-	Home           map[string]any `json:"home"`
-	Config         map[string]any `json:"config"`
-	WorkDir        map[string]any `json:"work_dir"`
-	Tools          map[string]any `json:"tools"`
-	Agents         map[string]any `json:"agents"`
-	Plugins        map[string]any `json:"plugins"`
-	Daemon         map[string]any `json:"daemon"`
-	WorkspaceTrust map[string]any `json:"workspace_trust"`
+	OK             bool               `json:"ok"`
+	Ready          bool               `json:"ready"`
+	Home           map[string]any     `json:"home"`
+	Config         map[string]any     `json:"config"`
+	WorkDir        map[string]any     `json:"work_dir"`
+	Tools          map[string]any     `json:"tools"`
+	Agents         map[string]any     `json:"agents"`
+	Plugins        map[string]any     `json:"plugins"`
+	Daemon         map[string]any     `json:"daemon"`
+	WorkspaceTrust map[string]any     `json:"workspace_trust"`
+	DiskHygiene    *DiskHygieneReport `json:"disk_hygiene,omitempty"`
 }
 
 // Doctor performs a read-only Pure-Go environment check (zero python3 dependency!).
@@ -557,6 +558,8 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 		cfgReport["error"] = cfgErrMsg
 	}
 
+	hygiene := c.CheckDiskHygiene()
+
 	report := &DoctorReport{
 		OK:    ok,
 		Ready: ready,
@@ -584,6 +587,7 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 			"init_state_exists": fileExists(filepath.Join(c.Home, initStateFile)),
 			"clis":              trustCLIs,
 		},
+		DiskHygiene: hygiene,
 	}
 
 	if asJSON {
@@ -631,6 +635,19 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 				fmt.Sprintf("尚未通过 `curia init` 记录信任（建议运行 `curia init` 或 `%s`）", info["manual_cmd"]),
 				fmt.Sprintf("not yet recorded via `curia init` (run `curia init` or `%s`)", info["manual_cmd"]),
 			))
+		}
+	}
+
+	fmt.Fprintln(c.out(), cfg.Tr("\n磁盘卫生检查（只读，绝不自动删除文件）：", "\nDisk hygiene check (read-only; never deletes files):"))
+	if hygiene == nil || len(hygiene.Findings) == 0 {
+		fmt.Fprintf(c.out(), "  [ok   ] %s\n", cfg.Tr("backups/ 与 work/ 未发现超期/超大旧备份或已关任务残留目录", "no oversized/expired backups or orphaned work directories found"))
+	} else {
+		fmt.Fprintf(c.out(), "  [warn ] %s\n", cfg.Tr(
+			fmt.Sprintf("发现 %d 项可人工清理（预计可释放 %s）：", len(hygiene.Findings), hygiene.TotalReclaimHuman),
+			fmt.Sprintf("found %d item(s) eligible for manual cleanup (~%s):", len(hygiene.Findings), hygiene.TotalReclaimHuman),
+		))
+		for _, line := range FormatDiskHygieneLines(cfg, hygiene) {
+			fmt.Fprintf(c.out(), "    %s\n", line)
 		}
 	}
 

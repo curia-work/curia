@@ -134,7 +134,7 @@ func runRemoteView(args []string) int {
 	mgr := newWorkerManager(config.DefaultHome())
 	defer mgr.Shutdown()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	if err := mgr.RunRemoteView(ctx, pa.pos[0], retryDelay); err != nil {
 		fmt.Fprintf(os.Stderr, "remote-view: %v\n", err)

@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -607,7 +609,14 @@ func (m *Manager) remoteCapturePane(ctx context.Context, w registry.Worker, line
 // syncRemoteAttachmentViaDaemon tries to sync a local file via the running local daemon's
 // UDS `remote.sync_attachments` RPC (which reuses the daemon's persistent HostMux SSH connection).
 // Returns (res, handled, err). When handled==false, callers should fall back to direct SSH/SFTP.
-func (m *Manager) syncRemoteAttachmentViaDaemon(hc RemoteHostConfig, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, bool, error) {
+// Context cancellation and RPC timeout return handled==true so large uploads are never double-sent.
+func (m *Manager) syncRemoteAttachmentViaDaemon(ctx context.Context, hc RemoteHostConfig, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
 	sock := config.ControlSocketPath(m.Home)
 	if _, err := os.Stat(sock); err != nil {
 		return nil, false, nil
@@ -617,13 +626,25 @@ func (m *Manager) syncRemoteAttachmentViaDaemon(hc RemoteHostConfig, localPath s
 		hostSpec = hc.Target
 	}
 	cli := uds.NewClient(sock)
-	resp, err := cli.Call("remote.sync_attachments", map[string]any{
+	rpcCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	resp, err := cli.CallContext(rpcCtx, "remote.sync_attachments", map[string]any{
 		"host":            hostSpec,
 		"tmux_session":    hc.TmuxSession,
 		"path":            localPath,
 		"allow_non_image": allowNonImage,
 	}, uds.DefaultContext())
-	if err != nil || resp == nil {
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return nil, true, fmt.Errorf("daemon remote attachment sync timed out: %w", err)
+		}
+		return nil, false, nil
+	}
+	if resp == nil {
 		return nil, false, nil
 	}
 	if resp.Error != nil {
@@ -700,7 +721,7 @@ func (m *Manager) rewriteRemoteMessageAttachments(ctx context.Context, w registr
 	}
 
 	rw := remote.RewriteMessageAttachments(ctx, text, func(sctx context.Context, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, error) {
-		if res, handled, derr := m.syncRemoteAttachmentViaDaemon(hc, localPath, allowNonImage); handled {
+		if res, handled, derr := m.syncRemoteAttachmentViaDaemon(sctx, hc, localPath, allowNonImage); handled {
 			return res, derr
 		}
 		s, serr := ensureDirectSyncer(sctx)

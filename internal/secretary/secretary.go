@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/curia-work/curia/internal/hooks"
 	"github.com/curia-work/curia/internal/plugins"
 	"github.com/curia-work/curia/internal/queue"
+	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/sys/unix"
@@ -93,18 +95,27 @@ type Controller struct {
 	ErrOut  io.Writer
 
 	// Test seams.
-	NowFn          func() time.Time
-	GetenvFn       func(string) string
-	LookPathFn     func(string) (string, error)
-	HomeDirFn      func() (string, error)
-	ProcRoot       string
-	StartDaemonFn  func(host string, port int) error
-	AttachTmuxFn   func(sess string) error
-	SpawnChildFn   func(argv []string, env []string, dir string) (int, error)
-	DetachJobFn    func(job string, runPID int) error
-	PluginMgr      *plugins.Manager
-	AgentRegistry  *agents.Registry
-	AgyRuntimeCtx  *agents.RuntimeContext
+	NowFn               func() time.Time
+	GetenvFn            func(string) string
+	LookPathFn          func(string) (string, error)
+	HomeDirFn           func() (string, error)
+	ProcRoot            string
+	StartDaemonFn       func(host string, port int) error
+	AttachTmuxFn        func(sess string) error
+	SpawnChildFn        func(argv []string, env []string, dir string) (int, error)
+	DetachJobFn         func(job string, runPID int) error
+	RemoteListWindowsFn func(ctx context.Context, w registry.Worker) (output string, errText string)
+	RemoteCapturePaneFn func(ctx context.Context, w registry.Worker, lines int) (string, error)
+	RemoteSendKeysFn    func(ctx context.Context, w registry.Worker, keys ...string) error
+	TrustDebounceWindow time.Duration
+	TrustMaxAutoAttempts int
+	PluginMgr           *plugins.Manager
+	AgentRegistry       *agents.Registry
+	AgyRuntimeCtx       *agents.RuntimeContext
+
+	trustMu       sync.Mutex
+	trustSentAt   map[string]time.Time
+	trustAttempts map[string]int
 }
 
 // NewController constructs a Controller rooted at home.

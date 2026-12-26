@@ -33,6 +33,7 @@ var (
 		"（通知）", "(a notice",
 	}
 	brokenAlertTags = []string{
+		"[curia 异常]", "[curia error]", "[异常]", "[error]",
 		"[残留]", "[leftovers]", "[花费]", "[spend]", "[卡死]", "[stall]", "[curia watchdog]",
 	}
 	brokenAlertPhrases = []string{

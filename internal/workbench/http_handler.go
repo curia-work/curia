@@ -148,6 +148,9 @@ func IsAllowedLoopbackOrigin(origin string) bool {
 }
 
 func (s *Service) isAllowedOriginForRequest(origin, reqHost string) bool {
+	if util.IsAllowedTauriOrigin(origin) {
+		return true
+	}
 	if s.StrictSameOrigin {
 		return util.IsStrictSameOrigin(origin, reqHost, s.AllowedHosts)
 	}
@@ -247,8 +250,14 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 
 	if isWriteHTTPMethod(r.Method) {
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden cross-site request"})
-			return
+			// Tauri WebViews use canonical tauri://localhost or http(s)://tauri.localhost
+			// origins, which browsers mark Sec-Fetch-Site: cross-site when talking to
+			// 127.0.0.1. Exempt only when AuthToken is configured (and Bearer auth above
+			// already succeeded) AND the Origin is an allowed canonical Tauri origin.
+			if !(s.AuthToken != "" && util.IsAllowedTauriOrigin(origin)) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden cross-site request"})
+				return
+			}
 		}
 		if !hasValidWriteCSRFProof(r) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: write requests require application/json content-type or custom header"})
