@@ -1,18 +1,13 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/secretary"
-	"github.com/curia-work/curia/internal/tuiui"
 )
 
 const startUsageText = `usage: curia start [-h] [--new] [--restart] [-d] [--secretary-agent {claude,agy}] [--host {tmux,daemon}] [--claude-arg ARG ...] [-- EXTRA_ARG ...]
@@ -193,19 +188,7 @@ func runDashboard(args []string) int {
 			fmt.Print(ctrl.RenderDashboardPane(what))
 			return 0
 		}
-		// For "status" pane, prefer push-based tuiui when Go daemon is reachable.
-		if what == "status" {
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-			if err := tuiui.RunDashboard(ctx, tuiui.ClientOptions{
-				Home:    home,
-				NoColor: pa.bools["no-color"] || os.Getenv("NO_COLOR") != "",
-				Out:     os.Stdout,
-			}); err == nil {
-				return 0
-			}
-		}
-		return runLivePaneLoop(func() string { return ctrl.RenderDashboardPane(what) }, 3*time.Second)
+		return runDashboardPaneLoop(ctrl, what, pa.bools["no-color"] || os.Getenv("NO_COLOR") != "")
 
 	case "focus":
 		if ctrl.Tmux.HasSession(cfg.TmuxSession) {
@@ -277,17 +260,7 @@ func runSidebar(args []string) int {
 			fmt.Print(ctrl.RenderWorkerSidebar(workerName))
 			return 0
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
-		if err := tuiui.RunSidebar(ctx, tuiui.ClientOptions{
-			Home:    home,
-			Worker:  workerName,
-			NoColor: pa.bools["no-color"] || os.Getenv("NO_COLOR") != "",
-			Out:     os.Stdout,
-		}); err == nil {
-			return 0
-		}
-		return runLivePaneLoop(func() string { return ctrl.RenderWorkerSidebar(workerName) }, 3*time.Second)
+		return runWorkerSidebarLoop(ctrl, workerName, pa.bools["no-color"] || os.Getenv("NO_COLOR") != "")
 
 	case "on", "off":
 		if err := ctrl.SetConfigBool("worker_sidebar", action == "on"); err != nil {
@@ -318,27 +291,6 @@ func isStdoutTTY() bool {
 		return false
 	}
 	return fi.Mode()&os.ModeCharDevice != 0
-}
-
-func runLivePaneLoop(render func() string, interval time.Duration) int {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	draw := func() {
-		fmt.Print("\033[H\033[2J")
-		fmt.Print(render())
-	}
-	draw()
-	for {
-		select {
-		case <-ctx.Done():
-			return 0
-		case <-ticker.C:
-			draw()
-		}
-	}
 }
 
 // Helper for strconv usage if needed by lifecycle commands.

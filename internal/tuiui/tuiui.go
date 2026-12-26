@@ -271,11 +271,24 @@ func RunStream(ctx context.Context, opts ClientOptions, render func(state map[st
 	if err != nil {
 		return err
 	}
+	if !opts.Once && !opts.NoColor {
+		_, _ = io.WriteString(out, "\x1b[?1049h\x1b[?25l")
+		defer func() {
+			_, _ = io.WriteString(out, "\x1b[?25h\x1b[?1049l")
+		}()
+	}
+	lastFrame := ""
 	writeFrame := func(st map[string]any) {
-		if !opts.Once && !opts.NoColor {
-			_, _ = io.WriteString(out, "\x1b[2J\x1b[H")
+		body := render(st)
+		if !opts.Once && body == lastFrame {
+			return
 		}
-		_, _ = io.WriteString(out, render(st))
+		lastFrame = body
+		if !opts.Once && !opts.NoColor {
+			_, _ = io.WriteString(out, "\x1b[H"+strings.ReplaceAll(strings.TrimRight(body, "\n"), "\n", "\x1b[K\r\n")+"\x1b[K\x1b[J")
+			return
+		}
+		_, _ = io.WriteString(out, body)
 	}
 	writeFrame(state)
 	if opts.Once {
