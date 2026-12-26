@@ -1,6 +1,7 @@
 package secretary
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,32 +16,40 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curia-work/curia/internal/agents"
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/hooks"
 	"github.com/curia-work/curia/internal/lifecycle"
 	"github.com/curia-work/curia/internal/queue"
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/remote"
 	"github.com/curia-work/curia/internal/statusline"
 	"github.com/curia-work/curia/internal/tui"
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/util"
+	"github.com/curia-work/curia/internal/worker"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	CheckerStateFile       = "reminders-checker.json"
-	CheckerLockFile        = "reminders-checker.lock"
-	CheckerSupervisorLock  = "reminders-supervisor.lock"
-	DNDFile                = "dnd"
-	IdleNudgesFile         = "idle-nudges.json"
-	StaleFile              = "stale.json"
-	StaleDueFile           = "stale-due"
-	ReminderCheckSecs      = 15
-	CheckerStaleSecs       = 5 * ReminderCheckSecs
-	StaleCheckInterval     = 5 * time.Minute
-	PluginTickInterval     = 60 * time.Second
-	DefaultStallThreshold  = 20 * time.Minute
-	DefaultWrapupThreshold = 30 * time.Minute
+	CheckerStateFile              = "reminders-checker.json"
+	CheckerLockFile               = "reminders-checker.lock"
+	CheckerSupervisorLock         = "reminders-supervisor.lock"
+	DNDFile                       = "dnd"
+	IdleNudgesFile                = "idle-nudges.json"
+	StaleFile                     = "stale.json"
+	StaleDueFile                  = "stale-due"
+	ReminderCheckSecs             = 15
+	StartingFastPollSecs          = 4
+	CheckerStaleSecs              = 5 * ReminderCheckSecs
+	StaleCheckInterval            = 5 * time.Minute
+	PluginTickInterval            = 60 * time.Second
+	DefaultStartingStallThreshold = 3 * time.Minute
+	DefaultStallThreshold         = 20 * time.Minute
+	DefaultWrapupThreshold        = 30 * time.Minute
+	DefaultTrustDebounceWindow    = 15 * time.Second
+	DefaultTrustMaxAutoAttempts   = 2
 )
 
 var (
@@ -344,30 +353,17 @@ func (c *Controller) runWatchdogOnce(ctx context.Context, runPlugins bool) Watch
 	eng := hooks.NewEngine(c.Home)
 
 	sched := lifecycle.NewScheduler(lifecycle.SchedulerOptions{
-		Home:            c.Home,
-		UMB:             umbStore,
-		Registry:        regStore,
-		Reminders:       remStore,
-		StallThreshold:  DefaultStallThreshold,
-		WrapupThreshold: DefaultWrapupThreshold,
-		BatchWindowLivenessCheck: func(_ context.Context, workers map[string]registry.Worker) map[string]lifecycle.WindowCheckResult {
-			out := make(map[string]lifecycle.WindowCheckResult, len(workers))
-			listOut, err := c.Tmux.Run("list-windows", "-a", "-F", "#{window_id}")
-			errText := ""
-			if err != nil {
-				errText = err.Error()
-			}
-			for name, w := range workers {
-				if w.String("host") != "" {
-					continue // remote liveness handled by daemon HostMux
-				}
-				win := w.String("window")
-				if win == "" {
-					continue
-				}
-				out[name] = lifecycle.ParseTmuxWindowCheckOutput(listOut, errText, win, "")
-			}
-			return out
+		Home:                   c.Home,
+		Clock:                  controllerClock{c: c},
+		UMB:                    umbStore,
+		Registry:               regStore,
+		Reminders:              remStore,
+		StartingStallThreshold: DefaultStartingStallThreshold,
+		StartingCheckInterval:  StartingFastPollSecs * time.Second,
+		StallThreshold:         DefaultStallThreshold,
+		WrapupThreshold:        DefaultWrapupThreshold,
+		BatchWindowLivenessCheck: func(probeCtx context.Context, workers map[string]registry.Worker) map[string]lifecycle.WindowCheckResult {
+			return c.probeWorkersWindowLiveness(probeCtx, cfg, workers)
 		},
 	})
 	tickSum := sched.TickContext(ctx)
@@ -375,8 +371,9 @@ func (c *Controller) runWatchdogOnce(ctx context.Context, runPlugins bool) Watch
 	rep.StalledWorkers = tickSum.StalledWorkers
 	rep.WindowAlerts = len(tickSum.WindowAlerts)
 
-	// Check local worker panes for own-workspace trust dialogs (auto-mute/accept) & stuck permission dialogs.
-	muted, stuck := c.CheckStuckDialogs(eng)
+	// Check BOTH local and remote (--host) worker panes for own-workspace trust dialogs
+	// (strict 100% exact dir match auto-accept) & stuck permission/mismatched trust dialogs.
+	muted, stuck := c.CheckStuckDialogsContext(ctx, eng)
 	rep.AutoMutedTrust = muted
 	rep.StuckDialogs = stuck
 
@@ -400,9 +397,251 @@ func (c *Controller) runWatchdogOnce(ctx context.Context, runPlugins bool) Watch
 	return rep
 }
 
-// CheckStuckDialogs inspects active local workers' tmux panes for startup workspace-trust dialogs
-// (auto-accepting for curia's own workspace) or stuck permission prompts using internal/tui.Projector.
+type controllerClock struct {
+	c *Controller
+}
+
+func (cc controllerClock) Now() time.Time { return cc.c.now() }
+
+func (c *Controller) trustDebounceWindow() time.Duration {
+	if c.TrustDebounceWindow > 0 {
+		return c.TrustDebounceWindow
+	}
+	return DefaultTrustDebounceWindow
+}
+
+func (c *Controller) trustMaxAttempts() int {
+	if c.TrustMaxAutoAttempts > 0 {
+		return c.TrustMaxAutoAttempts
+	}
+	return DefaultTrustMaxAutoAttempts
+}
+
+func (c *Controller) probeWorkersWindowLiveness(ctx context.Context, cfg *config.Config, workers map[string]registry.Worker) map[string]lifecycle.WindowCheckResult {
+	out := make(map[string]lifecycle.WindowCheckResult, len(workers))
+	var localNames []string
+	var remoteNames []string
+	for name, w := range workers {
+		if strings.TrimSpace(w.String("window")) == "" {
+			continue
+		}
+		if strings.TrimSpace(w.String("host")) != "" {
+			remoteNames = append(remoteNames, name)
+		} else {
+			localNames = append(localNames, name)
+		}
+	}
+
+	if len(localNames) > 0 {
+		listOut, err := c.Tmux.Run("list-windows", "-a", "-F", "#{window_id}|#{window_name}|#{pane_dead}|#{pane_dead_status}")
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		for _, name := range localNames {
+			w := workers[name]
+			out[name] = lifecycle.ParseTmuxWindowCheckOutput(listOut, errText, w.String("window"), "")
+		}
+	}
+
+	if len(remoteNames) > 0 {
+		sort.Strings(remoteNames)
+		// Cache remote list-windows per (host, remote_session) within a single tick.
+		type remoteKey struct {
+			host string
+			sess string
+		}
+		type remoteListRes struct {
+			out string
+			err string
+		}
+		cache := map[remoteKey]remoteListRes{}
+		for _, name := range remoteNames {
+			if ctx != nil && ctx.Err() != nil {
+				break
+			}
+			w := workers[name]
+			host := strings.TrimSpace(w.String("host"))
+			sess := strings.TrimSpace(w.String("remote_session"))
+			rk := remoteKey{host: host, sess: sess}
+			res, cached := cache[rk]
+			if !cached {
+				res.out, res.err = c.remoteListWindows(ctx, cfg, w)
+				cache[rk] = res
+			}
+			out[name] = lifecycle.ParseTmuxWindowCheckOutput(res.out, res.err, w.String("window"), host)
+		}
+	}
+	return out
+}
+
+func (c *Controller) dialRemoteWorker(ctx context.Context, cfg *config.Config, w registry.Worker) (*ssh.Client, func() error, worker.RemoteHostConfig, error) {
+	lookup := strings.TrimSpace(w.String("host_alias"))
+	if lookup == "" {
+		lookup = strings.TrimSpace(w.String("host"))
+	}
+	hc, err := worker.ResolveRemoteHost(lookup, cfg)
+	if err != nil {
+		if t := strings.TrimSpace(w.String("host")); t != "" && t != lookup {
+			hc, err = worker.ResolveRemoteHost(t, cfg)
+		}
+		if err != nil {
+			return nil, nil, hc, err
+		}
+	}
+	if rs := strings.TrimSpace(w.String("remote_session")); rs != "" {
+		hc.TmuxSession = rs
+	}
+	opts := remote.DialOptions{SSHConfig: remote.LoadDefaultSSHConfig()}
+	if hc.IdentityFile != "" {
+		exp := remote.ExpandTilde(hc.IdentityFile, "")
+		if raw, rerr := os.ReadFile(exp); rerr == nil {
+			if signer, perr := ssh.ParsePrivateKey(raw); perr == nil {
+				opts.ExtraAuthMethods = append(opts.ExtraAuthMethods, ssh.PublicKeys(signer))
+			}
+		}
+	}
+	target := hc.Target
+	if hc.Port > 0 {
+		if u, h, p, perr := remote.ParseTargetSpec(hc.Target); perr == nil && p == 0 {
+			var b strings.Builder
+			if u != "" {
+				b.WriteString(u)
+				b.WriteByte('@')
+			}
+			if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+				fmt.Fprintf(&b, "[%s]:%d", h, hc.Port)
+			} else {
+				fmt.Fprintf(&b, "%s:%d", h, hc.Port)
+			}
+			target = b.String()
+		}
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	bundle, _, derr := remote.DialSSH(dialCtx, target, opts)
+	if derr != nil {
+		return nil, nil, hc, derr
+	}
+	return bundle.Client, bundle.Close, hc, nil
+}
+
+func runWatchdogSSHCommand(ctx context.Context, client *ssh.Client, cmd string) (string, string) {
+	sess, err := client.NewSession()
+	if err != nil {
+		return "", err.Error()
+	}
+	defer sess.Close()
+	var stdout, stderr bytes.Buffer
+	sess.Stdout = &stdout
+	sess.Stderr = &stderr
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Run(cmd)
+	}()
+	select {
+	case <-ctx.Done():
+		_ = sess.Close()
+		<-done
+		return stdout.String(), ctx.Err().Error()
+	case runErr := <-done:
+		if runErr != nil {
+			errText := strings.TrimSpace(stderr.String())
+			if errText == "" {
+				errText = runErr.Error()
+			}
+			return stdout.String(), errText
+		}
+		return stdout.String(), ""
+	}
+}
+
+func (c *Controller) remoteListWindows(ctx context.Context, cfg *config.Config, w registry.Worker) (string, string) {
+	if c.RemoteListWindowsFn != nil {
+		return c.RemoteListWindowsFn(ctx, w)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client, closeFn, hc, err := c.dialRemoteWorker(ctx, cfg, w)
+	if err != nil {
+		return "", err.Error()
+	}
+	defer closeFn()
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := fmt.Sprintf("tmux list-windows -t =%s -F '#{window_id}|#{window_name}|#{pane_dead}|#{pane_dead_status}'", agents.ShellQuote(hc.TmuxSession))
+	return runWatchdogSSHCommand(opCtx, client, cmd)
+}
+
+func (c *Controller) remoteCapturePane(ctx context.Context, cfg *config.Config, w registry.Worker, lines int) (string, error) {
+	if c.RemoteCapturePaneFn != nil {
+		return c.RemoteCapturePaneFn(ctx, w, lines)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	win := strings.TrimSpace(w.String("window"))
+	if win == "" {
+		return "", errors.New("remote worker has no window")
+	}
+	client, closeFn, _, err := c.dialRemoteWorker(ctx, cfg, w)
+	if err != nil {
+		return "", err
+	}
+	defer closeFn()
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	extra := ""
+	if lines > 0 {
+		extra = fmt.Sprintf(" -S -%d", lines)
+	}
+	out, errText := runWatchdogSSHCommand(opCtx, client, fmt.Sprintf("tmux capture-pane -p -J%s -t %s", extra, agents.ShellQuote(win)))
+	if errText != "" {
+		return out, errors.New(errText)
+	}
+	return out, nil
+}
+
+func (c *Controller) remoteSendKeys(ctx context.Context, cfg *config.Config, w registry.Worker, keys ...string) error {
+	if c.RemoteSendKeysFn != nil {
+		return c.RemoteSendKeysFn(ctx, w, keys...)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	win := strings.TrimSpace(w.String("window"))
+	if win == "" || len(keys) == 0 {
+		return nil
+	}
+	client, closeFn, _, err := c.dialRemoteWorker(ctx, cfg, w)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	quoted := make([]string, len(keys))
+	for i, k := range keys {
+		quoted[i] = agents.ShellQuote(k)
+	}
+	_, errText := runWatchdogSSHCommand(opCtx, client, fmt.Sprintf("tmux send-keys -t %s %s", agents.ShellQuote(win), strings.Join(quoted, " ")))
+	if errText != "" {
+		return errors.New(errText)
+	}
+	return nil
+}
+
+// CheckStuckDialogs inspects active local and remote (--host) workers' tmux panes
+// for startup workspace-trust dialogs (auto-accepting ONLY when the extracted path
+// strictly matches `dir` in registry.json 100% after normalization) or stuck
+// permission/mismatched trust prompts using internal/tui.Projector.
 func (c *Controller) CheckStuckDialogs(eng *hooks.Engine) (autoMuted []string, stuck []string) {
+	return c.CheckStuckDialogsContext(context.Background(), eng)
+}
+
+// CheckStuckDialogsContext is the context-aware implementation of CheckStuckDialogs.
+func (c *Controller) CheckStuckDialogsContext(ctx context.Context, eng *hooks.Engine) (autoMuted []string, stuck []string) {
 	reg, err := registry.New(c.Home).Read()
 	if err != nil || len(reg.Workers) == 0 {
 		return nil, nil
@@ -411,68 +650,186 @@ func (c *Controller) CheckStuckDialogs(eng *hooks.Engine) (autoMuted []string, s
 	cfg := c.cfg()
 	proj := tui.NewProjector()
 
-	for name, w := range reg.Workers {
-		st := w.String("status")
-		if st == "SHELVED" || w.String("host") != "" {
+	names := make([]string, 0, len(reg.Workers))
+	for n := range reg.Workers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+
+	now := c.now()
+	debounce := c.trustDebounceWindow()
+	maxAttempts := c.trustMaxAttempts()
+
+	for _, name := range names {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		w := reg.Workers[name]
+		st := strings.ToUpper(strings.TrimSpace(w.String("status")))
+		if st == "SHELVED" || st == "CLOSED" || st == "ARCHIVED" {
 			continue
 		}
-		win := w.String("window")
-		if win == "" || !alive[win] {
+		host := strings.TrimSpace(w.String("host"))
+		isRemote := host != ""
+		win := strings.TrimSpace(w.String("window"))
+		if win == "" {
 			continue
 		}
-		screen := c.Tmux.CapturePane(win, -40)
+
+		var screen string
+		if isRemote {
+			out, rerr := c.remoteCapturePane(ctx, cfg, w, 40)
+			if rerr != nil {
+				continue
+			}
+			screen = out
+		} else {
+			if !alive[win] {
+				continue
+			}
+			target := strings.TrimSpace(w.String("pane_id"))
+			if target == "" {
+				target = win
+			}
+			screen = c.Tmux.CapturePane(target, -40)
+		}
 		if strings.TrimSpace(screen) == "" {
 			continue
 		}
-		state := proj.Project(screen, w.String("agent"))
+
+		agent := w.String("agent")
+		state := proj.Project(screen, agent)
+		trustKey := name + "|" + host + "|" + win
 		if state.PromptDialog == nil {
+			// Clear trust attempt counters once dialog is gone.
+			c.trustMu.Lock()
+			delete(c.trustSentAt, trustKey)
+			delete(c.trustAttempts, trustKey)
+			c.trustMu.Unlock()
 			continue
 		}
-		diag := tui.ClassifyWorkspaceTrustDialog(state.PromptDialog, tui.TrustClassifyOptions{
-			SessionName:   name,
-			RegisteredDir: w.String("dir"),
-			StateHome:     c.Home,
-			RawStatus:     st,
-		})
-		if diag == nil {
+
+		dlg := state.PromptDialog
+		hostLabel := "local"
+		hostTag := ""
+		if isRemote {
+			hostLabel = host
+			hostTag = fmt.Sprintf(" (host=%s)", host)
+		}
+
+		if tui.IsWorkspaceTrustDialog(dlg) {
+			trustPath := strings.TrimSpace(dlg.TrustPath)
+			if trustPath == "" {
+				trustPath = tui.ExtractWorkspaceTrustPath(util.SplitLines(dlg.CommandOrDetail + "\n" + dlg.Title))
+			}
+			if trustPath == "" {
+				trustPath = tui.ExtractWorkspaceTrustPath(util.SplitLines(tui.StripANSI(screen)))
+			}
+			regDir := strings.TrimSpace(w.String("dir"))
+
+			exactMatch := tui.ExactWorkspaceTrustPathMatch(trustPath, regDir, isRemote)
+			keys, keysOK := tui.TrustConfirmKeys(agent, dlg, screen)
+			if exactMatch && keysOK {
+				c.trustMu.Lock()
+				if c.trustSentAt == nil {
+					c.trustSentAt = map[string]time.Time{}
+				}
+				if c.trustAttempts == nil {
+					c.trustAttempts = map[string]int{}
+				}
+				lastSent := c.trustSentAt[trustKey]
+				attempts := c.trustAttempts[trustKey]
+				if !lastSent.IsZero() && now.Sub(lastSent) < debounce {
+					// Debounced: already sent confirmation keys recently to this window.
+					c.trustMu.Unlock()
+					continue
+				}
+				if attempts >= maxAttempts {
+					c.trustMu.Unlock()
+					// Auto-confirm failed repeatedly; escalate to secretary rather than looping forever.
+					detail := fmt.Sprintf("workspace trust dialog persisted after %d auto-confirm attempt(s): %s", attempts, trustPath)
+					c.alertBlockedDialog(cfg, eng, name, hostTag, w, detail, "trust-stuck|"+name+"|"+trustPath)
+					stuck = append(stuck, name)
+					continue
+				}
+				c.trustSentAt[trustKey] = now
+				c.trustAttempts[trustKey] = attempts + 1
+				c.trustMu.Unlock()
+
+				var sendErr error
+				if isRemote {
+					sendErr = c.remoteSendKeys(ctx, cfg, w, keys...)
+				} else {
+					target := strings.TrimSpace(w.String("pane_id"))
+					if target == "" {
+						target = win
+					}
+					sendErr = c.Tmux.SendKeys(target, keys...)
+				}
+				if sendErr == nil {
+					c.appendLifecycleLog(fmt.Sprintf("[trust-auto] worker=%s host=%s window=%s agent=%s path=%q dir=%q keys=%v attempt=%d",
+						name, hostLabel, win, agent, trustPath, regDir, keys, attempts+1))
+					autoMuted = append(autoMuted, name)
+					continue
+				}
+				c.appendLifecycleLog(fmt.Sprintf("[trust-send-error] worker=%s host=%s window=%s err=%v", name, hostLabel, win, sendErr))
+			}
+
+			// Security boundary reject: path did NOT 100% match registered dir, or "No" selected!
+			reason := fmt.Sprintf("path=%q != registered dir=%q", trustPath, regDir)
+			if exactMatch && !keysOK {
+				reason = fmt.Sprintf("trust dialog has unsafe selection (path=%q)", trustPath)
+			}
+			c.appendLifecycleLog(fmt.Sprintf("[trust-reject] worker=%s host=%s window=%s agent=%s %s -> alerting secretary",
+				name, hostLabel, win, agent, reason))
+			detail := cfg.Tr(
+				fmt.Sprintf("目录信任框未自动确认（%s）", reason),
+				fmt.Sprintf("workspace trust dialog NOT auto-confirmed (%s)", reason),
+			)
+			alertKey := "trust-reject|" + name + "|" + util.TruncateRunes(trustPath+"|"+regDir, 64)
+			c.alertBlockedDialog(cfg, eng, name, hostTag, w, detail, alertKey)
+			stuck = append(stuck, name)
 			continue
 		}
-		// Own-workspace trust dialog auto-accept (e.g. ~/.curia/work/<name>).
-		if diag.WorkspaceTrust && diag.AutoHandled {
-			_ = c.Tmux.SendKeys(win, "Enter")
-			autoMuted = append(autoMuted, name)
-			continue
-		}
-		// Interactive confirmation/permission dialog.
-		detail := strings.TrimSpace(diag.CommandOrDetail)
+
+		// Interactive confirmation/permission dialog (Bash / external write / credentials / choice):
+		// NEVER auto-confirm; alert secretary immediately!
+		detail := strings.TrimSpace(dlg.CommandOrDetail)
 		if detail == "" {
-			detail = strings.TrimSpace(diag.Title)
+			detail = strings.TrimSpace(dlg.Title)
 		}
 		if detail == "" {
-			detail = diag.Kind
+			detail = dlg.Kind
 		}
 		alertKey := "screen|" + name + "|" + util.TruncateRunes(detail, 64)
-		if w.String("alerted_for") != alertKey {
-			_ = registry.New(c.Home).Update(func(r *registry.Registry) error {
-				if rw := r.Workers[name]; rw != nil {
-					if rw.String("status") != "WAITING_PERMISSION" {
-						rw["status_before"] = rw.String("status")
-					}
-					rw["status"] = "WAITING_PERMISSION"
-					rw["permission_source"] = "screen"
-					rw["pending_ask"] = detail
-					rw["alerted_for"] = alertKey
-				}
-				return nil
-			})
-			eng.RaiseAlert(cfg.Tr(
-				fmt.Sprintf("worker %s 窗口里卡在确认框上：%s", name, util.TruncateEllipsis(detail, 140)),
-				fmt.Sprintf("worker %s is waiting on a confirmation dialog in its window: %s", name, util.TruncateEllipsis(detail, 140)),
-			), "")
+		if c.alertBlockedDialog(cfg, eng, name, hostTag, w, detail, alertKey) {
 			stuck = append(stuck, name)
 		}
 	}
 	return autoMuted, stuck
+}
+
+func (c *Controller) alertBlockedDialog(cfg *config.Config, eng *hooks.Engine, name, hostTag string, w registry.Worker, detail, alertKey string) bool {
+	if w.String("alerted_for") == alertKey {
+		return false
+	}
+	_ = registry.New(c.Home).Update(func(r *registry.Registry) error {
+		if rw := r.Workers[name]; rw != nil {
+			if rw.String("status") != "WAITING_PERMISSION" {
+				rw["status_before"] = rw.String("status")
+			}
+			rw["status"] = "WAITING_PERMISSION"
+			rw["permission_source"] = "screen"
+			rw["pending_ask"] = detail
+			rw["alerted_for"] = alertKey
+		}
+		return nil
+	})
+	eng.RaiseAlert(cfg.Tr(
+		fmt.Sprintf("[curia 异常] worker %s%s 窗口里卡在确认框上（未自动确认）：%s", name, hostTag, util.TruncateEllipsis(detail, 140)),
+		fmt.Sprintf("[curia error] worker %s%s is waiting on a confirmation dialog in its window (not auto-confirmed): %s", name, hostTag, util.TruncateEllipsis(detail, 140)),
+	), "")
+	return true
 }
 
 // ---------- Lifecycle Jobs (`curia lifecycle shelve-all|wake-all|reminders`) ----------
@@ -506,6 +863,7 @@ func (c *Controller) runRemindersLoop(ctx context.Context, runPID int) error {
 	defer releaseFlock(lf)
 
 	health := NewWatchdogHealth(c.Home)
+	lastFull := time.Time{}
 	lastStale := time.Time{}
 	lastPlugin := time.Time{}
 	eng := hooks.NewEngine(c.Home)
@@ -517,10 +875,20 @@ func (c *Controller) runRemindersLoop(ctx context.Context, runPID int) error {
 		if c.CurrentRunPID() != runPID {
 			return nil
 		}
-		health.Check("watchdog", func() error {
-			c.runWatchdogOnce(ctx, false)
-			return nil
-		})
+		now := c.now()
+		if lastFull.IsZero() || now.Sub(lastFull) >= ReminderCheckSecs*time.Second {
+			health.Check("watchdog", func() error {
+				c.runWatchdogOnce(ctx, false)
+				return nil
+			})
+			lastFull = now
+		} else {
+			// Fast 4s pass for active/STARTING workers: detect trust/permission dialogs and vanished windows rapidly.
+			health.Check("fast-guard", func() error {
+				c.runWatchdogOnce(ctx, false)
+				return nil
+			})
+		}
 		if time.Since(lastStale) >= StaleCheckInterval || fileExists(filepath.Join(c.Home, StaleDueFile)) {
 			if health.Check("stale items", func() error {
 				c.CheckStale(eng)
@@ -542,7 +910,11 @@ func (c *Controller) runRemindersLoop(ctx context.Context, runPID int) error {
 		}
 		health.Publish(runPID)
 
-		timer := time.NewTimer(ReminderCheckSecs * time.Second)
+		sleepDur := ReminderCheckSecs * time.Second
+		if c.hasActiveWorker() {
+			sleepDur = StartingFastPollSecs * time.Second
+		}
+		timer := time.NewTimer(sleepDur)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -550,6 +922,19 @@ func (c *Controller) runRemindersLoop(ctx context.Context, runPID int) error {
 		case <-timer.C:
 		}
 	}
+}
+
+func (c *Controller) hasActiveWorker() bool {
+	reg, err := registry.New(c.Home).Read()
+	if err != nil || reg == nil {
+		return false
+	}
+	for _, w := range reg.Workers {
+		if lifecycle.IsActiveWorkerStatus(w.String("status")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) runShelveAll(runPID int) error {
@@ -978,9 +1363,11 @@ func FormatStaleLines(cfg *config.Config, found []StaleFinding) []string {
 	return lines
 }
 
-// CheckStale records newly discovered stale reasons in stale.json and raises one consolidated alert.
+// CheckStale records newly discovered stale reasons and read-only disk hygiene findings
+// in stale.json and raises one consolidated alert (never deletes any user files).
 func (c *Controller) CheckStale(eng *hooks.Engine) int {
 	found := c.StaleItems()
+	hygiene := c.CheckDiskHygiene()
 	path := filepath.Join(c.Home, StaleFile)
 	told := map[string][]string{}
 	if b, err := os.ReadFile(path); err == nil {
@@ -1013,21 +1400,59 @@ func (c *Controller) CheckStale(eng *hooks.Engine) int {
 		sort.Strings(merged)
 		keep[k] = merged
 	}
+
+	var freshDisk []DiskHygieneFinding
+	if hygiene != nil {
+		for _, df := range hygiene.Findings {
+			k := fmt.Sprintf("disk:%s:%s", df.Category, df.Name)
+			reasonKey := df.Category
+			prevSet := map[string]bool{}
+			for _, r := range told[k] {
+				prevSet[r] = true
+			}
+			if !prevSet[reasonKey] {
+				freshDisk = append(freshDisk, df)
+				prevSet[reasonKey] = true
+			}
+			merged := make([]string, 0, len(prevSet))
+			for rk := range prevSet {
+				merged = append(merged, rk)
+			}
+			sort.Strings(merged)
+			keep[k] = merged
+		}
+	}
+
 	if b, err := json.MarshalIndent(keep, "", " "); err == nil {
 		_ = util.AtomicWriteFile(path, append(b, '\n'), 0o600, 0o700)
 	}
-	if len(fresh) == 0 {
+	if len(fresh) == 0 && len(freshDisk) == 0 {
 		return 0
 	}
 	cfg := c.cfg()
-	advice := cfg.Tr(
-		"逐条核实（`curia show 编号` 看全文）：确实过期的清掉，决策队列 `curia queue move 编号 done --note \"原因\"`、待办 `curia notice done 编号`；还要用户定的现在就问，没人在等的想法 `curia queue move 编号 ideas` 挪进「记录」。这是机械判断，curia 没删任何东西。",
-		"Check each (`curia show N` for the whole item): clear what has expired (`curia queue move N done --note \"why\"` / `curia notice done N`); ask now about what still needs them, move ideas to Ideas with `curia queue move N ideas`. Mechanical hint only: curia removed nothing.",
-	)
-	lines := append([]string{cfg.Tr("[巡检] 这些条目可能已经过期：", "[sweep] These items may be out of date:")}, FormatStaleLines(cfg, fresh)...)
-	lines = append(lines, advice)
+	var lines []string
+	if len(fresh) > 0 {
+		advice := cfg.Tr(
+			"逐条核实（`curia show 编号` 看全文）：确实过期的清掉，决策队列 `curia queue move 编号 done --note \"原因\"`、待办 `curia notice done 编号`；还要用户定的现在就问，没人在等的想法 `curia queue move 编号 ideas` 挪进「记录」。这是机械判断，curia 没删任何东西。",
+			"Check each (`curia show N` for the whole item): clear what has expired (`curia queue move N done --note \"why\"` / `curia notice done N`); ask now about what still needs them, move ideas to Ideas with `curia queue move N ideas`. Mechanical hint only: curia removed nothing.",
+		)
+		lines = append(lines, cfg.Tr("[巡检] 这些条目可能已经过期：", "[sweep] These items may be out of date:"))
+		lines = append(lines, FormatStaleLines(cfg, fresh)...)
+		lines = append(lines, advice)
+	}
+	if len(freshDisk) > 0 {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		diskRep := &DiskHygieneReport{Findings: freshDisk, ReadOnly: true}
+		lines = append(lines, cfg.Tr(
+			"[巡检] 磁盘卫生提示（只读扫描，curia 未自动删除任何文件）：",
+			"[sweep] Disk hygiene advisory (read-only scan; curia deleted nothing):",
+		))
+		lines = append(lines, FormatDiskHygieneLines(cfg, diskRep)...)
+	}
 	eng.RaiseAlert(strings.Join(lines, "\n"), "")
-	return len(fresh)
+	return len(fresh) + len(freshDisk)
 }
 
 func (c *Controller) workerPlaces() map[string]workerPlace {

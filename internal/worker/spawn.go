@@ -13,6 +13,7 @@ import (
 	"github.com/curia-work/curia/internal/agents"
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/tui"
 	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/crypto/ssh"
 )
@@ -701,8 +702,10 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 	initW, _ := m.Registry.Lookup(name, true)
 	initSession := ""
 	initStatus := "STARTING"
+	expectedDir := ""
 	if initW != nil {
 		initSession = initW.String("session")
+		expectedDir = initW.String("dir")
 		if st := initW.String("status"); st != "" {
 			initStatus = st
 		}
@@ -769,7 +772,16 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 
 		action := ag.EvaluateDialog(screen)
 		if action.Kind != "" && action.Kind != "none" {
-			if action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind] {
+			allowAuto := action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind]
+			if allowAuto && action.Kind == "trust" {
+				// Enforce strict 100% normalized exact match against registered dir before auto-confirming.
+				trustPath := tui.ExtractWorkspaceTrustPath(util.SplitLines(tui.StripANSI(screen)))
+				if !tui.ExactWorkspaceTrustPathMatch(trustPath, expectedDir, isRemote) {
+					allowAuto = false
+					action.Hint = fmt.Sprintf("workspace trust path %q did not exactly match registered dir %q; refusing auto-confirm", trustPath, expectedDir)
+				}
+			}
+			if allowAuto {
 				answeredKinds[action.Kind] = true
 				if isRemote {
 					opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -233,6 +233,64 @@ func runGoDaemonWithLabel(cmdName string, args []string) int {
 	}
 }
 
+var daemonStrippedEnvExact = map[string]bool{
+	"CURIA_HOME":                       true, // re-injected explicitly with resolved home
+	"CURIA_WORKER":                     true,
+	"CURIA_TASK_ID":                    true,
+	"CURIA_SUBAGENT":                   true,
+	"CURIA_BRIDGE_SOCK":                true,
+	"CURIA_BRIDGE_TOKEN":               true,
+	"CURIA_RC":                         true,
+	"CURIA_MODEL":                      true,
+	"CURIA_SECRETARY":                  true,
+	"CURIA_SECRETARY_AGENT":            true,
+	"AGENTSEC_WORKER":                  true,
+	"AGENTSEC_TASK_ID":                 true,
+	"AGENTSEC_SUBAGENT":                true,
+	"AGENTSEC_BRIDGE_SOCK":             true,
+	"AGENTSEC_BRIDGE_TOKEN":            true,
+	"CLAUDE_CODE_SESSION_ID":           true,
+	"ANTIGRAVITY_CONVERSATION_ID":      true,
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID": true,
+}
+
+var daemonStrippedEnvPrefixes = []string{
+	"CURIA_WORKER_",
+	"AGENTSEC_WORKER_",
+}
+
+// sanitizeDaemonEnv strips worker-scoped and session-scoped environment variables
+// before spawning `curia daemon run`, ensuring that a daemon started or restarted
+// from inside a worker shell is never misclassified by `archive`/`close`/`leftovers`
+// as a leftover process of that worker.
+func sanitizeDaemonEnv(environ []string, home string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if daemonStrippedEnvExact[k] {
+			continue
+		}
+		skip := false
+		for _, pfx := range daemonStrippedEnvPrefixes {
+			if strings.HasPrefix(k, pfx) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if strings.TrimSpace(home) != "" {
+		out = append(out, "CURIA_HOME="+home)
+	}
+	return out
+}
+
 func startGoDaemonDetached(cmdName, home, host string, port int, sock, distDir string, noUDS, tmuxCC, jsonOut bool) int {
 	if info, err := daemon.ReadDaemonInfo(home); err == nil {
 		if checkDaemonHealth(info.URL) {
@@ -280,7 +338,8 @@ func startGoDaemonDetached(cmdName, home, host string, port int, sock, distDir s
 		return 1
 	}
 	cmd := exec.Command(exe, childArgs...)
-	cmd.Env = append(os.Environ(), "CURIA_HOME="+home)
+	cmd.Dir = home
+	cmd.Env = sanitizeDaemonEnv(os.Environ(), home)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

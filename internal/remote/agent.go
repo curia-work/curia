@@ -2,6 +2,7 @@ package remote
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,8 +10,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,7 +25,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var agentUmaskMu sync.Mutex
+var (
+	agentUmaskMu       sync.Mutex
+	validTmuxTargetRE  = regexp.MustCompile(`^[@%]\d+$`)
+	validTmuxSessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	allowedTmuxSendKey = map[string]bool{
+		"Enter": true, "Escape": true, "Up": true, "Down": true, "Left": true, "Right": true,
+		"Space": true, "Tab": true, "BTab": true, "C-c": true,
+		"1": true, "2": true, "3": true, "4": true, "5": true, "y": true, "n": true, "Y": true, "N": true,
+	}
+)
 
 // RemoteAgentOptions configures `curia remote-agent`.
 type RemoteAgentOptions struct {
@@ -537,6 +550,153 @@ func (a *RemoteAgent) handleHostCmd(frame MuxFrame) {
 				_ = os.Remove(filepath.Join(wDir, f))
 			}
 			resp.Payload = map[string]any{"cleaned": worker}
+		}
+	case "tmux.list_windows":
+		sock, _ := frame.Params["socket"].(string)
+		sock = strings.TrimSpace(sock)
+		if sock != "" && !validTmuxSessionRE.MatchString(sock) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux socket %q", sock)
+			break
+		}
+		sess, _ := frame.Params["session"].(string)
+		sess = strings.TrimSpace(sess)
+		var args []string
+		if sock != "" {
+			args = append(args, "-L", sock)
+		}
+		args = append(args, "list-windows")
+		if sess != "" {
+			if !validTmuxSessionRE.MatchString(sess) {
+				resp.OK = false
+				resp.Error = fmt.Sprintf("invalid tmux session %q", sess)
+				break
+			}
+			args = append(args, "-t", "="+sess)
+		} else {
+			args = append(args, "-a")
+		}
+		args = append(args, "-F", "#{window_id}|#{window_name}|#{pane_dead}|#{pane_dead_status}")
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+		cmd := exec.CommandContext(ctx, "tmux", args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		cancel()
+		errText := strings.TrimSpace(stderr.String())
+		if runErr != nil && errText == "" {
+			errText = runErr.Error()
+		}
+		resp.Payload = map[string]any{
+			"output": stdout.String(),
+			"error":  errText,
+		}
+	case "tmux.capture_pane":
+		sock, _ := frame.Params["socket"].(string)
+		sock = strings.TrimSpace(sock)
+		if sock != "" && !validTmuxSessionRE.MatchString(sock) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux socket %q", sock)
+			break
+		}
+		target, _ := frame.Params["target"].(string)
+		target = strings.TrimSpace(target)
+		if !validTmuxTargetRE.MatchString(target) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux target %q", target)
+			break
+		}
+		lines := 40
+		switch v := frame.Params["lines"].(type) {
+		case float64:
+			if int(v) > 0 && int(v) <= 500 {
+				lines = int(v)
+			}
+		case int:
+			if v > 0 && v <= 500 {
+				lines = v
+			}
+		}
+		var args []string
+		if sock != "" {
+			args = append(args, "-L", sock)
+		}
+		args = append(args, "capture-pane", "-p", "-J", "-S", "-"+strconv.Itoa(lines), "-t", target)
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+		cmd := exec.CommandContext(ctx, "tmux", args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		cancel()
+		if runErr != nil {
+			resp.OK = false
+			errText := strings.TrimSpace(stderr.String())
+			if errText == "" {
+				errText = runErr.Error()
+			}
+			resp.Error = errText
+		} else {
+			resp.Payload = map[string]any{"output": stdout.String()}
+		}
+	case "tmux.send_keys":
+		sock, _ := frame.Params["socket"].(string)
+		sock = strings.TrimSpace(sock)
+		if sock != "" && !validTmuxSessionRE.MatchString(sock) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux socket %q", sock)
+			break
+		}
+		target, _ := frame.Params["target"].(string)
+		target = strings.TrimSpace(target)
+		if !validTmuxTargetRE.MatchString(target) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux target %q", target)
+			break
+		}
+		var keys []string
+		if rawKeys, ok := frame.Params["keys"].([]any); ok {
+			for _, rk := range rawKeys {
+				if ks, ok := rk.(string); ok && allowedTmuxSendKey[ks] {
+					keys = append(keys, ks)
+				} else {
+					resp.OK = false
+					resp.Error = fmt.Sprintf("disallowed tmux key %v", rk)
+					keys = nil
+					break
+				}
+			}
+		}
+		if !resp.OK {
+			break
+		}
+		if len(keys) == 0 {
+			resp.OK = false
+			resp.Error = "keys must not be empty"
+			break
+		}
+		var args []string
+		if sock != "" {
+			args = append(args, "-L", sock)
+		}
+		args = append(args, "send-keys", "-t", target)
+		args = append(args, keys...)
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+		cmd := exec.CommandContext(ctx, "tmux", args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		cancel()
+		if runErr != nil {
+			resp.OK = false
+			errText := strings.TrimSpace(stderr.String())
+			if errText == "" {
+				errText = runErr.Error()
+			}
+			resp.Error = errText
+		} else {
+			resp.Payload = map[string]any{"sent": keys}
 		}
 	default:
 		resp.OK = false

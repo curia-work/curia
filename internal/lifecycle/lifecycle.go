@@ -366,7 +366,13 @@ const (
 	WindowStatusAlive      WindowStatus = "alive"
 	WindowStatusGone       WindowStatus = "window_gone"
 	WindowStatusServerDown WindowStatus = "tmux_server_down"
+	WindowStatusPaneDead   WindowStatus = "pane_dead"
 	WindowStatusUnknown    WindowStatus = "unknown"
+
+	DefaultStartingStallThreshold = 3 * time.Minute
+	DefaultStartingCheckInterval  = 4 * time.Second
+	DefaultStallThreshold         = 20 * time.Minute
+	DefaultWrapupThreshold        = 30 * time.Minute
 )
 
 // WindowCheckResult captures the detailed result of probing a local or remote worker's tmux window.
@@ -451,6 +457,25 @@ func ParseTmuxWindowCheckOutput(listOutput, errText, targetWindow, host string) 
 			res.Status = WindowStatusAlive
 			return res
 		}
+		pipeParts := strings.Split(line, "|")
+		if len(pipeParts) >= 2 && strings.TrimSpace(pipeParts[0]) == target {
+			// Optional extended format: #{window_id}|#{window_name}|#{pane_dead}|#{pane_dead_status}
+			if len(pipeParts) >= 3 && strings.TrimSpace(pipeParts[2]) == "1" {
+				res.Status = WindowStatusPaneDead
+				exitCode := ""
+				if len(pipeParts) >= 4 {
+					exitCode = strings.TrimSpace(pipeParts[3])
+				}
+				if exitCode != "" {
+					res.Detail = fmt.Sprintf("pane exited with status %s", exitCode)
+				} else {
+					res.Detail = "pane exited"
+				}
+				return res
+			}
+			res.Status = WindowStatusAlive
+			return res
+		}
 		for _, tok := range strings.FieldsFunc(line, func(r rune) bool { return r == '|' || r == ' ' || r == '\t' }) {
 			if tok == target {
 				res.Status = WindowStatusAlive
@@ -476,9 +501,12 @@ type SchedulerOptions struct {
 	LivenessCheck            LivenessChecker
 	WindowLivenessCheck      WindowLivenessChecker
 	BatchWindowLivenessCheck BatchWindowLivenessChecker
+	DialogCheck              func(ctx context.Context)
 	OnEvent                  EventCallback
 	CheckInterval            time.Duration // default 15s (or next due reminder if sooner)
-	StallThreshold           time.Duration // default 20m (0 disables stall alerts)
+	StartingCheckInterval    time.Duration // default 4s when any STARTING worker exists
+	StartingStallThreshold   time.Duration // default 3m for STARTING workers (when StallThreshold > 0 or explicitly set)
+	StallThreshold           time.Duration // default 20m for PROGRESS/WORKING/RUNNING (0 disables stall alerts)
 	WrapupThreshold          time.Duration // default 30m (0 disables auto-wrapup alerts)
 }
 
@@ -502,8 +530,11 @@ type Scheduler struct {
 	livenessCheck            LivenessChecker
 	windowLivenessCheck      WindowLivenessChecker
 	batchWindowLivenessCheck BatchWindowLivenessChecker
+	dialogCheck              func(ctx context.Context)
 	onEvent                  EventCallback
 	checkInterval            time.Duration
+	startingCheckInterval    time.Duration
+	startingStallThreshold   time.Duration
 	stallThreshold           time.Duration
 	wrapupThreshold          time.Duration
 
@@ -536,6 +567,17 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 	if checkIv <= 0 {
 		checkIv = 15 * time.Second
 	}
+	startingCheckIv := opts.StartingCheckInterval
+	if startingCheckIv <= 0 {
+		startingCheckIv = DefaultStartingCheckInterval
+	}
+	startingStall := opts.StartingStallThreshold
+	if startingStall <= 0 && opts.StallThreshold > 0 {
+		startingStall = DefaultStartingStallThreshold
+		if opts.StallThreshold < startingStall {
+			startingStall = opts.StallThreshold
+		}
+	}
 	return &Scheduler{
 		home:                     opts.Home,
 		clock:                    clk,
@@ -545,8 +587,11 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 		livenessCheck:            opts.LivenessCheck,
 		windowLivenessCheck:      opts.WindowLivenessCheck,
 		batchWindowLivenessCheck: opts.BatchWindowLivenessCheck,
+		dialogCheck:              opts.DialogCheck,
 		onEvent:                  opts.OnEvent,
 		checkInterval:            checkIv,
+		startingCheckInterval:    startingCheckIv,
+		startingStallThreshold:   startingStall,
 		stallThreshold:           opts.StallThreshold,
 		wrapupThreshold:          opts.WrapupThreshold,
 		alertedStall:             map[string]string{},
@@ -626,6 +671,9 @@ func (s *Scheduler) loop(ctx context.Context) {
 func (s *Scheduler) nextWaitDuration() time.Duration {
 	now := s.clock.Now()
 	wait := s.checkInterval
+	if s.startingCheckInterval > 0 && s.startingCheckInterval < wait && s.hasStartingWorker() {
+		wait = s.startingCheckInterval
+	}
 	open, err := s.reminders.ListOpen()
 	if err == nil {
 		for _, r := range open {
@@ -648,6 +696,22 @@ func (s *Scheduler) nextWaitDuration() time.Duration {
 	return wait
 }
 
+func (s *Scheduler) hasStartingWorker() bool {
+	if s.reg == nil {
+		return false
+	}
+	reg, err := s.reg.Read()
+	if err != nil || reg == nil {
+		return false
+	}
+	for _, w := range reg.Workers {
+		if strings.EqualFold(strings.TrimSpace(w.String("status")), "STARTING") {
+			return true
+		}
+	}
+	return false
+}
+
 // Tick runs one deterministic evaluation pass (reminders + stall/dead/wrapup checks)
 // using the injected Clock. Safe to call directly in unit tests.
 func (s *Scheduler) Tick() TickSummary {
@@ -667,6 +731,9 @@ func (s *Scheduler) TickContext(ctx context.Context) TickSummary {
 	sum.DeadWorkers = dead
 	sum.WrapupWorkers = wrapup
 	sum.WindowAlerts = winAlerts
+	if s.dialogCheck != nil && ctx.Err() == nil {
+		s.dialogCheck(ctx)
+	}
 	return sum
 }
 
@@ -777,7 +844,7 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 	if s.reg == nil {
 		return nil, nil, nil, nil
 	}
-	if s.stallThreshold <= 0 && s.wrapupThreshold <= 0 && s.livenessCheck == nil && s.windowLivenessCheck == nil && s.batchWindowLivenessCheck == nil {
+	if s.stallThreshold <= 0 && s.startingStallThreshold <= 0 && s.wrapupThreshold <= 0 && s.livenessCheck == nil && s.windowLivenessCheck == nil && s.batchWindowLivenessCheck == nil {
 		return nil, nil, nil, nil
 	}
 	reg, err := s.reg.Read()
@@ -868,8 +935,8 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 				win = strings.TrimSpace(w.String("window"))
 			}
 			switch res.Status {
-			case WindowStatusGone, WindowStatusServerDown:
-				key := fmt.Sprintf("%s|%s|%s|%s", host, win, w.String("started_at"), res.Status)
+			case WindowStatusGone, WindowStatusServerDown, WindowStatusPaneDead:
+				key := fmt.Sprintf("%s|%s|%s|%s|%s", host, win, w.String("started_at"), res.Status, res.Detail)
 				if s.alertedDead[name] != key {
 					s.alertedDead[name] = key
 					dead = append(dead, name)
@@ -929,23 +996,54 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 			delete(s.alertedDead, name)
 		}
 
-		// 2. Stall detection for STARTING / PROGRESS / WORKING / RUNNING workers
-		if s.stallThreshold > 0 && okTS && IsActiveWorkerStatus(status) {
-			if now.Sub(refTime) >= s.stallThreshold {
+		// 2. Stall detection: STARTING uses shorter startingStallThreshold (default 3m),
+		// while PROGRESS / WORKING / RUNNING use stallThreshold (default 20m).
+		effectiveStall := s.stallThreshold
+		if status == "STARTING" && s.startingStallThreshold > 0 {
+			effectiveStall = s.startingStallThreshold
+		}
+		if effectiveStall > 0 && okTS && IsActiveWorkerStatus(status) {
+			if now.Sub(refTime) >= effectiveStall {
 				key := status + "|" + refTS
 				if s.alertedStall[name] != key {
 					s.alertedStall[name] = key
 					stalled = append(stalled, name)
 					mins := int(now.Sub(refTime).Minutes())
-					msg := cfg.Tr(
-						fmt.Sprintf("[卡死] worker %s 已 %d 分钟无进展汇报（状态 %s），可能已停滞或卡在确认框。", name, mins, status),
-						fmt.Sprintf("[stall] worker %s has been stuck for %d min without report (status %s).", name, mins, status),
-					)
+					var msg string
+					kind := "error"
+					priority := "normal"
+					subtype := "stall"
+					host := strings.TrimSpace(w.String("host"))
+					hostTag := ""
+					if host != "" {
+						hostTag = fmt.Sprintf(" (host=%s)", host)
+					}
+					if status == "STARTING" {
+						subtype = "starting_stall"
+						priority = "urgent"
+						msg = cfg.Tr(
+							fmt.Sprintf("[curia 异常] worker %s%s 处于 STARTING 状态已 %d 分钟无任何进展，可能卡在启动/确认框或远端失联，请立即检查（curia peek %s）。", name, hostTag, mins, name),
+							fmt.Sprintf("[curia error] worker %s%s has been stuck in STARTING for %d min with no progress; check startup/dialog or remote connection (`curia peek %s`).", name, hostTag, mins, name),
+						)
+					} else {
+						msg = cfg.Tr(
+							fmt.Sprintf("[卡死] worker %s%s 已 %d 分钟无进展汇报（状态 %s），可能已停滞或卡在确认框。", name, hostTag, mins, status),
+							fmt.Sprintf("[stall] worker %s%s has been stuck for %d min without report (status %s).", name, hostTag, mins, status),
+						)
+					}
 					toEmit = append(toEmit, pendingAlert{
-						subtype:  "stall",
+						subtype:  subtype,
 						key:      "stall:" + name + ":" + key,
 						text:     msg,
-						priority: "normal",
+						kind:     kind,
+						priority: priority,
+						extra: map[string]any{
+							"worker": name,
+							"status": status,
+							"host":   host,
+							"remote": host != "",
+							"mins":   mins,
+						},
 					})
 				}
 			}
@@ -998,13 +1096,28 @@ func formatWindowAlertMessage(cfg *config.Config, a WindowAlert) (subtype, msg s
 		subtype = "tmux_server_down"
 		if a.Host != "" {
 			msg = cfg.Tr(
-				fmt.Sprintf("[异常] 远端主机 %s 的 tmux server 已宕掉/断开，worker %s（状态 %s，窗口 %s）已失联%s，请立即检查或重新派发。", a.Host, a.Worker, a.Status, winLabel, detailSuffix),
-				fmt.Sprintf("[error] remote tmux server on host %s is down/unreachable; worker %s (status %s, window %s) lost%s.", a.Host, a.Worker, a.Status, winLabel, detailSuffix),
+				fmt.Sprintf("[curia 异常] 远端主机 %s 的 tmux server 已宕掉/断开，worker %s（状态 %s，窗口 %s）已失联%s，请立即检查或重新派发。", a.Host, a.Worker, a.Status, winLabel, detailSuffix),
+				fmt.Sprintf("[curia error] remote tmux server on host %s is down/unreachable; worker %s (status %s, window %s) lost%s.", a.Host, a.Worker, a.Status, winLabel, detailSuffix),
 			)
 		} else {
 			msg = cfg.Tr(
-				fmt.Sprintf("[异常] 本地 tmux server 已宕掉/断开，worker %s（状态 %s，窗口 %s）已失联%s，请立即检查。", a.Worker, a.Status, winLabel, detailSuffix),
-				fmt.Sprintf("[error] local tmux server is down/unreachable; worker %s (status %s, window %s) lost%s.", a.Worker, a.Status, winLabel, detailSuffix),
+				fmt.Sprintf("[curia 异常] 本地 tmux server 已宕掉/断开，worker %s（状态 %s，窗口 %s）已失联%s，请立即检查。", a.Worker, a.Status, winLabel, detailSuffix),
+				fmt.Sprintf("[curia error] local tmux server is down/unreachable; worker %s (status %s, window %s) lost%s.", a.Worker, a.Status, winLabel, detailSuffix),
+			)
+		}
+		return subtype, msg
+	}
+	if a.Reason == WindowStatusPaneDead {
+		subtype = "pane_dead"
+		if a.Host != "" {
+			msg = cfg.Tr(
+				fmt.Sprintf("[curia 异常] 远端 worker %s（host=%s，状态 %s）窗格 %s 进程已异常退出%s，请立即检查或重新派发。", a.Worker, a.Host, a.Status, winLabel, detailSuffix),
+				fmt.Sprintf("[curia error] remote worker %s (host=%s, status %s) pane %s process exited abnormally%s.", a.Worker, a.Host, a.Status, winLabel, detailSuffix),
+			)
+		} else {
+			msg = cfg.Tr(
+				fmt.Sprintf("[curia 异常] 本地 worker %s（状态 %s）窗格 %s 进程已异常退出%s，请立即检查或重新派发。", a.Worker, a.Status, winLabel, detailSuffix),
+				fmt.Sprintf("[curia error] local worker %s (status %s) pane %s process exited abnormally%s.", a.Worker, a.Status, winLabel, detailSuffix),
 			)
 		}
 		return subtype, msg
@@ -1012,13 +1125,13 @@ func formatWindowAlertMessage(cfg *config.Config, a WindowAlert) (subtype, msg s
 	subtype = "window_vanished"
 	if a.Host != "" {
 		msg = cfg.Tr(
-			fmt.Sprintf("[异常] 远端 worker %s（host=%s，状态 %s）对应 tmux 窗口 %s 已消失%s，请检查或重新派发。", a.Worker, a.Host, a.Status, winLabel, detailSuffix),
-			fmt.Sprintf("[error] remote worker %s (host=%s, status %s) tmux window %s vanished%s.", a.Worker, a.Host, a.Status, winLabel, detailSuffix),
+			fmt.Sprintf("[curia 异常] 远端 worker %s（host=%s，状态 %s）对应 tmux 窗口 %s 已消失%s，请检查或重新派发。", a.Worker, a.Host, a.Status, winLabel, detailSuffix),
+			fmt.Sprintf("[curia error] remote worker %s (host=%s, status %s) tmux window %s vanished%s.", a.Worker, a.Host, a.Status, winLabel, detailSuffix),
 		)
 	} else {
 		msg = cfg.Tr(
-			fmt.Sprintf("[异常] 本地 worker %s（状态 %s）对应 tmux 窗口 %s 已消失%s，请检查或重新派发。", a.Worker, a.Status, winLabel, detailSuffix),
-			fmt.Sprintf("[error] local worker %s (status %s) tmux window %s vanished%s.", a.Worker, a.Status, winLabel, detailSuffix),
+			fmt.Sprintf("[curia 异常] 本地 worker %s（状态 %s）对应 tmux 窗口 %s 已消失%s，请检查或重新派发。", a.Worker, a.Status, winLabel, detailSuffix),
+			fmt.Sprintf("[curia error] local worker %s (status %s) tmux window %s vanished%s.", a.Worker, a.Status, winLabel, detailSuffix),
 		)
 	}
 	return subtype, msg

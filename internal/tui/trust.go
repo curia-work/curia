@@ -2,9 +2,13 @@ package tui
 
 import (
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var trustNoOptionSelectedRe = regexp.MustCompile(`(?im)^\s*[>❯›]\s*(?:[1-3]\.\s*)?No\b`)
 
 // TrustClassifyOptions configures workspace trust dialog classification.
 type TrustClassifyOptions struct {
@@ -492,4 +496,144 @@ func ClassifyWorkspaceTrustDialog(dialog *PromptDialog, opts TrustClassifyOption
 		out.AutoHandled = true
 	}
 	return out
+}
+
+func normalizeRemotePOSIXPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s == "~" {
+		return "~"
+	}
+	if strings.HasPrefix(s, "~/") {
+		rest := strings.TrimPrefix(s, "~/")
+		cleaned := path.Clean("/" + rest)
+		if cleaned == "/" {
+			return "~"
+		}
+		return "~" + cleaned
+	}
+	if !strings.HasPrefix(s, "/") {
+		return ""
+	}
+	cleaned := path.Clean(s)
+	return trimTrailingSlashOrRoot(cleaned)
+}
+
+func isRemoteBareRootOrHome(norm string) bool {
+	if norm == "" || norm == "/" || norm == "~" || norm == "/root" {
+		return true
+	}
+	return bareHomeRe.MatchString(norm)
+}
+
+func remoteHomeRelativeSuffix(norm string) (string, bool) {
+	if norm == "" || hasParentTraversal(norm) {
+		return "", false
+	}
+	if strings.HasPrefix(norm, "~/") {
+		rel := strings.Trim(strings.TrimPrefix(norm, "~/"), "/")
+		return rel, rel != ""
+	}
+	if m := userHomePrefixRe.FindString(norm); m != "" {
+		prefix := strings.TrimRight(m, "/")
+		if norm == prefix {
+			return "", false
+		}
+		if strings.HasPrefix(norm, prefix+"/") {
+			rel := strings.Trim(strings.TrimPrefix(norm, prefix+"/"), "/")
+			return rel, rel != ""
+		}
+	}
+	return "", false
+}
+
+// ExactWorkspaceTrustPathMatch strictly validates that trustPath (extracted from a
+// workspace-trust prompt) normalizes to 100% exact equality with the worker's
+// registered working directory (`dir` in registry.json).
+//
+// Security boundaries enforced:
+//   - Rejects empty, truncated ("..." / "…"), or parent-traversal ("..") paths.
+//   - Rejects bare "/" or bare home directories ("~", "/root", "/home/<user>", "/Users/<user>").
+//   - Rejects prefix, parent, or subdirectory mismatches (must be exact 100% match).
+//   - When isRemote is true, performs pure POSIX normalization without consulting local
+//     symlinks or local $HOME; allows matching `~/rel` against `/home/<user>/rel` only
+//     when one path is tilde-relative and the other is under a home root with an identical
+//     non-empty normalized suffix.
+func ExactWorkspaceTrustPathMatch(trustPath, registeredDir string, isRemote bool) bool {
+	cand := cleanCandidatePath(trustPath)
+	reg := strings.TrimSpace(registeredDir)
+	if cand == "" || reg == "" {
+		return false
+	}
+	if hasAnySuffix(cand, "...", "…") || hasAnySuffix(reg, "...", "…") {
+		return false
+	}
+	if hasParentTraversal(cand) || hasParentTraversal(reg) {
+		return false
+	}
+	if shellMetaRe.MatchString(reg) {
+		return false
+	}
+
+	if isRemote {
+		normCand := normalizeRemotePOSIXPath(cand)
+		normReg := normalizeRemotePOSIXPath(reg)
+		if isRemoteBareRootOrHome(normCand) || isRemoteBareRootOrHome(normReg) {
+			return false
+		}
+		candTilde := strings.HasPrefix(normCand, "~/")
+		regTilde := strings.HasPrefix(normReg, "~/")
+		if candTilde == regTilde {
+			return normCand == normReg
+		}
+		// One is ~/rel and the other is /home/<user>/rel (or /Users/<user>/rel or /root/rel).
+		cRel, ok1 := remoteHomeRelativeSuffix(normCand)
+		rRel, ok2 := remoteHomeRelativeSuffix(normReg)
+		return ok1 && ok2 && cRel == rRel
+	}
+
+	realCand := trimTrailingSlashOrRoot(canonicalLocalPath(cand))
+	realReg := trimTrailingSlashOrRoot(canonicalLocalPath(reg))
+	if isBareRootOrHome(realCand) || isBareRootOrHome(realReg) {
+		return false
+	}
+	return realCand == realReg
+}
+
+// TrustConfirmKeys returns the safe tmux key sequence to confirm a verified
+// own-workspace trust dialog for the given CLI agent type, or (nil, false) if
+// confirming would be unsafe (e.g. "No" option is currently highlighted).
+func TrustConfirmKeys(agent string, dialog *PromptDialog, screen string) ([]string, bool) {
+	if dialog == nil || !IsWorkspaceTrustDialog(dialog) {
+		return nil, false
+	}
+	// Check whether "No" is currently highlighted in the dialog area.
+	lines := splitLines(StripANSI(screen))
+	tail := lines
+	if len(tail) > 14 {
+		tail = tail[len(tail)-14:]
+	}
+	if trustNoOptionSelectedRe.MatchString(strings.Join(tail, "\n")) {
+		return nil, false
+	}
+
+	hasOpt1 := len(dialog.Options) > 0 && strings.TrimSpace(dialog.Options[0].Keys) == "1"
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "agy":
+		return []string{"Enter"}, true
+	case "claude":
+		if hasOpt1 {
+			return []string{"1", "Enter"}, true
+		}
+		return []string{"Enter"}, true
+	case "codex":
+		if hasOpt1 {
+			return []string{"1"}, true
+		}
+		return []string{"Enter"}, true
+	default:
+		return []string{"Enter"}, true
+	}
 }
