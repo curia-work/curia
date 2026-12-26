@@ -86,7 +86,11 @@ else
     command -v npm >/dev/null 2>&1 || { echo "ERROR: npm is required to build frontend assets" >&2; exit 1; }
     command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo (Rust) is required to build curia-desktop" >&2; exit 1; }
     (cd "$DESKTOP_DIR" && npm ci && npm run build:renderer)
-    (cd "$DESKTOP_DIR/src-tauri" && cargo build --release)
+    if [ ! -f "$DESKTOP_DIR/dist/index.html" ]; then
+      echo "ERROR: frontend build did not produce $DESKTOP_DIR/dist/index.html" >&2
+      exit 1
+    fi
+    (cd "$DESKTOP_DIR/src-tauri" && cargo build --release --features custom-protocol)
   fi
   SRC_BIN="${CARGO_TARGET_DIR:-$DESKTOP_DIR/src-tauri/target}/release/$BIN_NAME"
   ICON_SVG="$DESKTOP_DIR/public/icon.svg"
@@ -100,6 +104,7 @@ if [ ! -x "$SRC_BIN" ]; then
   echo "ERROR: built binary not found or not executable: $SRC_BIN" >&2
   exit 1
 fi
+
 
 mkdir -p \
   "$BIN_DIR" \

@@ -115,9 +115,12 @@ jobs:
         run: |
           npm ci
           npm run build:renderer
-      - name: Cargo check, test, and clippy
+      - name: Cargo check, test, and clippy (dev + custom-protocol)
         working-directory: desktop/src-tauri
         run: |
           cargo check
           cargo test
           cargo clippy --all-targets -- -D warnings
+          cargo check --features custom-protocol
+          cargo test --features custom-protocol
+          cargo clippy --all-targets --features custom-protocol -- -D warnings
