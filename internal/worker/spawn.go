@@ -498,10 +498,13 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 
 	if isRemote {
 		m.OpenRemoteViewTab(name, workerEntry, cfg, opts.Discuss)
-	} else if opts.Discuss {
-		_ = m.Tmux.SelectWindow(tmuxSock, windowID)
-		if paneID != "" {
-			_ = m.Tmux.SelectPane(tmuxSock, paneID)
+	} else {
+		m.arrangeLocalWorkerSidebar(cfg)
+		if opts.Discuss {
+			_ = m.Tmux.SelectWindow(tmuxSock, windowID)
+			if paneID != "" {
+				_ = m.Tmux.SelectPane(tmuxSock, paneID)
+			}
 		}
 	}
 

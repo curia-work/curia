@@ -717,6 +717,7 @@ func (m *Manager) Adopt(ctx context.Context, opts AdoptOptions) (*AdoptResult, e
 			}
 			return nil
 		})
+		m.arrangeLocalWorkerSidebar(cfg)
 		_ = m.AppendLog(name, "task", fmt.Sprintf("adopted %s (session %s, %s)", label, sid, cwd))
 		return &AdoptResult{
 			Name:      name,
@@ -728,6 +729,7 @@ func (m *Manager) Adopt(ctx context.Context, opts AdoptOptions) (*AdoptResult, e
 		}, nil
 	}
 	if verdict == "dialog" {
+		m.arrangeLocalWorkerSidebar(cfg)
 		_ = m.AppendLog(name, "task", fmt.Sprintf("adopted %s (session %s, %s)", label, sid, cwd))
 		return &AdoptResult{
 			Name:      name,
