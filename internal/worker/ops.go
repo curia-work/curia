@@ -857,6 +857,9 @@ func (m *Manager) View(ctx context.Context, rawName string) (string, error) {
 		if !m.workerAlive(w, cfg) {
 			return "", wrapErr(ErrPrecondition, "%s is not running on %s (status %s)", name, w.String("host"), w.String("status"))
 		}
+		if lw := m.OpenRemoteViewTab(name, w, cfg, true); lw != "" {
+			return fmt.Sprintf("opened mirror tab %s for %s on [%s]", lw, name, w.String("host")), nil
+		}
 		return fmt.Sprintf("%s is running on [%s] window %s (ssh %s tmux attach -t %s)", name, w.String("host"), w.String("window"), w.String("host"), firstNonEmpty(w.String("remote_session"), defaultRemoteTmuxSession)), nil
 	}
 	if !m.workerAlive(w, cfg) {

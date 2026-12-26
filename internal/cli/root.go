@@ -213,6 +213,8 @@ func Run(argv []string) int {
 		return runRemoteAgent(rest)
 	case "remote-mux":
 		return runRemoteMux(rest)
+	case "remote-view":
+		return runRemoteView(rest)
 	case "host":
 		return runHost(rest)
 	case "host-check":

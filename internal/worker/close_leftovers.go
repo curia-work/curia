@@ -138,6 +138,7 @@ func (m *Manager) Close(ctx context.Context, opts CloseOptions) (*CloseResult, e
 	}
 	if win := popped.String("window"); win != "" {
 		if isRemote {
+			m.CloseRemoteViewTab(popped, cfg)
 			opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			_ = m.remoteKillWindow(opCtx, popped, cfg)
 			m.remoteCleanupFiles(opCtx, popped, name, cfg)

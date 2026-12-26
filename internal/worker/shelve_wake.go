@@ -155,6 +155,7 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 		}
 		if w.String("window") != "" {
 			if isRemote {
+				m.CloseRemoteViewTab(w, cfg)
 				opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				_ = m.remoteKillWindow(opCtx, w, cfg)
 				m.remoteCleanupFiles(opCtx, w, name, cfg)
@@ -718,6 +719,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 		if err != nil {
 			return nil, err
 		}
+		m.notifyDaemonRemoteSync(name, hc, bridgeTok, rpaths.CuriaBin, false)
 		winID, err := remoteSpawnTmuxWindow(opCtx, sshCli, hc.TmuxSession, name, cwd, cmdSpec.ShellCommand, cmdSpec.Env)
 		if err != nil {
 			return nil, err
@@ -755,6 +757,9 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 		}); err != nil {
 			_, _ = runSSHCommand(opCtx, sshCli, fmt.Sprintf("tmux kill-window -t %s 2>/dev/null || true", agents.ShellQuote(winID)), "")
 			return nil, err
+		}
+		if updatedW, lerr := m.Registry.Lookup(name, false); lerr == nil && updatedW != nil {
+			m.OpenRemoteViewTab(name, updatedW, cfg, false)
 		}
 		if instruction != "" {
 			from := firstNonEmpty(w.String("delegated_by"), "secretary")

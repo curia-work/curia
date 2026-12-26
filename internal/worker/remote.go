@@ -20,6 +20,7 @@ import (
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
+	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/crypto/ssh"
 )
@@ -388,7 +389,44 @@ func (m *Manager) deployRemoteWorkerFiles(ctx context.Context, client *ssh.Clien
 	} else {
 		rpaths.AgySettings = ""
 	}
+
+	// Ensure remote CLI hooks (e.g. ~/.gemini/config/hooks.json) are installed and any
+	// legacy agentsec-worker hooks are migrated before the worker process starts.
+	if ag.Spec().External && rpaths.CuriaBin != "" {
+		_, _ = remote.SyncRemoteHooks(ctx, client, remote.SyncHooksOptions{
+			RemoteBin: rpaths.CuriaBin,
+			Agents:    []string{ag.Spec().Protocol},
+		})
+	}
 	return rpaths, nil
+}
+
+// notifyDaemonRemoteSync asks the running local curia daemon (via UDS `remote.sync`) to
+// connect the host's HostMux (`curia remote-agent --stdio` -> `~/.curia-remote/agent.sock`)
+// and register or revoke the worker's bridge token synchronously.
+func (m *Manager) notifyDaemonRemoteSync(name string, hc RemoteHostConfig, token, remoteBin string, revoke bool) {
+	sock := config.ControlSocketPath(m.Home)
+	if _, err := os.Stat(sock); err != nil {
+		return
+	}
+	hostSpec := hc.Alias
+	if hostSpec == "" {
+		hostSpec = hc.Target
+	}
+	params := map[string]any{
+		"host":         hostSpec,
+		"worker":       name,
+		"tmux_session": hc.TmuxSession,
+		"revoke":       revoke,
+	}
+	if token != "" {
+		params["token"] = token
+	}
+	if remoteBin != "" {
+		params["remote_bin"] = remoteBin
+	}
+	cli := uds.NewClient(sock)
+	_, _ = cli.Call("remote.sync", params, uds.DefaultContext())
 }
 
 func remoteSpawnTmuxWindow(ctx context.Context, client *ssh.Client, session, name, dir, cmd string, env map[string]string) (string, error) {
@@ -481,6 +519,7 @@ func (m *Manager) remoteCleanupFiles(ctx context.Context, w registry.Worker, nam
 	if err != nil {
 		return
 	}
+	m.notifyDaemonRemoteSync(name, hc, "", "", true)
 	client, closeFn, err := m.dialRemote(ctx, hc)
 	if err != nil {
 		return

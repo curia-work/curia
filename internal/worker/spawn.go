@@ -413,6 +413,7 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 		if err := m.stageSpawningWorker(name, workerEntry); err == nil {
 			staged = true
 		}
+		m.notifyDaemonRemoteSync(name, hc, bridgeTok, rpaths.CuriaBin, false)
 		windowID, err = remoteSpawnTmuxWindow(opCtx, sshCli, hc.TmuxSession, name, project, cmdSpec.SpawnCommand, cmdSpec.Env)
 		if err != nil {
 			cleanupOnError()
@@ -495,7 +496,9 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 	committed = true
 	staged = false
 
-	if !isRemote && opts.Discuss {
+	if isRemote {
+		m.OpenRemoteViewTab(name, workerEntry, cfg, opts.Discuss)
+	} else if opts.Discuss {
 		_ = m.Tmux.SelectWindow(tmuxSock, windowID)
 		if paneID != "" {
 			_ = m.Tmux.SelectPane(tmuxSock, paneID)
