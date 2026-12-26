@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/curia-work/curia/internal/agents"
@@ -601,4 +604,141 @@ func (m *Manager) remoteCapturePane(ctx context.Context, w registry.Worker, line
 		extra = fmt.Sprintf(" -S -%d", lines)
 	}
 	return runSSHCommand(ctx, client, fmt.Sprintf("tmux capture-pane -p -J%s -t %s", extra, agents.ShellQuote(win)), "")
+}
+
+// syncRemoteAttachmentViaDaemon tries to sync a local file via the running local daemon's
+// UDS `remote.sync_attachments` RPC (which reuses the daemon's persistent HostMux SSH connection).
+// Returns (res, handled, err). When handled==false, callers should fall back to direct SSH/SFTP.
+// Context cancellation and RPC timeout return handled==true so large uploads are never double-sent.
+func (m *Manager) syncRemoteAttachmentViaDaemon(ctx context.Context, hc RemoteHostConfig, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	sock := config.ControlSocketPath(m.Home)
+	if _, err := os.Stat(sock); err != nil {
+		return nil, false, nil
+	}
+	hostSpec := hc.Alias
+	if hostSpec == "" {
+		hostSpec = hc.Target
+	}
+	cli := uds.NewClient(sock)
+	rpcCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	resp, err := cli.CallContext(rpcCtx, "remote.sync_attachments", map[string]any{
+		"host":            hostSpec,
+		"tmux_session":    hc.TmuxSession,
+		"path":            localPath,
+		"allow_non_image": allowNonImage,
+	}, uds.DefaultContext())
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return nil, true, fmt.Errorf("daemon remote attachment sync timed out: %w", err)
+		}
+		return nil, false, nil
+	}
+	if resp == nil {
+		return nil, false, nil
+	}
+	if resp.Error != nil {
+		// Method unsupported by older daemon -> fall back to direct SSH.
+		if resp.Error.Code == uds.ErrMethodNotFound {
+			return nil, false, nil
+		}
+		return nil, true, fmt.Errorf("%s", resp.Error.Message)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok || resMap == nil {
+		return nil, false, nil
+	}
+	if skipped, _ := resMap["skipped"].(bool); skipped {
+		return nil, false, nil
+	}
+	if rawErrs, ok := resMap["errors"].(map[string]any); ok {
+		if msg, exists := rawErrs[localPath]; exists && fmt.Sprint(msg) != "" {
+			return nil, true, fmt.Errorf("%s", fmt.Sprint(msg))
+		}
+	}
+	if rawList, ok := resMap["results"].([]any); ok && len(rawList) > 0 {
+		if b, jerr := json.Marshal(rawList[0]); jerr == nil {
+			var parsed remote.AttachmentSyncResult
+			if json.Unmarshal(b, &parsed) == nil && parsed.RemotePath != "" {
+				return &parsed, true, nil
+			}
+		}
+	}
+	return nil, false, nil
+}
+
+// rewriteRemoteMessageAttachments detects local `[Attachments]` / `附图：` / explicit local image
+// paths in text, uploads existing local files to the remote host via SFTP (reusing daemon HostMux
+// when available, else a single direct Go SSH+SFTP connection), and rewrites paths in-place.
+func (m *Manager) rewriteRemoteMessageAttachments(ctx context.Context, w registry.Worker, text string, cfg *config.Config) (rewritten string, synced []string, warnings []string) {
+	if w == nil || strings.TrimSpace(w.String("host")) == "" {
+		return text, nil, nil
+	}
+	if !strings.Contains(text, "/") && !strings.Contains(text, "~") {
+		return text, nil, nil
+	}
+	hc, err := remoteHostFromWorker(w, cfg)
+	if err != nil {
+		return text, nil, []string{fmt.Sprintf("resolve remote host for attachment sync: %v", err)}
+	}
+
+	var (
+		syncer  *remote.AttachmentSyncer
+		closeFn func() error
+	)
+	defer func() {
+		if syncer != nil {
+			_ = syncer.Close()
+		}
+		if closeFn != nil {
+			_ = closeFn()
+		}
+	}()
+
+	ensureDirectSyncer := func(sctx context.Context) (*remote.AttachmentSyncer, error) {
+		if syncer != nil {
+			return syncer, nil
+		}
+		dialCtx, cancel := context.WithTimeout(sctx, 30*time.Second)
+		defer cancel()
+		cli, cf, derr := m.dialRemote(dialCtx, hc)
+		if derr != nil {
+			return nil, derr
+		}
+		closeFn = cf
+		syncer = remote.NewAttachmentSyncer(cli, remote.AttachmentSyncOptions{})
+		return syncer, nil
+	}
+
+	rw := remote.RewriteMessageAttachments(ctx, text, func(sctx context.Context, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, error) {
+		if res, handled, derr := m.syncRemoteAttachmentViaDaemon(sctx, hc, localPath, allowNonImage); handled {
+			return res, derr
+		}
+		s, serr := ensureDirectSyncer(sctx)
+		if serr != nil {
+			return nil, serr
+		}
+		opCtx, cancel := context.WithTimeout(sctx, 45*time.Second)
+		defer cancel()
+		return s.SyncFile(opCtx, localPath, remote.AttachmentSyncOptions{
+			AllowNonImage: allowNonImage,
+		})
+	})
+
+	for _, sr := range rw.Synced {
+		if sr.RemotePath != "" {
+			synced = append(synced, sr.RemotePath)
+		}
+	}
+	return rw.Text, synced, rw.Warnings
 }

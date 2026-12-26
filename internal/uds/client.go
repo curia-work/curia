@@ -2,6 +2,7 @@ package uds
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,35 +24,72 @@ func NewClient(sockPath string) *Client {
 	return &Client{SocketPath: sockPath}
 }
 
-// Call executes a single unary RPC request and returns the Response frame.
-func (c *Client) Call(method string, params map[string]any, ctx *RequestContext) (*Response, error) {
-	conn, err := net.DialTimeout("unix", c.SocketPath, DialTimeout)
+// Call executes a single unary RPC request using the default UnaryReadTimeout.
+func (c *Client) Call(method string, params map[string]any, reqCtx *RequestContext) (*Response, error) {
+	return c.CallContext(context.Background(), method, params, reqCtx)
+}
+
+// CallContext executes a single unary RPC request honoring ctx cancellation and deadline.
+// When ctx has no deadline, UnaryReadTimeout is applied as the default deadline.
+func (c *Client) CallContext(ctx context.Context, method string, params map[string]any, reqCtx *RequestContext) (*Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: DialTimeout}
+	conn, err := dialer.DialContext(ctx, "unix", c.SocketPath)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(UnaryReadTimeout))
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
+	ctxDeadline, hasCtxDeadline := ctx.Deadline()
+	if hasCtxDeadline {
+		_ = conn.SetDeadline(ctxDeadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(UnaryReadTimeout))
+	}
+
+	normalizeErr := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if hasCtxDeadline {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return context.DeadlineExceeded
+			}
+		}
+		return err
+	}
+
 	id := fmt.Sprintf("req-%d", atomic.AddUint64(&reqCounter, 1))
 	req := Request{
 		V:      ProtocolVersion,
 		ID:     id,
 		Method: method,
 		Params: params,
-		Ctx:    ctx,
+		Ctx:    reqCtx,
 	}
 	b, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := conn.Write(append(b, '\n')); err != nil {
-		return nil, err
+		return nil, normalizeErr(err)
 	}
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	line, tooLarge, err := readNDJSONLine(reader)
 	if err != nil {
-		return nil, err
+		return nil, normalizeErr(err)
 	}
 	if tooLarge {
 		return nil, errors.New("UDS response exceeded 4 MiB limit")

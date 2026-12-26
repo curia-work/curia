@@ -37,10 +37,11 @@ type activeWatcher struct {
 
 // Server is the UDS Control Server implementing curia.uds.control-rpc.v1.
 type Server struct {
-	Home         string
-	SocketPath   string
-	Service      *Service
-	OnRemoteSync func(ctx context.Context, params map[string]any) (map[string]any, error)
+	Home                    string
+	SocketPath              string
+	Service                 *Service
+	OnRemoteSync            func(ctx context.Context, params map[string]any) (map[string]any, error)
+	OnRemoteSyncAttachments func(ctx context.Context, params map[string]any) (map[string]any, error)
 
 	startedAt time.Time
 	ln        net.Listener
@@ -475,6 +476,21 @@ func (s *Server) dispatchUnary(req Request) Response {
 		}
 		syncCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		res, err := s.OnRemoteSync(syncCtx, p)
+		cancel()
+		if err != nil {
+			return errResponse(req.ID, ErrInternalError, err.Error(), 1)
+		}
+		if res == nil {
+			res = map[string]any{"ok": true}
+		}
+		return okResponse(req.ID, res, 0)
+
+	case "remote.sync_attachments":
+		if s.OnRemoteSyncAttachments == nil {
+			return okResponse(req.ID, map[string]any{"ok": false, "skipped": true}, 0)
+		}
+		syncCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		res, err := s.OnRemoteSyncAttachments(syncCtx, p)
 		cancel()
 		if err != nil {
 			return errResponse(req.ID, ErrInternalError, err.Error(), 1)

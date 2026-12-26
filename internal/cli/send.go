@@ -78,6 +78,9 @@ func runSend(args []string) int {
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
 	fmt.Println(res.Message)
 	return 0
 }

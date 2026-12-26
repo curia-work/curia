@@ -317,6 +317,22 @@ func (s *AttachmentStore) Get(id string) map[string]any {
 	return s.loadIndexLocked()[id]
 }
 
+// FindBySHA256Prefix returns the first attachment record whose sha256 starts with prefix (>= 12 hex chars).
+func (s *AttachmentStore) FindBySHA256Prefix(prefix string) map[string]any {
+	p := strings.ToLower(strings.TrimSpace(prefix))
+	if len(p) < 12 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.loadIndexLocked() {
+		if sha, ok := rec["sha256"].(string); ok && strings.HasPrefix(strings.ToLower(sha), p) {
+			return rec
+		}
+	}
+	return nil
+}
+
 // ---------- Review Bundles Store ----------
 
 type ReviewStore struct {
