@@ -293,6 +293,33 @@ type RealTranscriptProvider struct {
 	captureScreen func(session string) string
 }
 
+func claudeConfigDirForHome(home string) string {
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
+		return v
+	}
+	if home == "" {
+		return ""
+	}
+	cfg := config.Load(home)
+	if cfg.Raw == nil {
+		return ""
+	}
+	raw, _ := cfg.Raw["claude_config_dir"].(string)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		if uh, err := os.UserHomeDir(); err == nil && uh != "" {
+			if raw == "~" {
+				return uh
+			}
+			return filepath.Join(uh, raw[2:])
+		}
+	}
+	return raw
+}
+
 func NewRealTranscriptProvider(
 	home string,
 	tuiProv TUIProvider,
@@ -304,7 +331,10 @@ func NewRealTranscriptProvider(
 	}
 	var st *transcript.Streamer
 	if home != "" {
-		st = transcript.NewStreamer(transcript.StreamerOptions{StateDir: home})
+		st = transcript.NewStreamer(transcript.StreamerOptions{
+			StateDir:  home,
+			ClaudeDir: claudeConfigDirForHome(home),
+		})
 	}
 	return &RealTranscriptProvider{
 		home:          home,
@@ -321,7 +351,10 @@ func (p *RealTranscriptProvider) streamerFor(home string) *transcript.Streamer {
 	if p.streamer != nil && (home == "" || home == p.home) {
 		return p.streamer
 	}
-	st := transcript.NewStreamer(transcript.StreamerOptions{StateDir: home})
+	st := transcript.NewStreamer(transcript.StreamerOptions{
+		StateDir:  home,
+		ClaudeDir: claudeConfigDirForHome(home),
+	})
 	if p.home == "" || p.home == home {
 		p.home = home
 		p.streamer = st
