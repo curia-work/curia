@@ -126,3 +126,24 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Curia Workbench");
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(dev))]
+    #[test]
+    fn embedded_frontend_dist_contains_index_html() {
+        use tauri::utils::assets::AssetKey;
+
+        let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let asset = ctx
+            .assets()
+            .get(&AssetKey::from("index.html"))
+            .expect("custom-protocol build must embed frontendDist/index.html");
+        let html = std::str::from_utf8(asset.as_ref())
+            .expect("embedded index.html must be valid UTF-8");
+        assert!(
+            html.contains("Curia Workbench") && html.contains("id=\"root\""),
+            "embedded index.html should be the built Curia Workbench SPA"
+        );
+    }
+}
