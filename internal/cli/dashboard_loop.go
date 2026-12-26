@@ -291,9 +291,9 @@ func lookupWorkerWindow(ctrl *secretary.Controller, workerName string) string {
 	if !ok {
 		return ""
 	}
-	win := w.String("local_window")
-	if win == "" {
-		win = w.String("window")
+	win := w.String("window")
+	if w.String("host") != "" {
+		win = w.String("local_window")
 	}
 	if win == "" {
 		return ""
