@@ -302,6 +302,20 @@ func (c *Controller) ArrangeWorkerSidebar(window, name, mainPane string) error {
 	if len(panes) == 0 && mainPane == "" {
 		return nil
 	}
+	// Never attach a worker sidebar to the secretary window (guards against remote window IDs
+	// like "@0" colliding with local secretary window "@0").
+	for _, p := range panes {
+		if p.Role == "secretary" || IsDashPane(p.Role) {
+			return nil
+		}
+	}
+	cfg := c.cfg()
+	if secPane := c.Tmux.SecretaryPane(cfg.TmuxSession); secPane != "" {
+		secWin := strings.TrimSpace(c.Tmux.RunQuiet("display", "-p", "-t", secPane, "#{window_id}"))
+		if secWin != "" && secWin == window {
+			return nil
+		}
+	}
 	main := mainPane
 	if main == "" {
 		for _, p := range panes {
@@ -327,7 +341,6 @@ func (c *Controller) ArrangeWorkerSidebar(window, name, mainPane string) error {
 		return nil
 	}
 	_, _ = c.Tmux.Run("set-option", "-p", "-t", main, "@curia-role", WorkerMainRole)
-	cfg := c.cfg()
 	winWidth, _ := strconv.Atoi(strings.TrimSpace(c.Tmux.RunQuiet("display", "-p", "-t", main, "#{window_width}")))
 	minCols := configIntDefault(cfg, "worker_sidebar_min", WorkerSidebarMinCols)
 	want := configBoolDefault(cfg, "worker_sidebar", true) && winWidth >= minCols
@@ -396,9 +409,11 @@ func (c *Controller) ArrangeAllWorkerSidebars() {
 		if w.String("status") == "SHELVED" {
 			continue
 		}
-		win := w.String("local_window")
-		if win == "" {
-			win = w.String("window")
+		// Remote workers MUST ONLY target their local mirror tab (`local_window`);
+		// never fall back to remote `window` (e.g. "@0"), which collides with local secretary "@0".
+		win := w.String("window")
+		if w.String("host") != "" {
+			win = w.String("local_window")
 		}
 		if win != "" && alive[win] {
 			_ = c.ArrangeWorkerSidebar(win, name, "")

@@ -717,11 +717,16 @@ func (c *Controller) buildStatusPane(cols int, opts DashRenderOptions) ([]DashSe
 			word = cfg.Tr("讨论中", "discussing")
 			color = StyleCyan
 		}
-		win := w.String("local_window")
-		if win == "" {
-			win = w.String("window")
+		var isAlive bool
+		if w.String("host") != "" {
+			lw := w.String("local_window")
+			// For remote workers, only check local_window against local AliveWins when present;
+			// never match remote `window` (e.g. "@0") against local tmux window IDs.
+			isAlive = opts.AliveWins == nil || lw == "" || opts.AliveWins[lw]
+		} else {
+			win := w.String("window")
+			isAlive = opts.AliveWins == nil || (win != "" && opts.AliveWins[win])
 		}
-		isAlive := opts.AliveWins == nil || (win != "" && opts.AliveWins[win])
 		if opts.AliveWins != nil && !isAlive && look.group < 3 && st != "FAILED" {
 			word += cfg.Tr("·关", "·closed")
 		}
