@@ -2,5 +2,7 @@ desktop/node_modules/
 desktop/dist/
 desktop/out/
 desktop/release/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
 dist-go/
 build/

@@ -54,7 +54,8 @@ const EMPTY_SESSIONS: SessionSummary[] = [];
 
 export const MainWorkspace: React.FC = React.memo(() => {
   const { t } = useI18n();
-  const isElectron = getDesktopBridge().isElectron;
+  const bridge = getDesktopBridge();
+  const isElectron = bridge.hasCustomTitlebar ?? bridge.isElectron;
   const {
     selectedServerId,
     activeSessionName,

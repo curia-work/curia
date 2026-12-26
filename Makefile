@@ -34,13 +34,13 @@ build-go-ui:
 
 check-zero-python:
 	@set -e; \
-	PY_FILES=$$(find . \( -path ./.git -o -path ./desktop/node_modules -o -path ./desktop/dist -o -path ./dist-go -o -path ./build \) -prune -o \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements*.txt' -o -name 'setup.py' -o -name 'setup.cfg' -o -name 'Pipfile' -o -name 'poetry.lock' \) -print); \
+	PY_FILES=$$(find . \( -path ./.git -o -path ./desktop/node_modules -o -path ./desktop/dist -o -path ./desktop/src-tauri/target -o -path ./dist-go -o -path ./build \) -prune -o \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements*.txt' -o -name 'setup.py' -o -name 'setup.cfg' -o -name 'Pipfile' -o -name 'poetry.lock' \) -print); \
 	if [ -n "$$PY_FILES" ]; then \
 		echo "ERROR: zero-Python static gate failed; found forbidden files:" >&2; \
 		echo "$$PY_FILES" >&2; \
 		exit 1; \
 	fi; \
-	PY_SHEBANGS=$$(find . \( -path ./.git -o -path ./desktop/node_modules -o -path ./desktop/dist -o -path ./dist-go -o -path ./build \) -prune -o -type f -exec sh -c 'for f; do IFS= read -r line < "$$f" 2>/dev/null || continue; case "$$line" in "#!"*python*) printf "%s: %s\n" "$$f" "$$line" ;; esac; done' _ {} +); \
+	PY_SHEBANGS=$$(find . \( -path ./.git -o -path ./desktop/node_modules -o -path ./desktop/dist -o -path ./desktop/src-tauri/target -o -path ./dist-go -o -path ./build \) -prune -o -type f -exec sh -c 'for f; do IFS= read -r line < "$$f" 2>/dev/null || continue; case "$$line" in "#!"*python*) printf "%s: %s\n" "$$f" "$$line" ;; esac; done' _ {} +); \
 	if [ -n "$$PY_SHEBANGS" ]; then \
 		echo "ERROR: zero-Python static gate failed; found Python shebang scripts:" >&2; \
 		echo "$$PY_SHEBANGS" >&2; \

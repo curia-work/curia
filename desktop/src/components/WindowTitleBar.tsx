@@ -34,7 +34,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = React.memo(({
   onMaximizedChange,
 }) => {
   const bridge = getDesktopBridge();
-  const isElectron = bridge.isElectron;
+  const isElectron = bridge.hasCustomTitlebar ?? bridge.isElectron;
   const { t } = useI18n();
   const { remoteLabel, activeSessionName, openSettingsModal } = useWorkbenchStore(
     useShallow((s) => {
