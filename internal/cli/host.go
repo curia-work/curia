@@ -983,11 +983,46 @@ func runHostSync(args []string) int {
 			return binPath, nil
 		})
 	}
+	var onProgress func(remote.DeployProgress)
+	printedProgress := false
+	if !pa.bools["json"] {
+		started := time.Now()
+		lastPrint := time.Time{}
+		onProgress = func(p remote.DeployProgress) {
+			now := time.Now()
+			if !p.Done && !lastPrint.IsZero() && now.Sub(lastPrint) < 500*time.Millisecond {
+				return
+			}
+			lastPrint = now
+			pct := 0
+			if p.TotalBytes > 0 {
+				pct = int(p.BytesSent * 100 / p.TotalBytes)
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			elapsed := now.Sub(started).Seconds()
+			rateStr := ""
+			if elapsed > 0.1 && p.WireBytesSent > 0 {
+				rateStr = fmt.Sprintf(", %.1f MiB/s", float64(p.WireBytesSent)/(1024*1024)/elapsed)
+			}
+			fmt.Fprintf(os.Stderr, "\rhost sync %s: uploading via %s %.1f/%.1f MiB (%d%%%s)   ",
+				view.Target, p.Method,
+				float64(p.BytesSent)/(1024*1024),
+				float64(p.TotalBytes)/(1024*1024),
+				pct, rateStr)
+			printedProgress = true
+		}
+	}
 	res, err := remote.EnsureRemoteBinary(ctx, bundle.Client, remote.DeployOptions{
-		RemoteDir: remoteDir,
-		Version:   Version,
-		Provider:  provider,
+		RemoteDir:  remoteDir,
+		Version:    Version,
+		Provider:   provider,
+		OnProgress: onProgress,
 	})
+	if printedProgress {
+		fmt.Fprintln(os.Stderr)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "host sync %s: %v\n", view.Target, err)
 		return 1
@@ -1001,6 +1036,8 @@ func runHostSync(args []string) int {
 	verb := "synced"
 	if res.Skipped {
 		verb = "up-to-date"
+	} else if res.Method != "" {
+		verb = fmt.Sprintf("synced (%s, %.1f MiB wire)", res.Method, float64(res.WireBytes)/(1024*1024))
 	}
 	fmt.Printf("host sync %s (%s/%s): %s -> %s (%s)\n",
 		view.Target, res.RemoteOS, res.RemoteArch, verb, res.RemoteBinaryPath, res.SHA256[:min(12, len(res.SHA256))])
