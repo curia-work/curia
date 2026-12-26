@@ -21,6 +21,7 @@ pub struct AppState {
     pub curia_home: PathBuf,
     pub daemon_started_by_shell: AtomicBool,
     pub quitting: AtomicBool,
+    pub quit_in_progress: AtomicBool,
     pub bootstrap_lock: Mutex<()>,
     pub last_bootstrap: Mutex<Option<BootstrapState>>,
 }
@@ -75,7 +76,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     let app_state = AppState {
         curia_home: resolve_curia_home(), daemon_started_by_shell: AtomicBool::new(false),
-        quitting: AtomicBool::new(false), bootstrap_lock: Mutex::new(()), last_bootstrap: Mutex::new(None),
+        quitting: AtomicBool::new(false), quit_in_progress: AtomicBool::new(false),
+        bootstrap_lock: Mutex::new(()), last_bootstrap: Mutex::new(None),
     };
     tauri::Builder::default()
         .manage(app_state)

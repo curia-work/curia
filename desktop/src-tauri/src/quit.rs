@@ -1,7 +1,7 @@
 use crate::daemon::{query_active_sub_workers, read_daemon_info, stop_active_sub_workers, stop_daemon, ActiveWorker};
 use serde::Serialize;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 
@@ -18,6 +18,8 @@ pub struct QuitContext {
     pub daemon_running: bool,
     pub daemon_started_by_shell: bool,
     pub active_workers: Vec<ActiveWorker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_query_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +28,34 @@ pub enum QuitPlan {
     Confirm { title: String, message: String },
 }
 
+pub struct QuitInProgressGuard<F: FnOnce()> {
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for QuitInProgressGuard<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.on_drop.take() {
+            release();
+        }
+    }
+}
+
+pub fn try_begin_quit<F: FnOnce()>(flag: &AtomicBool, on_drop: F) -> Option<QuitInProgressGuard<F>> {
+    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| QuitInProgressGuard { on_drop: Some(on_drop) })
+}
+
 pub fn build_quit_plan(ctx: &QuitContext) -> QuitPlan {
+    if let Some(err) = ctx.worker_query_error.as_deref() {
+        let detail = if err.trim().is_empty() { "查询超时或连接失败" } else { err.trim() };
+        return QuitPlan::Confirm {
+            title: "无法确认后台 Sub Worker 状态".into(),
+            message: format!(
+                "查询本地 Daemon 在跑任务状态失败或超时（状态未知）：\n{detail}\n\n为避免误杀正在运行的后台任务，请选择退出方式：\n• {BTN_QUIT_SHELL_ONLY}：仅退出桌面界面，保留本地 Daemon 继续运行\n• {BTN_STOP_ALL_AND_QUIT}：强制停止本地 Daemon 并彻底退出\n• {BTN_CANCEL}：取消退出"
+            ),
+        };
+    }
     if ctx.active_workers.is_empty() {
         return QuitPlan::ImmediateExit { stop_daemon: ctx.daemon_running };
     }
@@ -55,8 +84,31 @@ pub fn map_dialog_result(res: &MessageDialogResult) -> QuitChoice {
 
 pub fn collect_quit_context(home: &Path, daemon_started_by_shell: bool) -> QuitContext {
     let info = read_daemon_info(home);
-    let active_workers = if info.found { query_active_sub_workers(&info.url, &info.token).unwrap_or_default() } else { Vec::new() };
-    QuitContext { daemon_running: info.found, daemon_started_by_shell, active_workers }
+    if !info.found {
+        return QuitContext {
+            daemon_running: false,
+            daemon_started_by_shell,
+            active_workers: Vec::new(),
+            worker_query_error: None,
+        };
+    }
+    match query_active_sub_workers(&info.url, &info.token) {
+        Ok(active_workers) => QuitContext {
+            daemon_running: true,
+            daemon_started_by_shell,
+            active_workers,
+            worker_query_error: None,
+        },
+        Err(err) => {
+            eprintln!("[curia-desktop] failed to query active sub-workers before quit: {err}");
+            QuitContext {
+                daemon_running: true,
+                daemon_started_by_shell,
+                active_workers: Vec::new(),
+                worker_query_error: Some(err),
+            }
+        }
+    }
 }
 
 pub fn execute_quit_choice(app: &AppHandle, home: &Path, choice: QuitChoice, workers: &[ActiveWorker]) {
@@ -76,7 +128,23 @@ pub fn execute_quit_choice(app: &AppHandle, home: &Path, choice: QuitChoice, wor
 }
 
 pub fn handle_quit_request(app: AppHandle) {
+    let guard = {
+        let st = app.state::<crate::AppState>();
+        if st.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        let app_for_drop = app.clone();
+        match try_begin_quit(&st.quit_in_progress, move || {
+            if let Some(s) = app_for_drop.try_state::<crate::AppState>() {
+                s.quit_in_progress.store(false, Ordering::SeqCst);
+            }
+        }) {
+            Some(g) => g,
+            None => return,
+        }
+    };
     std::thread::spawn(move || {
+        let _guard = guard;
         let (home, started) = {
             let st = app.state::<crate::AppState>();
             (st.curia_home.clone(), st.daemon_started_by_shell.load(Ordering::SeqCst))
@@ -101,17 +169,58 @@ pub fn handle_quit_request(app: AppHandle) {
 mod tests {
     use super::*;
     #[test]
-    fn immediate_exit_when_no_active_sub_workers() {
-        let running = QuitContext { daemon_running: true, daemon_started_by_shell: true, active_workers: vec![] };
+    fn immediate_exit_when_confirmed_zero_active_sub_workers() {
+        let running = QuitContext {
+            daemon_running: true,
+            daemon_started_by_shell: true,
+            active_workers: vec![],
+            worker_query_error: None,
+        };
         assert_eq!(build_quit_plan(&running), QuitPlan::ImmediateExit { stop_daemon: true });
-        let stopped = QuitContext { daemon_running: false, daemon_started_by_shell: false, active_workers: vec![] };
+        let stopped = QuitContext {
+            daemon_running: false,
+            daemon_started_by_shell: false,
+            active_workers: vec![],
+            worker_query_error: None,
+        };
         assert_eq!(build_quit_plan(&stopped), QuitPlan::ImmediateExit { stop_daemon: false });
     }
+
+    #[test]
+    fn fail_closed_confirm_when_worker_query_fails_or_times_out() {
+        let ctx = QuitContext {
+            daemon_running: true,
+            daemon_started_by_shell: true,
+            active_workers: vec![],
+            worker_query_error: Some("request timed out after 4s".into()),
+        };
+        match build_quit_plan(&ctx) {
+            QuitPlan::Confirm { title, message } => {
+                assert!(title.contains("无法确认"), "unexpected title: {title}");
+                assert!(message.contains("状态未知"));
+                assert!(message.contains("request timed out after 4s"));
+                assert!(message.contains(BTN_QUIT_SHELL_ONLY));
+                assert!(message.contains(BTN_STOP_ALL_AND_QUIT));
+                assert!(message.contains(BTN_CANCEL));
+            }
+            other => panic!("expected fail-closed Confirm, got: {other:?}"),
+        }
+
+        // Even an empty error string must fail closed (never silently kill daemon).
+        let empty_err = QuitContext {
+            worker_query_error: Some(String::new()),
+            ..ctx
+        };
+        assert!(matches!(build_quit_plan(&empty_err), QuitPlan::Confirm { .. }));
+    }
+
     #[test]
     fn confirms_and_maps_three_way_results() {
         let ctx = QuitContext {
-            daemon_running: true, daemon_started_by_shell: true,
+            daemon_running: true,
+            daemon_started_by_shell: true,
             active_workers: vec![ActiveWorker { name: "feat-auth".into(), status: "running".into(), raw_state: "WORKING".into(), engine: "claude".into() }],
+            worker_query_error: None,
         };
         match build_quit_plan(&ctx) {
             QuitPlan::Confirm { title, message } => assert!(title.contains("1") && message.contains("feat-auth") && message.contains(BTN_QUIT_SHELL_ONLY)),
@@ -121,5 +230,34 @@ mod tests {
         assert_eq!(map_dialog_result(&MessageDialogResult::No), QuitChoice::StopWorkersAndQuit);
         assert_eq!(map_dialog_result(&MessageDialogResult::Cancel), QuitChoice::Cancel);
         assert_eq!(map_dialog_result(&MessageDialogResult::Custom(BTN_STOP_ALL_AND_QUIT.into())), QuitChoice::StopWorkersAndQuit);
+    }
+
+    #[test]
+    fn quit_in_progress_guard_blocks_reentry_and_resets_on_drop_and_panic() {
+        let flag = AtomicBool::new(false);
+        {
+            let _g1 = try_begin_quit(&flag, || flag.store(false, Ordering::SeqCst))
+                .expect("first acquire must succeed");
+            assert!(flag.load(Ordering::SeqCst));
+            // Re-entrant acquire while dialog is open must be rejected.
+            assert!(try_begin_quit(&flag, || flag.store(false, Ordering::SeqCst)).is_none());
+        }
+        // After guard drops (e.g. user clicked Cancel), flag is reset to false and next quit succeeds.
+        assert!(!flag.load(Ordering::SeqCst));
+        {
+            let _g2 = try_begin_quit(&flag, || flag.store(false, Ordering::SeqCst))
+                .expect("acquire after cancel must succeed");
+            assert!(flag.load(Ordering::SeqCst));
+        }
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // Even on panic inside guarded scope, RAII Drop restores flag to false.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = try_begin_quit(&flag, || flag.store(false, Ordering::SeqCst))
+                .expect("acquire before panic");
+            panic!("simulated dialog failure");
+        }));
+        assert!(res.is_err());
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

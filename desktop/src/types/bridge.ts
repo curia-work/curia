@@ -186,6 +186,7 @@ export interface QuitContext {
   daemonRunning: boolean;
   daemonStartedByShell: boolean;
   activeWorkers: QuitActiveWorker[];
+  workerQueryError?: string;
 }
 
 export type QuitExecutionMode = 'shell_only' | 'stop_all' | 'cancel';

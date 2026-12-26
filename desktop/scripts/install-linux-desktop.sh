@@ -38,7 +38,7 @@ Usage: install-linux-desktop.sh [--from-dir DIR] [--no-build] [--uninstall]
 
 Options:
   --from-dir DIR  install prebuilt curia-desktop binary & icons from DIR
-  --no-build      skip npm/cargo build and install from desktop/src-tauri/target/release
+  --no-build      skip npm/cargo build and install from ${CARGO_TARGET_DIR:-desktop/src-tauri/target}/release
   --uninstall     cleanly remove curia-desktop, desktop entry, and installed icons
 EOF
       exit 0
@@ -88,7 +88,7 @@ else
     (cd "$DESKTOP_DIR" && npm ci && npm run build:renderer)
     (cd "$DESKTOP_DIR/src-tauri" && cargo build --release)
   fi
-  SRC_BIN="$DESKTOP_DIR/src-tauri/target/release/$BIN_NAME"
+  SRC_BIN="${CARGO_TARGET_DIR:-$DESKTOP_DIR/src-tauri/target}/release/$BIN_NAME"
   ICON_SVG="$DESKTOP_DIR/public/icon.svg"
   ICON_32="$DESKTOP_DIR/src-tauri/icons/32x32.png"
   ICON_128="$DESKTOP_DIR/src-tauri/icons/128x128.png"

@@ -117,13 +117,41 @@ pub async fn pick_files(app: AppHandle) -> Result<Vec<PickedFileAttachment>, Str
     }).await.map_err(|e| e.to_string())?
 }
 
+pub(crate) fn validate_external_http_url(raw: &str) -> Result<&str, String> {
+    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7f) {
+        return Err("URL contains forbidden control characters".into());
+    }
+    let trimmed = raw.trim();
+    let after_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else {
+        return Err("only http/https URLs are allowed".into());
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err("URL has malformed IPv6 host".into());
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return Err("URL has malformed host".into());
+        }
+        ipv6
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("URL must include a valid non-empty host".into());
+    }
+    Ok(trimmed)
+}
+
 #[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err("only http/https URLs are allowed".into());
-    }
-    app.opener().open_url(trimmed, None::<&str>).map(|_| true).map_err(|e| e.to_string())
+    let valid = validate_external_http_url(&url)?;
+    app.opener().open_url(valid, None::<&str>).map(|_| true).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -164,5 +192,44 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("gif") => "image/gif", Some("svg") => "image/svg+xml", Some("pdf") => "application/pdf",
         Some("json") => "application/json", Some("md") => "text/markdown", Some("txt" | "log") => "text/plain",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_external_http_url_accepts_case_insensitive_http_https_with_host() {
+        for ok in [
+            "https://curia.work",
+            "HTTPS://CURIA.WORK/docs?q=1",
+            "Http://127.0.0.1:17830/health",
+            "  https://[::1]:8080/status  ",
+            "hTtPs://example.com#top",
+        ] {
+            assert!(validate_external_http_url(ok).is_ok(), "expected valid URL: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn validate_external_http_url_rejects_bad_schemes_control_chars_and_empty_host() {
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://",
+            "http://",
+            "HTTPS:///only-path",
+            "http://:8080/path",
+            "https://user@/path",
+            "https://[]/path",
+            "https://curia.work\r\nX-Injected: 1",
+            "https://curia.work/a\nb",
+            "https://curia.work/a\0b",
+            "https://bad host.example/path",
+        ] {
+            assert!(validate_external_http_url(bad).is_err(), "expected invalid URL: {bad:?}");
+        }
     }
 }

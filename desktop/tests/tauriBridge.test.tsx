@@ -9,6 +9,8 @@ import {
   type TauriInvokeFn,
   type TauriListenFn,
 } from '../src/api/tauriBridge';
+import { formatRuntimeLabel } from '../src/components/SettingsModal';
+import { useWorkbenchStore } from '../src/store/workbenchStore';
 import type { DesktopBridge, LocalBootstrapState, ServerProfile } from '../src/types/protocol';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -312,6 +314,194 @@ describe('TauriBridge & native close/quit lifecycle', () => {
 
     render(<App />);
     fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
+    // Key repeat while holding Ctrl+Q must not spam requestQuit
+    fireEvent.keyDown(window, { key: 'q', ctrlKey: true, repeat: true });
     expect(requestQuitSpy).toHaveBeenCalledTimes(1);
+
+    // Fail-closed quit summary when worker query failed / timed out
+    expect(
+      resolveQuitPlanSummary({
+        daemonRunning: true,
+        daemonStartedByShell: true,
+        activeWorkers: [],
+        workerQueryError: 'request timed out after 4s',
+      }),
+    ).toEqual({
+      requiresConfirmation: true,
+      activeWorkerNames: [],
+      defaultAction: 'shell_only',
+    });
+  });
+
+  it('restores savedProfiles and activeServerId after cold-start bootstrapLocal brings daemon up', async () => {
+    let daemonUp = false;
+    const savedRemote: ServerProfile = {
+      id: 'ssh-prod',
+      name: 'Prod GPU',
+      kind: 'ssh',
+      ssh: { hostName: '10.0.0.8', user: 'dev', port: 22 },
+      autoConnect: true,
+    };
+    const savedLocal: ServerProfile = {
+      id: 'local',
+      name: 'Local Daemon',
+      kind: 'local',
+      url: 'http://127.0.0.1:17830',
+      autoConnect: true,
+    };
+
+    const invokeFn: TauriInvokeFn = vi.fn(async (cmd) => {
+      switch (cmd) {
+        case 'get_daemon_info':
+          return daemonUp
+            ? {
+                found: true,
+                url: 'http://127.0.0.1:17830',
+                port: 17830,
+                token: 'cold-start-tok',
+                pid: 9001,
+              }
+            : {
+                found: false,
+                url: 'http://127.0.0.1:17830',
+                port: 17830,
+                token: '',
+              };
+        case 'get_bootstrap_state':
+          return null;
+        case 'ensure_daemon_ready_cmd':
+          daemonUp = true;
+          return {
+            phase: 'ready',
+            daemonRunning: true,
+            secretaryRunning: true,
+            daemonUrl: 'http://127.0.0.1:17830',
+            daemonPort: 17830,
+            token: 'cold-start-tok',
+            startedDaemon: true,
+            updatedAt: Date.now(),
+          } satisfies LocalBootstrapState;
+        default:
+          return undefined;
+      }
+    }) as TauriInvokeFn;
+
+    const listenFn: TauriListenFn = vi.fn(async () => () => {}) as TauriListenFn;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/workbench/servers')) {
+        return jsonResponse({ profiles: [savedLocal, savedRemote] });
+      }
+      if (url.endsWith('/api/v1/workbench/servers/active')) {
+        return jsonResponse({ activeServerId: 'ssh-prod' });
+      }
+      if (url.endsWith('/api/v1/workbench/voice/settings')) {
+        return jsonResponse({
+          enabled: false,
+          mode: 'local',
+          language: 'auto',
+          localModel: 'small',
+          localEndpoint: '',
+          localCommand: '',
+          apiEndpoint: 'https://api.openai.com/v1/audio/transcriptions',
+          apiModel: 'whisper-1',
+          hasApiKey: false,
+          apiKeyMask: '',
+        });
+      }
+      return jsonResponse({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const bridge = createTauriBridge({ invokeFn, listenFn, fetchImpl, platform: 'linux' });
+    window.desktopBridge = bridge;
+
+    const switchServerSpy = vi.fn(async () => {});
+    const prevSwitchServer = useWorkbenchStore.getState().switchServer;
+    useWorkbenchStore.setState({
+      savedProfiles: [],
+      activeServerId: undefined,
+      localBootstrap: null,
+      switchServer: switchServerSpy as typeof prevSwitchServer,
+    });
+
+    try {
+      await useWorkbenchStore.getState().bootstrap();
+      const state = useWorkbenchStore.getState();
+      expect(state.savedProfiles.map((p) => p.id)).toEqual(['local', 'ssh-prod']);
+      expect(state.savedProfiles.find((p) => p.id === 'local')?.token).toBe('cold-start-tok');
+      expect(switchServerSpy).toHaveBeenCalledTimes(1);
+      expect(switchServerSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'ssh-prod', kind: 'ssh' }),
+        { skipAutoBootstrap: true },
+      );
+    } finally {
+      useWorkbenchStore.setState({ switchServer: prevSwitchServer });
+    }
+  });
+
+  it('waits for in-flight bootstrapLocal inside ensureDaemonEndpoint before calling workbench API', async () => {
+    let resolveBootstrap!: (state: LocalBootstrapState) => void;
+    const bootPromise = new Promise<LocalBootstrapState>((resolve) => {
+      resolveBootstrap = resolve;
+    });
+
+    const invokeFn: TauriInvokeFn = vi.fn(async (cmd) => {
+      if (cmd === 'ensure_daemon_ready_cmd') {
+        return bootPromise;
+      }
+      if (cmd === 'get_daemon_info') {
+        return { found: false, url: 'http://127.0.0.1:17830', port: 17830, token: '' };
+      }
+      return undefined;
+    }) as TauriInvokeFn;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/workbench/servers')) {
+        return jsonResponse({
+          profiles: [{ id: 'remote-1', name: 'Remote 1', kind: 'direct_url', url: 'http://127.0.0.1:19999' }],
+        });
+      }
+      if (url.endsWith('/api/v1/workbench/servers/active')) {
+        return jsonResponse({ activeServerId: 'remote-1' });
+      }
+      return jsonResponse({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const bridge = createTauriBridge({ invokeFn, fetchImpl, platform: 'linux' });
+
+    const pendingBoot = bridge.bootstrapLocal!();
+    const pendingList = bridge.listServers();
+    const pendingActive = bridge.getActiveServerId!();
+
+    resolveBootstrap({
+      phase: 'ready',
+      daemonRunning: true,
+      secretaryRunning: true,
+      daemonUrl: 'http://127.0.0.1:17830',
+      daemonPort: 17830,
+      token: 'inflight-tok',
+      startedDaemon: true,
+      updatedAt: Date.now(),
+    });
+
+    const [boot, servers, activeId] = await Promise.all([pendingBoot, pendingList, pendingActive]);
+    expect(boot.phase).toBe('ready');
+    expect(servers.map((s) => s.id)).toEqual(['remote-1']);
+    expect(activeId).toBe('remote-1');
+  });
+
+  it('formats About runtime label without hardcoded Electron prefix in Tauri mode', () => {
+    expect(
+      formatRuntimeLabel({ platform: 'linux', version: '0.1.0', electronVersion: 'tauri-2.13.1' }, true),
+    ).toBe('Tauri 2.13.1 (linux)');
+    expect(
+      formatRuntimeLabel({ platform: 'darwin', version: '0.1.0', electronVersion: 'tauri-2' }, false),
+    ).toBe('Tauri 2 (darwin)');
+    expect(
+      formatRuntimeLabel({ platform: 'darwin', version: '0.1.0', electronVersion: '34.0.0' }, false),
+    ).toBe('Electron 34.0.0 (darwin)');
+    expect(formatRuntimeLabel(null, true)).toBe('Web / Renderer Mode');
   });
 });

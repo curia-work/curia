@@ -1763,7 +1763,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           : false;
       const aliases = loadServerAliases();
       const rawSaved = await bridge.listServers();
-      const saved = (rawSaved ?? [])
+      let saved = (rawSaved ?? [])
         .filter((p) => p && typeof p.id === 'string' && p.kind !== 'demo')
         .map((p) => applyServerAlias(p, aliases));
 
@@ -1821,6 +1821,36 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           });
           localBoot = await bridge.bootstrapLocal();
           set({ localBootstrap: localBoot });
+
+          // On cold start (e.g. Tauri launching local Go daemon), the initial
+          // listServers / getActiveServerId calls ran before the daemon was up.
+          // Refresh persisted server profiles and activeServerId once ready.
+          if (localBoot?.phase === 'ready' || localBoot?.daemonRunning) {
+            if (saved.length === 0) {
+              try {
+                const refreshedRaw = await bridge.listServers();
+                const refreshed = (refreshedRaw ?? [])
+                  .filter((p) => p && typeof p.id === 'string' && p.kind !== 'demo')
+                  .map((p) => applyServerAlias(p, aliases));
+                if (refreshed.length > 0) {
+                  saved = refreshed;
+                }
+              } catch {
+                // fall back to synthetic local profile below
+              }
+            }
+            if (!preferredId && typeof bridge.getActiveServerId === 'function') {
+              try {
+                const persistedId = await bridge.getActiveServerId();
+                if (persistedId && persistedId !== 'all') {
+                  preferredId = persistedId;
+                }
+              } catch {
+                // ignore IPC fallback error
+              }
+            }
+            void get().loadVoiceSettings();
+          }
         }
 
         const localInfo = await bridge.detectLocalDaemon();

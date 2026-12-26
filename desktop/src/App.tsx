@@ -234,7 +234,9 @@ export const App: React.FC = () => {
         const bridge = getDesktopBridge();
         if (typeof bridge.requestQuit === 'function') {
           e.preventDefault();
-          void bridge.requestQuit();
+          if (!e.repeat) {
+            void bridge.requestQuit();
+          }
           return;
         }
       }

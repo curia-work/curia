@@ -80,6 +80,13 @@ export function resolveQuitPlanSummary(ctx: QuitContext): {
   activeWorkerNames: string[];
   defaultAction: QuitExecutionMode;
 } {
+  if (ctx.workerQueryError !== undefined) {
+    return {
+      requiresConfirmation: true,
+      activeWorkerNames: [],
+      defaultAction: 'shell_only',
+    };
+  }
   const names = (ctx.activeWorkers ?? [])
     .map((w) => String(w.name || '').trim())
     .filter(Boolean);
@@ -108,6 +115,7 @@ export function createTauriBridge(
 
   const navigateListeners = new Set<(payload: NavigatePayload) => void>();
   let cachedDaemon: LocalDaemonInfo | null = null;
+  let bootstrapInFlight: Promise<LocalBootstrapState> | null = null;
 
   const updateDaemonCache = (info: Partial<LocalDaemonInfo> | null) => {
     if (!info || !info.url) return;
@@ -123,6 +131,16 @@ export function createTauriBridge(
   async function ensureDaemonEndpoint(): Promise<LocalDaemonInfo | null> {
     if (cachedDaemon?.found && cachedDaemon.url) {
       return cachedDaemon;
+    }
+    if (bootstrapInFlight) {
+      try {
+        await bootstrapInFlight;
+      } catch {
+        // ignore bootstrap error; fall through to live probe
+      }
+      if (cachedDaemon?.found && cachedDaemon.url) {
+        return cachedDaemon;
+      }
     }
     try {
       const info = await invokeFn<LocalDaemonInfo>('get_daemon_info');
@@ -297,16 +315,28 @@ export function createTauriBridge(
     },
 
     async bootstrapLocal(): Promise<LocalBootstrapState> {
-      const state = await invokeFn<LocalBootstrapState>('ensure_daemon_ready_cmd');
-      if (state.daemonRunning) {
-        updateDaemonCache({
-          found: true,
-          url: state.daemonUrl,
-          port: state.daemonPort,
-          token: state.token,
-        });
+      if (bootstrapInFlight) {
+        return bootstrapInFlight;
       }
-      return state;
+      const p = invokeFn<LocalBootstrapState>('ensure_daemon_ready_cmd').then((state) => {
+        if (state.daemonRunning) {
+          updateDaemonCache({
+            found: true,
+            url: state.daemonUrl,
+            port: state.daemonPort,
+            token: state.token,
+          });
+        }
+        return state;
+      });
+      bootstrapInFlight = p;
+      try {
+        return await p;
+      } finally {
+        if (bootstrapInFlight === p) {
+          bootstrapInFlight = null;
+        }
+      }
     },
 
     async getBootstrapState(): Promise<LocalBootstrapState> {
@@ -350,16 +380,25 @@ export function createTauriBridge(
 
     async restartLocalDaemon(): Promise<LocalBootstrapState> {
       cachedDaemon = null;
-      const state = await invokeFn<LocalBootstrapState>('restart_daemon_cmd');
-      if (state.daemonRunning) {
-        updateDaemonCache({
-          found: true,
-          url: state.daemonUrl,
-          port: state.daemonPort,
-          token: state.token,
-        });
+      const p = invokeFn<LocalBootstrapState>('restart_daemon_cmd').then((state) => {
+        if (state.daemonRunning) {
+          updateDaemonCache({
+            found: true,
+            url: state.daemonUrl,
+            port: state.daemonPort,
+            token: state.token,
+          });
+        }
+        return state;
+      });
+      bootstrapInFlight = p;
+      try {
+        return await p;
+      } finally {
+        if (bootstrapInFlight === p) {
+          bootstrapInFlight = null;
+        }
       }
-      return state;
     },
 
     async getQuitContext(): Promise<QuitContext> {

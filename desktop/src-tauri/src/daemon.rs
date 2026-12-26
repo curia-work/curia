@@ -6,11 +6,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PORT: u16 = 17830;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(1200);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_WAIT: Duration = Duration::from_secs(12);
 
 pub const SCRUBBED_ENV_VARS: &[&str] = &[
-    "CURIA_WORKER", "CURIA_TASK_ID", "CURIA_SUBAGENT", "CURIA_BRIDGE_SOCK",
+    "CURIA_WORKER", "CURIA_TASK_ID", "CURIA_SUBAGENT", "CURIA_BRIDGE_SOCK", "CURIA_BRIDGE_TOKEN",
     "TMUX", "TMUX_PANE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
 ];
 
@@ -177,6 +178,10 @@ pub fn ensure_daemon_ready<F: FnMut(&BootstrapState)>(home: &Path, mut emit: F) 
     (err, false)
 }
 
+pub(crate) fn fallback_sigterm_pid(info: &LocalDaemonInfo) -> Option<u32> {
+    if info.found { info.pid } else { None }
+}
+
 pub fn stop_daemon(home: &Path) -> Result<(), String> {
     if let Some(bin) = find_curia_bin() {
         if let Ok(out) = build_curia_command(&bin, home, &["daemon", "stop"]).output() {
@@ -184,8 +189,11 @@ pub fn stop_daemon(home: &Path) -> Result<(), String> {
         }
     }
     #[cfg(unix)]
-    if let Some(pid) = read_daemon_info(home).pid {
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    {
+        let info = read_daemon_info(home);
+        if let Some(pid) = fallback_sigterm_pid(&info) {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
     }
     Ok(())
 }
@@ -232,7 +240,7 @@ pub fn parse_active_sub_workers(val: &serde_json::Value) -> Vec<ActiveWorker> {
 }
 
 pub fn query_active_sub_workers(base_url: &str, token: &str) -> Result<Vec<ActiveWorker>, String> {
-    let mut req = ureq::AgentBuilder::new().timeout(HEALTH_TIMEOUT).build().get(&format!("{}/api/state", base_url.trim_end_matches('/')));
+    let mut req = ureq::AgentBuilder::new().timeout(STATE_QUERY_TIMEOUT).build().get(&format!("{}/api/state", base_url.trim_end_matches('/')));
     if !token.trim().is_empty() { req = req.set("Authorization", &format!("Bearer {}", token.trim())); }
     let val: serde_json::Value = req.call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
     Ok(parse_active_sub_workers(&val))
@@ -247,7 +255,9 @@ pub fn stop_active_sub_workers(base_url: &str, token: &str, workers: &[ActiveWor
         }).collect();
         let mut req = agent.post(&format!("{root}/api/sessions/{enc}/control")).set("Content-Type", "application/json");
         if !token.trim().is_empty() { req = req.set("Authorization", &format!("Bearer {}", token.trim())); }
-        let _ = req.send_json(serde_json::json!({"action": "close", "force": true, "kill_leftovers": true}));
+        if let Err(err) = req.send_json(serde_json::json!({"action": "close", "force": true, "kill_leftovers": true})) {
+            eprintln!("[curia-desktop] failed to stop active sub-worker '{}': {err}", w.name);
+        }
     }
 }
 
@@ -270,11 +280,33 @@ mod tests {
     }
     #[test]
     fn build_command_scrubs_worker_env_vars() {
+        assert!(SCRUBBED_ENV_VARS.contains(&"CURIA_BRIDGE_TOKEN"));
         let cmd = build_curia_command(Path::new("/usr/local/bin/curia"), Path::new("/tmp/ch"), &["daemon", "start"]);
         let envs: Vec<_> = cmd.get_envs().collect();
         for key in SCRUBBED_ENV_VARS {
             assert!(envs.iter().any(|(k, v)| k == key && v.is_none()), "missing removal of {key}");
         }
         assert!(envs.iter().any(|(k, v)| *k == "CURIA_HOME" && v.and_then(|s| s.to_str()) == Some("/tmp/ch")));
+    }
+
+    #[test]
+    fn fallback_sigterm_pid_requires_live_health_probe() {
+        let stale = LocalDaemonInfo {
+            found: false,
+            url: "http://127.0.0.1:17830".into(),
+            port: 17830,
+            token: String::new(),
+            pid: Some(42424),
+        };
+        assert_eq!(fallback_sigterm_pid(&stale), None);
+
+        let live = LocalDaemonInfo { found: true, ..stale };
+        assert_eq!(fallback_sigterm_pid(&live), Some(42424));
+    }
+
+    #[test]
+    fn timeouts_match_safety_budgets() {
+        assert!(STATE_QUERY_TIMEOUT >= Duration::from_secs(3) && STATE_QUERY_TIMEOUT <= Duration::from_secs(4));
+        assert_eq!(CONTROL_TIMEOUT, Duration::from_secs(10));
     }
 }

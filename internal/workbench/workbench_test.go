@@ -864,6 +864,67 @@ func TestHostValidationCSRFAndAuthToken(t *testing.T) {
 	if sameOrigRec.Code != http.StatusOK || sameOrigRec.Header().Get("Access-Control-Allow-Origin") != "http://127.0.0.1:17830" {
 		t.Fatalf("expected 200 for exact same-origin, got %d hdr=%q", sameOrigRec.Code, sameOrigRec.Header().Get("Access-Control-Allow-Origin"))
 	}
+
+	// 6. Tauri WebView cross-site writes:
+	//    Allowed ONLY when Origin is canonical Tauri origin AND AuthToken is configured & verified.
+	for _, tauriOrigin := range []string{"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"} {
+		// 6a. Valid Tauri Origin + valid Bearer + Sec-Fetch-Site: cross-site -> 200 OK
+		postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17830/api/v1/workbench/servers",
+			strings.NewReader(`{"id":"tauri-srv","name":"Tauri","kind":"local"}`))
+		postReq.Header.Set("Origin", tauriOrigin)
+		postReq.Header.Set("Authorization", "Bearer strict-tok-99")
+		postReq.Header.Set("Content-Type", "application/json")
+		postReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		postRec := httptest.NewRecorder()
+		sh.ServeHTTP(postRec, postReq)
+		if postRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for authenticated Tauri %q cross-site POST, got %d (%s)", tauriOrigin, postRec.Code, postRec.Body.String())
+		}
+		if got := postRec.Header().Get("Access-Control-Allow-Origin"); got != tauriOrigin {
+			t.Fatalf("expected ACAO=%q, got %q", tauriOrigin, got)
+		}
+
+		// 6b. Valid Tauri Origin + missing Bearer + Sec-Fetch-Site: cross-site -> 401 Unauthorized
+		noTokReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17830/api/v1/workbench/servers",
+			strings.NewReader(`{"id":"tauri-srv","name":"Tauri","kind":"local"}`))
+		noTokReq.Header.Set("Origin", tauriOrigin)
+		noTokReq.Header.Set("Content-Type", "application/json")
+		noTokReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		noTokRec := httptest.NewRecorder()
+		sh.ServeHTTP(noTokRec, noTokReq)
+		if noTokRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated Tauri %q cross-site POST, got %d", tauriOrigin, noTokRec.Code)
+		}
+
+		// 6c. Valid Tauri Origin + unauthenticated service (AuthToken == "") + Sec-Fetch-Site: cross-site -> 403 Forbidden
+		unauthSvcReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17831/api/v1/workbench/servers",
+			strings.NewReader(`{"id":"tauri-srv","name":"Tauri","kind":"local"}`))
+		unauthSvcReq.Header.Set("Origin", tauriOrigin)
+		unauthSvcReq.Header.Set("Content-Type", "application/json")
+		unauthSvcReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		unauthSvcRec := httptest.NewRecorder()
+		lh.ServeHTTP(unauthSvcRec, unauthSvcReq)
+		if unauthSvcRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for Tauri %q cross-site POST when AuthToken is empty, got %d", tauriOrigin, unauthSvcRec.Code)
+		}
+	}
+
+	// 6d. Non-Tauri Origin + valid Bearer + Sec-Fetch-Site: cross-site -> still rejected 403
+	for _, nonTauriOrigin := range []string{"", "http://127.0.0.1:17830", "https://evil.example", "tauri://evil.example"} {
+		badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17830/api/v1/workbench/servers",
+			strings.NewReader(`{"id":"x","name":"X","kind":"local"}`))
+		if nonTauriOrigin != "" {
+			badReq.Header.Set("Origin", nonTauriOrigin)
+		}
+		badReq.Header.Set("Authorization", "Bearer strict-tok-99")
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		badRec := httptest.NewRecorder()
+		sh.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-Tauri origin %q with Sec-Fetch-Site: cross-site, got %d", nonTauriOrigin, badRec.Code)
+		}
+	}
 }
 
 func TestBuildEffectiveSSHConfigRejectsDirectiveInjection(t *testing.T) {
