@@ -74,9 +74,10 @@ func TestOpenAndCloseRemoteViewTabIsolatedTmux(t *testing.T) {
 	sess := "curia-test"
 	home := t.TempDir()
 
-	// Create a dummy executable that simply sleeps so the mirror tab stays alive during the test.
+	// Create a dummy executable that exits immediately for `sidebar` and sleeps for `remote-view`
+	// so the mirror tab stays alive during the test.
 	fakeBin := filepath.Join(t.TempDir(), "curia")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nif [ \"$1\" = \"sidebar\" ]; then exit 0; fi\nsleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -160,5 +161,31 @@ func TestOpenAndCloseRemoteViewTabIsolatedTmux(t *testing.T) {
 	}
 	if !alive[secWin] {
 		t.Fatalf("secretary window %s must remain alive after CloseRemoteViewTab", secWin)
+	}
+}
+
+func TestWorkerSidebarEnabledDefaultAndOverrides(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *config.Config
+		want bool
+	}{
+		{name: "nil config defaults true", cfg: nil, want: true},
+		{name: "nil raw defaults true", cfg: &config.Config{}, want: true},
+		{name: "omitted key defaults true", cfg: &config.Config{Raw: map[string]any{"dashboard": true}}, want: true},
+		{name: "bool true", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": true}}, want: true},
+		{name: "bool false", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": false}}, want: false},
+		{name: "string on", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": "on"}}, want: true},
+		{name: "string off", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": "off"}}, want: false},
+		{name: "string false", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": "false"}}, want: false},
+		{name: "number 0", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": float64(0)}}, want: false},
+		{name: "number 1", cfg: &config.Config{Raw: map[string]any{"worker_sidebar": float64(1)}}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := workerSidebarEnabled(tc.cfg); got != tc.want {
+				t.Fatalf("workerSidebarEnabled(%+v) = %v, want %v", tc.cfg, got, tc.want)
+			}
+		})
 	}
 }

@@ -924,6 +924,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 			}
 			return nil
 		})
+		m.arrangeLocalWorkerSidebar(cfg)
 		qWord := ""
 		if opts.Quiet {
 			qWord = " quietly"
@@ -960,6 +961,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 	}
 
 	if verdict == "dialog" {
+		m.arrangeLocalWorkerSidebar(cfg)
 		action := ag.EvaluateDialog(screen)
 		hint := ""
 		if action.Hint != "" {

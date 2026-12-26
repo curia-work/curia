@@ -14,6 +14,7 @@ import (
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
+	"github.com/curia-work/curia/internal/tmuxcc"
 )
 
 // RemoteViewTabName builds the local tmux mirror tab name for a remote worker,
@@ -140,21 +141,42 @@ func (m *Manager) CloseRemoteViewTab(w registry.Worker, cfg *config.Config) {
 	_ = m.Tmux.KillWindow(sock, sess, lw)
 }
 
-func (m *Manager) arrangeLocalWorkerSidebar(cfg *config.Config) {
+func workerSidebarEnabled(cfg *config.Config) bool {
 	if cfg == nil || cfg.Raw == nil {
-		return
+		return true
 	}
-	enabled, _ := cfg.Raw["worker_sidebar"].(bool)
-	if !enabled || m.CuriaBin == "" {
+	v, ok := cfg.Raw["worker_sidebar"]
+	if !ok || v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return !agents.SettingOff(x)
+	case float64:
+		return x != 0
+	case int:
+		return x != 0
+	default:
+		return true
+	}
+}
+
+func (m *Manager) arrangeLocalWorkerSidebar(cfg *config.Config) {
+	if !workerSidebarEnabled(cfg) || m.CuriaBin == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.CuriaBin, "sidebar", "layout")
-	cmd.Env = append(os.Environ(), "CURIA_HOME="+m.Home)
-	if m.Tmux != nil && m.Tmux.TmpDir != "" {
-		cmd.Env = append(cmd.Env, "TMUX_TMPDIR="+m.Tmux.TmpDir)
+	var baseEnv []string
+	if m.Tmux != nil && (m.Tmux.TmpDir != "" || m.Tmux.Socket != "") {
+		baseEnv = tmuxcc.IsolatedEnv(m.Tmux.TmpDir)
+	} else {
+		baseEnv = os.Environ()
 	}
+	cmd.Env = append(baseEnv, "CURIA_HOME="+m.Home)
 	_ = cmd.Run()
 }
 
