@@ -48,8 +48,20 @@ if [ ! -x "$DIST_DIR/curia" ]; then
 fi
 
 mkdir -p "$BIN_DIR"
-install -m 0755 "$DIST_DIR/curia" "$BIN_DIR/curia"
-ln -sf curia "$BIN_DIR/curia-agy-statusline"
+tmp_bin=$(mktemp "$BIN_DIR/.curia.install.XXXXXX")
+tmp_link=""
+cleanup_install() {
+  rm -f "$tmp_bin" ${tmp_link:+"$tmp_link"}
+}
+trap cleanup_install EXIT INT TERM
+cp "$DIST_DIR/curia" "$tmp_bin"
+chmod 0755 "$tmp_bin"
+mv -f "$tmp_bin" "$BIN_DIR/curia"
+tmp_link="$BIN_DIR/.curia-agy-statusline.install.$$"
+rm -f "$tmp_link"
+ln -s curia "$tmp_link"
+mv -f "$tmp_link" "$BIN_DIR/curia-agy-statusline"
+trap - EXIT INT TERM
 
 # Safely clean up retired legacy symlinks ONLY if they still point into this repo's removed bin/
 # directory or are dangling symlinks (never touch standalone binaries/plugins installed by the user).

@@ -631,17 +631,14 @@ func (e *Engine) BackAtWork(name string, newTurn bool) {
 		var summary string
 		switch was {
 		case "NEED_DECISION", "BLOCKED":
-			if strings.HasPrefix(old, "已答，在处理") || strings.HasPrefix(old, "answered, working") {
+			if strings.HasPrefix(old, "已答，在处理") || strings.HasPrefix(old, "answered, working") ||
+				strings.HasPrefix(old, "收到回复，在处理") || strings.HasPrefix(old, "got an answer, working on it") {
 				summary = old
 			} else {
 				summary = cfg.Tr(fmt.Sprintf("收到回复，在处理：%s", old), fmt.Sprintf("got an answer, working on it: %s", old))
 			}
 		case "WAITING":
-			if old != "" {
-				summary = cfg.Tr(fmt.Sprintf("等待结束，继续处理：%s", old), fmt.Sprintf("resumed after waiting: %s", old))
-			} else {
-				summary = cfg.Tr("等待结束，继续处理", "resumed after waiting")
-			}
+			summary = formatWaitingResumedSummary(old, cfg.IsZh())
 		default:
 			summary = cfg.Tr(fmt.Sprintf("在做新的一轮（上次 %s：%s）", was, old), fmt.Sprintf("on a new turn (last %s: %s)", was, old))
 		}
@@ -656,6 +653,39 @@ func (e *Engine) BackAtWork(name string, newTurn bool) {
 	if was != "" {
 		e.appendLog(name, "resumed", fmt.Sprintf("working again after its %s report", was))
 	}
+}
+
+func formatWaitingResumedSummary(old string, zh bool) string {
+	clean := strings.TrimSpace(old)
+	for {
+		trimmed := clean
+		for _, pfx := range []string{
+			"等待结束，继续处理：",
+			"等待结束，继续处理:",
+			"resumed after waiting:",
+		} {
+			if strings.HasPrefix(trimmed, pfx) {
+				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, pfx))
+			}
+		}
+		if trimmed == "等待结束，继续处理" || trimmed == "resumed after waiting" {
+			trimmed = ""
+		}
+		if trimmed == clean {
+			break
+		}
+		clean = trimmed
+	}
+	if clean == "" {
+		if zh {
+			return "等待结束，继续处理"
+		}
+		return "resumed after waiting"
+	}
+	if zh {
+		return fmt.Sprintf("等待结束，继续处理：%s", clean)
+	}
+	return fmt.Sprintf("resumed after waiting: %s", clean)
 }
 
 // PermissionAnswered clears waiting-permission and restores settled status_before.
