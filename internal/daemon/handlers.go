@@ -1425,7 +1425,8 @@ func (d *Daemon) workerManager() *worker.Manager {
 func (d *Daemon) sessionMetaAndEngine(name string) (registry.Worker, string) {
 	if name == "secretary" {
 		cfg := config.Load(d.Home)
-		return registry.Worker{"agent": cfg.SecretaryAgent}, cfg.SecretaryAgent
+		meta := d.secretaryMeta(cfg)
+		return meta, meta.String("agent")
 	}
 	w, _ := d.Registry.Lookup(name, true)
 	eng := "claude"

@@ -414,3 +414,170 @@ func TestPhase2CStressGoroutineLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretarySessionTranscriptResolution(t *testing.T) {
+	t.Run("agy via agy-secretary-state.json and fallback secretary.session", func(t *testing.T) {
+		home := t.TempDir()
+		agyDir := t.TempDir()
+		t.Setenv("AGY_DATA_DIR", agyDir)
+
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{
+			"secretary_agent": "agy",
+			"agy_secretary_model": "gemini-4-neon-high"
+		}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Legacy report log exists too — daemon must NOT fall back to it when live transcript is available.
+		if err := os.MkdirAll(filepath.Join(home, "reports"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "reports", "secretary.log"), []byte("=== 2026-12-03T12:00:00Z reminder ===\nold reminder\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sid1 := "conv-sec-agy-state-1"
+		logsDir1 := filepath.Join(agyDir, "brain", sid1, ".system_generated", "logs")
+		if err := os.MkdirAll(logsDir1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nowTS := time.Now().UTC().Format(time.RFC3339)
+		agyJSONL1 := strings.Join([]string{
+			fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"<USER_REQUEST>\nping from curia ui\n</USER_REQUEST>"}`, nowTS),
+			fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-high","input_tokens":1500,"cache_read_tokens":20000,"output_tokens":120,"content":"pong from live secretary session"}`, nowTS),
+		}, "\n") + "\n"
+		transcript1 := filepath.Join(logsDir1, "transcript.jsonl")
+		if err := os.WriteFile(transcript1, []byte(agyJSONL1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(fmt.Sprintf(`{
+			"session_id": %q,
+			"status": "running",
+			"pane": "%%0"
+		}`, sid1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		d := startTestDaemon(t, Options{Home: home})
+
+		// 1. /api/sessions/secretary/turns resolves live agy transcript
+		resp, raw := doHTTP(t, "GET", d.URL()+"/api/sessions/secretary/turns", d.Token, nil, nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET secretary turns: %d %s", resp.StatusCode, string(raw))
+		}
+		var turnsResp map[string]any
+		if err := json.Unmarshal(raw, &turnsResp); err != nil {
+			t.Fatal(err)
+		}
+		if turnsResp["source"] != "agy" {
+			t.Fatalf("expected source=agy, got %+v (path=%v)", turnsResp["source"], turnsResp["path"])
+		}
+		if !strings.Contains(string(raw), "pong from live secretary session") {
+			t.Fatalf("expected live agy reply in turns, got: %s", string(raw))
+		}
+		if turnsResp["live_model"] != "gemini-4-neon-high" {
+			t.Fatalf("expected live_model=gemini-4-neon-high, got %+v", turnsResp["live_model"])
+		}
+
+		// 2. /api/sessions reflects secretary session_id, model, status, metrics
+		resp, raw = doHTTP(t, "GET", d.URL()+"/api/sessions", d.Token, nil, nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET sessions: %d %s", resp.StatusCode, string(raw))
+		}
+		var sessResp struct {
+			Sessions []map[string]any `json:"sessions"`
+		}
+		if err := json.Unmarshal(raw, &sessResp); err != nil {
+			t.Fatal(err)
+		}
+		if len(sessResp.Sessions) == 0 || sessResp.Sessions[0]["id"] != "secretary" {
+			t.Fatalf("expected secretary session first, got %+v", sessResp.Sessions)
+		}
+		sec := sessResp.Sessions[0]
+		if sec["session_id"] != sid1 {
+			t.Fatalf("expected secretary session_id=%s, got %+v", sid1, sec["session_id"])
+		}
+		if sec["model"] != "gemini-4-neon-high" {
+			t.Fatalf("expected secretary model=gemini-4-neon-high, got %+v", sec["model"])
+		}
+		if sec["status"] != "RUNNING" {
+			t.Fatalf("expected secretary status=RUNNING, got %+v", sec["status"])
+		}
+		if sec["metrics"] == nil {
+			t.Fatalf("expected secretary metrics populated, got nil")
+		}
+
+		// 3. Removing agy-secretary-state.json falls back cleanly to secretary.session
+		if err := os.Remove(filepath.Join(home, "agy-secretary-state.json")); err != nil {
+			t.Fatal(err)
+		}
+		sid2 := "conv-sec-agy-fallback-2"
+		logsDir2 := filepath.Join(agyDir, "brain", sid2, ".system_generated", "logs")
+		if err := os.MkdirAll(logsDir2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		agyJSONL2 := fmt.Sprintf(`{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-high","content":"fallback via secretary.session"}`+"\n", nowTS)
+		if err := os.WriteFile(filepath.Join(logsDir2, "transcript.jsonl"), []byte(agyJSONL2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "secretary.session"), []byte(sid2+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, raw = doHTTP(t, "GET", d.URL()+"/api/sessions/secretary/turns", d.Token, nil, nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET secretary turns fallback: %d %s", resp.StatusCode, string(raw))
+		}
+		if !strings.Contains(string(raw), "fallback via secretary.session") {
+			t.Fatalf("expected fallback transcript turns, got: %s", string(raw))
+		}
+	})
+
+	t.Run("claude via secretary.session and config claude_config_dir", func(t *testing.T) {
+		home := t.TempDir()
+		claudeDir := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(fmt.Sprintf(`{
+			"secretary_agent": "claude",
+			"secretary_model": "claude-sonnet-4-5-20250929",
+			"claude_config_dir": %q
+		}`, claudeDir)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sid := "sess-claude-sec-1"
+		projDir := filepath.Join(claudeDir, "projects", "sec-proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nowTS := time.Now().UTC().Format(time.RFC3339)
+		claudeJSONL := strings.Join([]string{
+			fmt.Sprintf(`{"type":"user","timestamp":%q,"uuid":"u1","message":{"role":"user","content":"hello claude secretary"}}`, nowTS),
+			fmt.Sprintf(`{"type":"assistant","timestamp":%q,"uuid":"a1","message":{"id":"msg_sec_1","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"claude secretary connected"}],"usage":{"input_tokens":500,"output_tokens":50}}}`, nowTS),
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(projDir, sid+".jsonl"), []byte(claudeJSONL), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "secretary.session"), []byte(sid+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		d := startTestDaemon(t, Options{Home: home})
+		resp, raw := doHTTP(t, "GET", d.URL()+"/api/sessions/secretary/turns", d.Token, nil, nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET claude secretary turns: %d %s", resp.StatusCode, string(raw))
+		}
+		var turnsResp map[string]any
+		if err := json.Unmarshal(raw, &turnsResp); err != nil {
+			t.Fatal(err)
+		}
+		if turnsResp["source"] != "claude" {
+			t.Fatalf("expected source=claude, got %+v", turnsResp["source"])
+		}
+		if !strings.Contains(string(raw), "claude secretary connected") {
+			t.Fatalf("expected claude secretary turns, got: %s", string(raw))
+		}
+	})
+}

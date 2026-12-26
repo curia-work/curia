@@ -913,16 +913,112 @@ func (d *Daemon) listWorkers(reg *registry.Registry) []map[string]any {
 	return out
 }
 
-func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[string]any {
-	out := []map[string]any{
-		{
-			"id":     "secretary",
-			"name":   "secretary",
-			"role":   "secretary",
-			"engine": cfg.SecretaryAgent,
-			"status": "IDLE",
-		},
+func (d *Daemon) secretaryMeta(cfg *config.Config) registry.Worker {
+	if cfg == nil {
+		cfg = config.Load(d.Home)
 	}
+	eng := strings.TrimSpace(cfg.SecretaryAgent)
+	if eng == "" {
+		eng = "claude"
+	}
+	meta := registry.Worker{
+		"agent": eng,
+		"dir":   d.Home,
+	}
+
+	var sid string
+	var status string
+	if strings.EqualFold(eng, "agy") {
+		for _, fname := range []string{"agy-secretary-state.json", "secretary-agy.json"} {
+			b, err := os.ReadFile(filepath.Join(d.Home, fname))
+			if err != nil {
+				continue
+			}
+			var state map[string]any
+			if json.Unmarshal(b, &state) != nil {
+				continue
+			}
+			if s, ok := state["session_id"].(string); ok && strings.TrimSpace(s) != "" && sid == "" {
+				sid = strings.TrimSpace(s)
+			}
+			if st, ok := state["status"].(string); ok && strings.TrimSpace(st) != "" && status == "" {
+				status = strings.TrimSpace(st)
+			}
+			if pane, ok := state["pane"].(string); ok && strings.TrimSpace(pane) != "" {
+				if _, exists := meta["pane"]; !exists {
+					meta["pane"] = strings.TrimSpace(pane)
+				}
+			}
+			if sid != "" {
+				break
+			}
+		}
+	}
+	if sid == "" {
+		if b, err := os.ReadFile(filepath.Join(d.Home, "secretary.session")); err == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				sid = s
+			}
+		}
+	}
+	if sid != "" {
+		meta["session_id"] = sid
+		meta["session"] = sid
+	}
+
+	model := ""
+	if cfg.Raw != nil {
+		if strings.EqualFold(eng, "agy") {
+			if v, ok := cfg.Raw["agy_secretary_model"].(string); ok {
+				model = strings.TrimSpace(v)
+			}
+		}
+		if model == "" {
+			if v, ok := cfg.Raw["secretary_model"].(string); ok {
+				model = strings.TrimSpace(v)
+			}
+		}
+	}
+	if model != "" {
+		meta["model"] = model
+	}
+
+	switch strings.ToLower(status) {
+	case "running", "busy", "working":
+		meta["status"] = "RUNNING"
+	case "waiting":
+		meta["status"] = "WAITING"
+	case "", "idle":
+		meta["status"] = "IDLE"
+	default:
+		meta["status"] = strings.ToUpper(status)
+	}
+	return meta
+}
+
+func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[string]any {
+	secMeta := d.secretaryMeta(cfg)
+	secEng := secMeta.String("agent")
+	secItem := map[string]any{
+		"id":     "secretary",
+		"name":   "secretary",
+		"role":   "secretary",
+		"engine": secEng,
+		"status": secMeta.String("status"),
+		"dir":    secMeta.String("dir"),
+	}
+	if m := secMeta.String("model"); m != "" {
+		secItem["model"] = m
+	}
+	if sid := secMeta.String("session_id"); sid != "" {
+		secItem["session_id"] = sid
+		if smp, ok := d.Providers.Usage.(SessionMetricsProvider); ok {
+			if metrics := smp.SessionMetrics(d.Home, secEng, sid, secMeta.String("model"), ""); metrics != nil {
+				secItem["metrics"] = metrics
+			}
+		}
+	}
+	out := []map[string]any{secItem}
 	if reg != nil {
 		names := make([]string, 0, len(reg.Workers))
 		for n := range reg.Workers {
