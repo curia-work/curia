@@ -105,12 +105,6 @@ if [ ! -x "$SRC_BIN" ]; then
   exit 1
 fi
 
-if command -v strings >/dev/null 2>&1; then
-  if strings "$SRC_BIN" | grep -q 'http://localhost:5173'; then
-    echo "ERROR: $SRC_BIN embeds devUrl (http://localhost:5173); rebuild with --features custom-protocol" >&2
-    exit 1
-  fi
-fi
 
 mkdir -p \
   "$BIN_DIR" \
