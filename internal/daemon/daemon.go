@@ -23,6 +23,7 @@ import (
 	"github.com/curia-work/curia/internal/ptyhost"
 	"github.com/curia-work/curia/internal/queue"
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/remote"
 	"github.com/curia-work/curia/internal/tmuxcc"
 	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/umb"
@@ -44,6 +45,8 @@ type Options struct {
 	DisableUDS             bool
 	DisableFSWatch         bool
 	DisableLifecycle       bool
+	DisableRemoteMux       bool
+	SSHConfigPath          string
 	EnableTmuxCC           bool
 	TmuxBridge             *tmuxcc.Client // optional pre-attached tmux -CC client (for tests / embedded mode)
 	Providers              EngineProviders
@@ -81,12 +84,15 @@ type Daemon struct {
 	Lifecycle     *lifecycle.Scheduler
 	UDS           *uds.Server
 	FSWatch       *fswatch.Watcher
+	RemoteMux     *remote.Manager
 	Workbench     *workbench.Service
 	PluginManager *plugins.Manager
 
-	opts            Options
-	controlSock     string
-	tmuxVersionOnce sync.Once
+	opts              Options
+	controlSock       string
+	remoteReconcileMu sync.Mutex
+	remoteReconcileCh chan struct{}
+	tmuxVersionOnce   sync.Once
 	tmuxVersionVal  string
 
 	tmuxMu      sync.RWMutex
@@ -173,9 +179,11 @@ func New(opts Options) (*Daemon, error) {
 		Events:      events,
 		Shells:      ptyhost.NewShellManager(ptyhost.DefaultMaxShells),
 		Attachments: NewAttachmentStore(home),
-		Reviews:     NewReviewStore(home),
-		Locales:     NewLocaleStore(home),
-		opts:        opts,
+		Reviews:           NewReviewStore(home),
+		Locales:           NewLocaleStore(home),
+		RemoteMux:         remote.NewManager(),
+		remoteReconcileCh: make(chan struct{}, 1),
+		opts:              opts,
 		tmuxBridge:  opts.TmuxBridge,
 		voiceState:  map[string]map[string]any{},
 		activeWS:    map[*WSConn]struct{}{},
@@ -475,11 +483,19 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 			sockPath = config.ResolveControlSocketPath(d.Home)
 		}
 		d.UDS = uds.NewServer(d.Home, sockPath)
+		if !d.opts.DisableRemoteMux {
+			d.UDS.OnRemoteSync = d.handleRemoteSync
+		}
 		if err := d.UDS.Start(); err != nil {
 			d.cleanupOnStartFailure()
 			return fmt.Errorf("start UDS control server: %w", err)
 		}
 		d.controlSock = d.UDS.SocketPath
+		if !d.opts.DisableRemoteMux {
+			d.wg.Add(1)
+			go d.remoteReconcileLoop()
+			d.triggerRemoteReconcile()
+		}
 	}
 
 	// 3. Subscribe to UMB 0ms in-memory Pub/Sub -> /ws/events.
@@ -504,6 +520,9 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 			d.fswUnsub = fsw.Subscribe(func(batch fswatch.BatchEvent) {
 				if batch.Has(fswatch.CategoryQueue) || batch.Has(fswatch.CategoryNotices) {
 					d.broadcastQueueUpdated(map[string]any{"source": "fswatch"})
+				}
+				if batch.Has(fswatch.CategoryRegistry) {
+					d.triggerRemoteReconcile()
 				}
 				d.broadcastStateAsync(false, "fswatch", true)
 			})
@@ -630,6 +649,9 @@ func (d *Daemon) Stop() error {
 		}
 		if d.httpLn != nil {
 			_ = d.httpLn.Close()
+		}
+		if d.RemoteMux != nil {
+			d.RemoteMux.CloseAll()
 		}
 		d.wg.Wait()
 
@@ -1148,30 +1170,59 @@ func (d *Daemon) resolveTmuxCCBridge(sessionRef string) (*tmuxcc.Client, string,
 	// Resolve worker window / pane from registry or tmuxcc control command (zero subprocess forks!).
 	var targetWin string
 	if w, err := d.Registry.Lookup(sessionRef, true); err == nil && w != nil {
-		targetWin = w.String("window")
+		if w.String("host") != "" {
+			targetWin = w.String("local_window")
+		} else {
+			targetWin = w.String("window")
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if targetWin != "" {
-		out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -t %s -F %s", tmuxcc.TmuxQuote(targetWin), tmuxcc.TmuxQuote("#{pane_id}|#{window_id}")))
+		out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -t %s -F %s", tmuxcc.TmuxQuote(targetWin), tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{@curia-role}|#{@curia_role}")))
 		if err == nil {
+			var fallbackPane, fallbackWin string
 			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 				parts := strings.Split(strings.TrimSpace(line), "|")
-				if len(parts) >= 2 && strings.HasPrefix(parts[0], "%") {
+				if len(parts) < 2 || !strings.HasPrefix(parts[0], "%") {
+					continue
+				}
+				if fallbackPane == "" {
+					fallbackPane, fallbackWin = parts[0], parts[1]
+				}
+				role := ""
+				if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+					role = strings.TrimSpace(parts[2])
+				} else if len(parts) >= 4 {
+					role = strings.TrimSpace(parts[3])
+				}
+				if role != "sidebar" {
 					return bridge, parts[0], parts[1], true
 				}
 			}
+			if fallbackPane != "" {
+				return bridge, fallbackPane, fallbackWin, true
+			}
 		}
 	}
-	// Match by window name or @curia-worker option over the persistent control stream.
-	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{window_name}|#{@curia-worker}")))
+	// Match by window name (including remote `<name>@<host>` mirror tabs) or @curia-worker option over the persistent control stream.
+	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{window_name}|#{@curia-worker}|#{@curia-role}|#{@curia_role}")))
 	if err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			parts := strings.Split(strings.TrimSpace(line), "|")
 			if len(parts) < 4 {
 				continue
 			}
-			if parts[3] == sessionRef || parts[2] == sessionRef || (sessionRef == "secretary" && (parts[2] == "secretary" || parts[3] == "secretary")) {
+			role := ""
+			if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" {
+				role = strings.TrimSpace(parts[4])
+			} else if len(parts) >= 6 {
+				role = strings.TrimSpace(parts[5])
+			}
+			if role == "sidebar" {
+				continue
+			}
+			if parts[3] == sessionRef || parts[2] == sessionRef || strings.HasPrefix(parts[2], sessionRef+"@") || (sessionRef == "secretary" && (parts[2] == "secretary" || parts[3] == "secretary")) {
 				return bridge, parts[0], parts[1], true
 			}
 		}

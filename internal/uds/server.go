@@ -37,9 +37,10 @@ type activeWatcher struct {
 
 // Server is the UDS Control Server implementing curia.uds.control-rpc.v1.
 type Server struct {
-	Home       string
-	SocketPath string
-	Service    *Service
+	Home         string
+	SocketPath   string
+	Service      *Service
+	OnRemoteSync func(ctx context.Context, params map[string]any) (map[string]any, error)
 
 	startedAt time.Time
 	ln        net.Listener
@@ -467,6 +468,21 @@ func (s *Server) dispatchUnary(req Request) Response {
 			return errResponse(req.ID, ErrMethodNotFound, fmt.Sprintf("hook %q not natively migrated", ev), 1)
 		}
 		return okResponse(req.ID, res, code)
+
+	case "remote.sync":
+		if s.OnRemoteSync == nil {
+			return okResponse(req.ID, map[string]any{"ok": false, "skipped": true}, 0)
+		}
+		syncCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		res, err := s.OnRemoteSync(syncCtx, p)
+		cancel()
+		if err != nil {
+			return errResponse(req.ID, ErrInternalError, err.Error(), 1)
+		}
+		if res == nil {
+			res = map[string]any{"ok": true}
+		}
+		return okResponse(req.ID, res, 0)
 
 	default:
 		return errResponse(req.ID, ErrMethodNotFound, fmt.Sprintf("unknown method %q", req.Method), 1)

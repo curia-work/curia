@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -100,6 +101,44 @@ func runRemoteAgent(args []string) int {
 	case <-sigCh:
 		_ = ag.Close()
 		<-done
+	}
+	return 0
+}
+
+// ---------- remote-view ----------
+
+func runRemoteView(args []string) int {
+	pa, err := parseFlexArgs(args, nil, map[string]bool{"retry-delay": true}, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "remote-view: %v\n", err)
+		return 2
+	}
+	if pa.bools["help"] || len(pa.pos) == 0 {
+		fmt.Println("usage: curia remote-view NAME [--retry-delay SECS]")
+		if pa.bools["help"] {
+			return 0
+		}
+		return 2
+	}
+
+	retryDelay := 2 * time.Second
+	if pa.hasVal["retry-delay"] {
+		secs, perr := strconv.ParseFloat(strings.TrimSpace(pa.values["retry-delay"]), 64)
+		if perr != nil || secs < 0 {
+			fmt.Fprintf(os.Stderr, "remote-view: invalid --retry-delay %q\n", pa.values["retry-delay"])
+			return 2
+		}
+		retryDelay = time.Duration(secs * float64(time.Second))
+	}
+
+	mgr := newWorkerManager(config.DefaultHome())
+	defer mgr.Shutdown()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := mgr.RunRemoteView(ctx, pa.pos[0], retryDelay); err != nil {
+		fmt.Fprintf(os.Stderr, "remote-view: %v\n", err)
+		return 1
 	}
 	return 0
 }

@@ -318,6 +318,7 @@ type HostMux struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
+	connectMu      sync.Mutex
 	mu             sync.Mutex
 	closed         bool
 	started        bool
@@ -452,11 +453,19 @@ func (m *HostMux) Status() map[string]any {
 // Connect establishes the single host-level SSH connection, deploys the remote binary if configured,
 // opens Channel 1 (`curia remote-agent --stdio`) and optionally Channel 2 (`tmux -C -u`),
 // and starts the keepalive + reconnect supervisor loops.
+// Safe to call concurrently; if already connected it returns nil immediately.
 func (m *HostMux) Connect(ctx context.Context) error {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return errors.New("hostmux is closed")
+	}
+	if m.connected {
+		m.mu.Unlock()
+		return nil
 	}
 	alreadyStarted := m.started
 	m.started = true
@@ -1163,6 +1172,37 @@ func (mgr *Manager) GetOrCreate(opts HostMuxOptions) (*HostMux, bool, error) {
 	}
 	mgr.hosts[key] = candidate
 	return candidate, true, nil
+}
+
+// Keys returns the canonical host keys of all currently managed HostMux instances.
+func (mgr *Manager) Keys() []string {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	out := make([]string, 0, len(mgr.hosts))
+	for k := range mgr.hosts {
+		out = append(out, k)
+	}
+	return out
+}
+
+// Get returns the HostMux registered for hostKey, or nil if not present.
+func (mgr *Manager) Get(hostKey string) *HostMux {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	return mgr.hosts[hostKey]
+}
+
+// Remove closes and unregisters the HostMux for hostKey (no-op if absent).
+func (mgr *Manager) Remove(hostKey string) {
+	mgr.mu.Lock()
+	h, ok := mgr.hosts[hostKey]
+	if ok {
+		delete(mgr.hosts, hostKey)
+	}
+	mgr.mu.Unlock()
+	if ok && h != nil {
+		_ = h.Close()
+	}
 }
 
 // List returns status snapshots for all managed hosts.

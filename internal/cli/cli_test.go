@@ -54,7 +54,6 @@ func TestCLINativeRoutingAndZeroPythonHotPath(t *testing.T) {
 	// 2. Unknown / retired legacy commands fail cleanly with non-zero exit (no Python fallback).
 	for _, args := range [][]string{
 		{"remote-bridge", "w1"},
-		{"remote-view", "w1"},
 		{"nonexistent-subcmd"},
 	} {
 		cmd := exec.Command(bin, args...)
