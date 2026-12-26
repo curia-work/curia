@@ -79,6 +79,22 @@ function triggerJsonDownload(filename: string, data: unknown): void {
   }, 100);
 }
 
+export function formatRuntimeLabel(
+  appInfo: { platform: string; version: string; electronVersion: string } | null,
+  isTauri?: boolean,
+): string {
+  if (!appInfo) {
+    return 'Web / Renderer Mode';
+  }
+  const raw = (appInfo.electronVersion || '').trim();
+  if (isTauri || /^tauri\b/i.test(raw)) {
+    const stripped = raw.replace(/^tauri[-/\s]*/i, '');
+    const label = stripped ? `Tauri ${stripped}` : 'Tauri';
+    return `${label} (${appInfo.platform})`;
+  }
+  return `Electron ${raw} (${appInfo.platform})`;
+}
+
 export const SettingsModal: React.FC = () => {
   const {
     t,
@@ -1716,9 +1732,7 @@ export const SettingsModal: React.FC = () => {
                         {t('settings.aboutRuntime')}
                       </span>
                       <span className="mono">
-                        {appInfo
-                          ? `Electron ${appInfo.electronVersion} (${appInfo.platform})`
-                          : 'Web / Renderer Mode'}
+                        {formatRuntimeLabel(appInfo, getDesktopBridge().isTauri)}
                       </span>
                     </div>
                     {serverInfo && (

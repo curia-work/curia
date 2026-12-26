@@ -179,6 +179,18 @@ func IsAllowedLoopbackOrigin(origin string) bool {
 	return IsLoopbackHostname(u.Hostname())
 }
 
+// IsAllowedTauriOrigin strictly validates canonical Tauri 2 desktop WebView origins
+// (tauri://localhost on Linux/macOS, http(s)://tauri.localhost on Windows) with no
+// userinfo, custom port, path, query, or fragment.
+func IsAllowedTauriOrigin(origin string) bool {
+	switch strings.ToLower(strings.TrimSpace(origin)) {
+	case "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsAllowedOrigin validates an Origin against loopback HTTP origins or any
 // explicitly configured extraAllowed hosts (http or https).
 func IsAllowedOrigin(origin string, extraAllowed []string) bool {
