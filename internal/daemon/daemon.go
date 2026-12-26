@@ -25,8 +25,10 @@ import (
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
 	"github.com/curia-work/curia/internal/tmuxcc"
+	"github.com/curia-work/curia/internal/tui"
 	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/util"
 	"github.com/curia-work/curia/internal/workbench"
 )
 
@@ -106,6 +108,10 @@ type Daemon struct {
 	voiceMu    sync.Mutex
 	voiceState map[string]map[string]any
 
+	trustMu       sync.Mutex
+	trustSentAt   map[string]time.Time
+	trustAttempts map[string]int
+
 	wsMu     sync.Mutex
 	activeWS map[*WSConn]struct{}
 	httpSrv  *http.Server
@@ -184,9 +190,11 @@ func New(opts Options) (*Daemon, error) {
 		RemoteMux:         remote.NewManager(),
 		remoteReconcileCh: make(chan struct{}, 1),
 		opts:              opts,
-		tmuxBridge:  opts.TmuxBridge,
-		voiceState:  map[string]map[string]any{},
-		activeWS:    map[*WSConn]struct{}{},
+		tmuxBridge:    opts.TmuxBridge,
+		voiceState:    map[string]map[string]any{},
+		trustSentAt:   map[string]time.Time{},
+		trustAttempts: map[string]int{},
+		activeWS:      map[*WSConn]struct{}{},
 	}
 
 	d.PTYHost = ptyhost.NewHost(func(eventType string, payload map[string]any) {
@@ -195,12 +203,17 @@ func New(opts Options) (*Daemon, error) {
 	})
 
 	schedOpts := lifecycle.SchedulerOptions{
-		Home:                home,
-		Clock:               clk,
-		UMB:                 umbStore,
-		Registry:            regStore,
-		CheckInterval:       opts.LifecycleCheckInterval,
-		WindowLivenessCheck: opts.WindowLivenessCheck,
+		Home:                   home,
+		Clock:                  clk,
+		UMB:                    umbStore,
+		Registry:               regStore,
+		CheckInterval:          opts.LifecycleCheckInterval,
+		StartingCheckInterval:  lifecycle.DefaultStartingCheckInterval,
+		StartingStallThreshold: lifecycle.DefaultStartingStallThreshold,
+		StallThreshold:         lifecycle.DefaultStallThreshold,
+		WrapupThreshold:        lifecycle.DefaultWrapupThreshold,
+		WindowLivenessCheck:    opts.WindowLivenessCheck,
+		DialogCheck:            d.checkActiveWorkerDialogs,
 		OnEvent: func(eventType string, payload map[string]any) {
 			d.Events.Broadcast(eventType, payload, "")
 			d.broadcastStateAsync(false, eventType, true)
@@ -380,6 +393,7 @@ func (d *Daemon) AttachTmuxBridge(client *tmuxcc.Client, owned bool) {
 func (d *Daemon) checkWorkersWindowLivenessBatch(ctx context.Context, workers map[string]registry.Worker) map[string]lifecycle.WindowCheckResult {
 	results := make(map[string]lifecycle.WindowCheckResult, len(workers))
 	needTmux := make([]string, 0, len(workers))
+	remoteWorkers := make([]string, 0, len(workers))
 
 	for name, w := range workers {
 		host := strings.TrimSpace(w.String("host"))
@@ -392,12 +406,71 @@ func (d *Daemon) checkWorkersWindowLivenessBatch(ctx context.Context, workers ma
 			}
 			continue
 		}
-		if host != "" || win == "" {
+		if win == "" {
 			results[name] = lifecycle.WindowCheckResult{Status: lifecycle.WindowStatusUnknown, Host: host, Window: win}
+			continue
+		}
+		if host != "" {
+			remoteWorkers = append(remoteWorkers, name)
 			continue
 		}
 		needTmux = append(needTmux, name)
 	}
+
+	// Probe remote workers over connected HostMux Channel 1 (`tmux.list_windows`).
+	if len(remoteWorkers) > 0 && d.RemoteMux != nil {
+		parentCtx := ctx
+		if parentCtx == nil {
+			parentCtx = d.ctx
+		}
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		cfg := config.Load(d.Home)
+		type hostSessKey struct {
+			hostKey string
+			sess    string
+		}
+		type listCache struct {
+			out string
+			err string
+		}
+		cache := map[hostSessKey]listCache{}
+		for _, name := range remoteWorkers {
+			w := workers[name]
+			host := strings.TrimSpace(w.String("host"))
+			win := strings.TrimSpace(w.String("window"))
+			mux := d.lookupHostMuxForWorker(w, cfg)
+			if mux == nil || !mux.Connected() {
+				results[name] = lifecycle.WindowCheckResult{Status: lifecycle.WindowStatusUnknown, Host: host, Window: win}
+				continue
+			}
+			sess := strings.TrimSpace(w.String("remote_session"))
+			key := hostSessKey{hostKey: mux.HostKey(), sess: sess}
+			res, ok := cache[key]
+			if !ok {
+				cmdCtx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+				resp, herr := mux.SendHostCommand(cmdCtx, "tmux.list_windows", map[string]any{"session": sess})
+				cancel()
+				if herr != nil {
+					if parentCtx.Err() != nil {
+						return results
+					}
+					res.err = herr.Error()
+				} else if resp != nil {
+					if !resp.OK && resp.Error != "" {
+						res.err = resp.Error
+					} else if resp.Payload != nil {
+						res.out, _ = resp.Payload["output"].(string)
+						res.err, _ = resp.Payload["error"].(string)
+					}
+				}
+				cache[key] = res
+			}
+			results[name] = lifecycle.ParseTmuxWindowCheckOutput(res.out, res.err, win, host)
+		}
+	}
+
 	if len(needTmux) == 0 {
 		return results
 	}
@@ -438,7 +511,7 @@ func (d *Daemon) checkWorkersWindowLivenessBatch(ctx context.Context, workers ma
 	}
 	cmdCtx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 	defer cancel()
-	out, err := bridge.SendCommand(cmdCtx, fmt.Sprintf("list-windows -a -F %s", tmuxcc.TmuxQuote("#{window_id}|#{window_name}")))
+	out, err := bridge.SendCommand(cmdCtx, fmt.Sprintf("list-windows -a -F %s", tmuxcc.TmuxQuote("#{window_id}|#{window_name}|#{pane_dead}|#{pane_dead_status}")))
 	errText := ""
 	if err != nil {
 		if parentCtx.Err() != nil {
@@ -451,6 +524,223 @@ func (d *Daemon) checkWorkersWindowLivenessBatch(ctx context.Context, workers ma
 		results[name] = lifecycle.ParseTmuxWindowCheckOutput(out, errText, w.String("window"), w.String("host"))
 	}
 	return results
+}
+
+func (d *Daemon) lookupHostMuxForWorker(w registry.Worker, cfg *config.Config) *remote.HostMux {
+	if d.RemoteMux == nil || w == nil {
+		return nil
+	}
+	hostSpec := strings.TrimSpace(w.String("host_alias"))
+	if hostSpec == "" {
+		hostSpec = strings.TrimSpace(w.String("host"))
+	}
+	if hostSpec == "" {
+		return nil
+	}
+	rt, err := resolveRemoteTargetSpec(hostSpec, cfg)
+	if err != nil {
+		return nil
+	}
+	dialCfg := d.buildRemoteDialOptions(rt)
+	if dialCfg.SSHConfig == nil {
+		dialCfg.SSHConfig = remote.LoadDefaultSSHConfig()
+	}
+	resolved, err := dialCfg.SSHConfig.Resolve(rt.dialTarget())
+	if err != nil {
+		return nil
+	}
+	return d.RemoteMux.Get(resolved.CanonicalHostKey())
+}
+
+// checkActiveWorkerDialogs runs strict own-workspace trust auto-confirm and
+// immediate [curia 异常] permission-dialog alerting for active local & remote workers.
+func (d *Daemon) checkActiveWorkerDialogs(ctx context.Context) {
+	if d.Registry == nil || d.UMB == nil {
+		return
+	}
+	reg, err := d.Registry.Read()
+	if err != nil || reg == nil || len(reg.Workers) == 0 {
+		return
+	}
+	cfg := config.Load(d.Home)
+	proj := tui.NewProjector()
+	now := time.Now()
+	const trustDebounce = 15 * time.Second
+	const maxTrustAttempts = 2
+
+	names := make([]string, 0, len(reg.Workers))
+	for n := range reg.Workers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		w := reg.Workers[name]
+		st := strings.ToUpper(strings.TrimSpace(w.String("status")))
+		if !lifecycle.IsActiveWorkerStatus(st) {
+			continue
+		}
+		host := strings.TrimSpace(w.String("host"))
+		isRemote := host != ""
+		win := strings.TrimSpace(w.String("window"))
+
+		var screen string
+		var mux *remote.HostMux
+		if isRemote {
+			if win == "" {
+				continue
+			}
+			mux = d.lookupHostMuxForWorker(w, cfg)
+			if mux == nil || !mux.Connected() {
+				continue
+			}
+			cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			resp, cerr := mux.SendHostCommand(cmdCtx, "tmux.capture_pane", map[string]any{"target": win, "lines": 40})
+			cancel()
+			if cerr != nil || resp == nil || !resp.OK || resp.Payload == nil {
+				continue
+			}
+			screen, _ = resp.Payload["output"].(string)
+		} else {
+			screen = d.captureSessionScreen(name)
+		}
+		if strings.TrimSpace(screen) == "" {
+			continue
+		}
+
+		agent := w.String("agent")
+		state := proj.Project(screen, agent)
+		trustKey := name + "|" + host + "|" + win
+		if state.PromptDialog == nil {
+			d.trustMu.Lock()
+			delete(d.trustSentAt, trustKey)
+			delete(d.trustAttempts, trustKey)
+			d.trustMu.Unlock()
+			continue
+		}
+
+		dlg := state.PromptDialog
+		hostTag := ""
+		if isRemote {
+			hostTag = fmt.Sprintf(" (host=%s)", host)
+		}
+		if tui.IsWorkspaceTrustDialog(dlg) {
+			trustPath := tui.ExtractDialogTrustPath(dlg)
+			regDir := strings.TrimSpace(w.String("dir"))
+			exactMatch := tui.ExactWorkspaceTrustPathMatch(trustPath, regDir, isRemote)
+			keys, keysOK := tui.TrustConfirmKeys(agent, dlg, screen)
+			if exactMatch && keysOK {
+				d.trustMu.Lock()
+				lastSent := d.trustSentAt[trustKey]
+				attempts := d.trustAttempts[trustKey]
+				if !lastSent.IsZero() && now.Sub(lastSent) < trustDebounce {
+					d.trustMu.Unlock()
+					continue
+				}
+				if attempts >= maxTrustAttempts {
+					d.trustMu.Unlock()
+					detail := fmt.Sprintf("workspace trust dialog persisted after %d auto-confirm attempt(s): %s", attempts, trustPath)
+					d.alertDaemonBlockedDialog(cfg, name, hostTag, w, detail, "trust-stuck|"+name+"|"+trustPath)
+					continue
+				}
+				d.trustSentAt[trustKey] = now
+				d.trustAttempts[trustKey] = attempts + 1
+				d.trustMu.Unlock()
+
+				var sendErr error
+				if isRemote && mux != nil {
+					cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					resp, serr := mux.SendHostCommand(cmdCtx, "tmux.send_keys", map[string]any{"target": win, "keys": keys})
+					cancel()
+					if serr != nil {
+						sendErr = serr
+					} else if resp != nil && !resp.OK {
+						sendErr = fmt.Errorf("%s", resp.Error)
+					}
+				} else {
+					_, sendErr = d.sendKeysToSession(name, keys)
+				}
+				if sendErr == nil {
+					d.logLifecycleLine(fmt.Sprintf("[trust-auto] worker=%s host=%s window=%s agent=%s path=%q dir=%q keys=%v attempt=%d",
+						name, host, win, agent, trustPath, regDir, keys, attempts+1))
+					continue
+				}
+				d.logLifecycleLine(fmt.Sprintf("[trust-send-error] worker=%s host=%s window=%s agent=%s path=%q err=%v",
+					name, host, win, agent, trustPath, sendErr))
+				detail := cfg.Tr(
+					fmt.Sprintf("目录信任框自动确认发送按键失败（%v）", sendErr),
+					fmt.Sprintf("workspace trust auto-confirm failed to send keys (%v)", sendErr),
+				)
+				d.alertDaemonBlockedDialog(cfg, name, hostTag, w, detail, "trust-send-error|"+name+"|"+util.TruncateRunes(trustPath, 48))
+				continue
+			}
+			reason := fmt.Sprintf("path=%q != registered dir=%q", trustPath, regDir)
+			if exactMatch && !keysOK {
+				reason = fmt.Sprintf("trust dialog has unsafe selection (path=%q)", trustPath)
+			}
+			d.logLifecycleLine(fmt.Sprintf("[trust-reject] worker=%s host=%s window=%s agent=%s %s -> alerting secretary",
+				name, host, win, agent, reason))
+			detail := cfg.Tr(
+				fmt.Sprintf("目录信任框未自动确认（%s）", reason),
+				fmt.Sprintf("workspace trust dialog NOT auto-confirmed (%s)", reason),
+			)
+			d.alertDaemonBlockedDialog(cfg, name, hostTag, w, detail, "trust-reject|"+name+"|"+util.TruncateRunes(trustPath+"|"+regDir, 64))
+			continue
+		}
+
+		detail := strings.TrimSpace(dlg.CommandOrDetail)
+		if detail == "" {
+			detail = strings.TrimSpace(dlg.Title)
+		}
+		if detail == "" {
+			detail = dlg.Kind
+		}
+		d.alertDaemonBlockedDialog(cfg, name, hostTag, w, detail, "screen|"+name+"|"+util.TruncateRunes(detail, 64))
+	}
+}
+
+func (d *Daemon) logLifecycleLine(line string) {
+	f, err := os.OpenFile(filepath.Join(d.Home, "lifecycle.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(line))
+}
+
+func (d *Daemon) alertDaemonBlockedDialog(cfg *config.Config, name, hostTag string, w registry.Worker, detail, alertKey string) {
+	if w.String("alerted_for") == alertKey {
+		return
+	}
+	_ = d.Registry.Update(func(r *registry.Registry) error {
+		if rw := r.Workers[name]; rw != nil {
+			if rw.String("status") != "WAITING_PERMISSION" {
+				rw["status_before"] = rw.String("status")
+			}
+			rw["status"] = "WAITING_PERMISSION"
+			rw["permission_source"] = "screen"
+			rw["pending_ask"] = detail
+			rw["alerted_for"] = alertKey
+		}
+		return nil
+	})
+	msg := cfg.Tr(
+		fmt.Sprintf("[curia 异常] worker %s%s 窗口里卡在确认框上（未自动确认）：%s", name, hostTag, util.TruncateEllipsis(detail, 140)),
+		fmt.Sprintf("[curia error] worker %s%s is waiting on a confirmation dialog in its window (not auto-confirmed): %s", name, hostTag, util.TruncateEllipsis(detail, 140)),
+	)
+	_, _, _ = d.UMB.Publish(msg, umb.PublishOptions{
+		Source:     "system:lifecycle",
+		Target:     "secretary",
+		Kind:       "error",
+		Subtype:    "dialog_blocked",
+		Priority:   "urgent",
+		WakePolicy: "immediate",
+		Key:        "dialog:" + alertKey,
+		Ring:       true,
+	})
 }
 
 // Start launches the HTTP/WS listener, embedded UDS Control Server, fsnotify watcher,

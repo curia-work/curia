@@ -13,6 +13,7 @@ import (
 	"github.com/curia-work/curia/internal/agents"
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/tui"
 	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/crypto/ssh"
 )
@@ -704,8 +705,10 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 	initW, _ := m.Registry.Lookup(name, true)
 	initSession := ""
 	initStatus := "STARTING"
+	expectedDir := ""
 	if initW != nil {
 		initSession = initW.String("session")
+		expectedDir = initW.String("dir")
 		if st := initW.String("status"); st != "" {
 			initStatus = st
 		}
@@ -772,7 +775,15 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 
 		action := ag.EvaluateDialog(screen)
 		if action.Kind != "" && action.Kind != "none" {
-			if action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind] {
+			allowAuto := action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind]
+			if allowAuto && action.Kind == "trust" {
+				ok, rejectHint := verifyStartupTrustDialog(screen, ag.Spec().ID, expectedDir, isRemote)
+				if !ok {
+					allowAuto = false
+					action.Hint = rejectHint
+				}
+			}
+			if allowAuto {
 				answeredKinds[action.Kind] = true
 				if isRemote {
 					opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -800,6 +811,27 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 			return false, "", "", nil
 		}
 	}
+}
+
+// verifyStartupTrustDialog strictly verifies that a workspace-trust dialog detected
+// during spawn or wake displays an explicit path inside the modal dialog itself
+// (never historical scrollback) that 100% matches expectedDir after normalization
+// and does not have "No" selected.
+func verifyStartupTrustDialog(screen, agent, expectedDir string, isRemote bool) (bool, string) {
+	proj := tui.NewProjector()
+	state := proj.Project(screen, agent)
+	dlg := state.PromptDialog
+	if dlg == nil || !tui.IsWorkspaceTrustDialog(dlg) {
+		return false, fmt.Sprintf("workspace trust modal could not be verified for registered dir %q; refusing auto-confirm", expectedDir)
+	}
+	trustPath := tui.ExtractDialogTrustPath(dlg)
+	if !tui.ExactWorkspaceTrustPathMatch(trustPath, expectedDir, isRemote) {
+		return false, fmt.Sprintf("workspace trust path %q did not exactly match registered dir %q; refusing auto-confirm", trustPath, expectedDir)
+	}
+	if _, ok := tui.TrustConfirmKeys(agent, dlg, screen); !ok {
+		return false, fmt.Sprintf("workspace trust dialog has unsafe selection (path=%q); refusing auto-confirm", trustPath)
+	}
+	return true, ""
 }
 
 func screenTail(screen string, maxChars int) string {

@@ -673,8 +673,8 @@ func (e *Engine) hookAgentExit(name string, data map[string]any) Result {
 		))
 	} else if e.secretaryAlive() {
 		e.RaiseAlert(cfg.Tr(
-			fmt.Sprintf("%s worker %s 的 agent 退出了（rc %s）：%s。`curia close %s` 后换个模型重开。", kind, name, rc, why, name),
-			fmt.Sprintf("%s worker %s's agent exited (rc %s): %s. `curia close %s` and start it again with another model.", kind, name, rc, why, name),
+			fmt.Sprintf("[curia 异常] %s worker %s 的 agent 非零退出（rc %s）：%s。`curia close %s` 后检查或换个模型重开。", kind, name, rc, why, name),
+			fmt.Sprintf("[curia error] %s worker %s's agent exited (rc %s): %s. `curia close %s` and start it again with another model.", kind, name, rc, why, name),
 		), "")
 	}
 	return Result{Known: true}

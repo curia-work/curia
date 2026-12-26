@@ -340,16 +340,36 @@ func runStale(args []string) int {
 	cfg := config.Load(home)
 	ctrl := secretary.NewController(home)
 	found := ctrl.StaleItems()
+	hygiene := ctrl.CheckDiskHygiene()
 	if pa.bools["json"] {
-		b, _ := json.MarshalIndent(found, "", "  ")
+		if found == nil {
+			found = []secretary.StaleFinding{}
+		}
+		b, _ := json.MarshalIndent(map[string]any{
+			"items":        found,
+			"disk_hygiene": hygiene,
+		}, "", "  ")
 		fmt.Println(string(b))
 		return 0
 	}
-	if len(found) == 0 {
+	hasHygiene := hygiene != nil && len(hygiene.Findings) > 0
+	if len(found) == 0 && !hasHygiene {
 		fmt.Println(cfg.Tr("没有看起来过期的条目。", "Nothing looks out of date."))
 		return 0
 	}
-	fmt.Println(strings.Join(secretary.FormatStaleLines(cfg, found), "\n"))
+	if len(found) > 0 {
+		fmt.Println(strings.Join(secretary.FormatStaleLines(cfg, found), "\n"))
+	}
+	if hasHygiene {
+		if len(found) > 0 {
+			fmt.Println()
+		}
+		fmt.Println(cfg.Tr(
+			fmt.Sprintf("磁盘卫生巡检（只读提示，未删除任何文件；共 %d 项，约 %s）：", len(hygiene.Findings), hygiene.TotalReclaimHuman),
+			fmt.Sprintf("Disk hygiene (read-only hint, nothing deleted; %d item(s), ~%s):", len(hygiene.Findings), hygiene.TotalReclaimHuman),
+		))
+		fmt.Println(strings.Join(secretary.FormatDiskHygieneLines(cfg, hygiene), "\n"))
+	}
 	return 0
 }
 
