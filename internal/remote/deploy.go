@@ -2,6 +2,7 @@ package remote
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -87,12 +90,22 @@ func (p DefaultBinaryProvider) BinaryPath(goos, goarch string) (string, error) {
 	return "", fmt.Errorf("no static curia binary found for %s (build with `make build-go-all`)", key)
 }
 
-// DeployOptions configures SFTP atomic single-binary deployment.
+// DeployProgress reports streaming upload progress during EnsureRemoteBinary.
+type DeployProgress struct {
+	Method        string // "gzip" or "sftp"
+	BytesSent     int64  // uncompressed bytes processed so far
+	TotalBytes    int64  // total uncompressed binary size
+	WireBytesSent int64  // actual bytes sent over the wire
+	Done          bool
+}
+
+// DeployOptions configures atomic single-binary deployment over SSH/SFTP.
 type DeployOptions struct {
-	RemoteDir string // default: ".curia-remote" (relative to SFTP cwd / $HOME)
-	Version   string
-	GitSHA    string
-	Provider  BinaryProvider
+	RemoteDir  string // default: ".curia-remote" (relative to SFTP cwd / $HOME)
+	Version    string
+	GitSHA     string
+	Provider   BinaryProvider
+	OnProgress func(DeployProgress)
 }
 
 // DeployResult summarizes the outcome of EnsureRemoteBinary.
@@ -103,7 +116,14 @@ type DeployResult struct {
 	SHA256           string
 	Skipped          bool
 	BytesTransferred int64
+	WireBytes        int64  `json:"WireBytes,omitempty"`
+	Method           string `json:"Method,omitempty"`
 }
+
+const (
+	sftpMaxConcurrentWrites = 64
+	minGzipUploadBytes      = 64 * 1024
+)
 
 // MapUnameToGoPlatform converts `uname -s` and `uname -m` to (GOOS, GOARCH).
 func MapUnameToGoPlatform(sysName, machine string) (string, string, error) {
@@ -157,9 +177,17 @@ func ProbeRemotePlatform(ctx context.Context, client *ssh.Client) (string, strin
 }
 
 // EnsureRemoteBinary ensures `~/.curia-remote/bin/curia` on the remote host matches the local
-// static binary for the remote host's OS/ARCH via SHA-256 comparison and atomic SFTP upload.
-// Zero Python is required on the remote host.
+// static binary for the remote host's OS/ARCH via SHA-256 comparison and atomic upload.
+// For binaries >= 64 KiB it prefers a compressed gzip stream over SSH exec and falls back
+// automatically to concurrent pipelined SFTP. Zero Python is required on the remote host.
 func EnsureRemoteBinary(ctx context.Context, client *ssh.Client, opts DeployOptions) (*DeployResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	goos, goarch, err := ProbeRemotePlatform(ctx, client)
 	if err != nil {
 		return nil, err
@@ -178,16 +206,30 @@ func EnsureRemoteBinary(ctx context.Context, client *ssh.Client, opts DeployOpti
 		return nil, fmt.Errorf("hash local binary %s: %w", localPath, err)
 	}
 
-	sftpClient, err := sftp.NewClient(client)
+	sftpClient, sftpSess, err := newConcurrentSFTPClient(ctx, client)
 	if err != nil {
 		return nil, fmt.Errorf("open SFTP subsystem: %w", err)
 	}
-	defer sftpClient.Close()
+	defer func() {
+		_ = sftpSess.Close()
+		_ = sftpClient.Close()
+	}()
+
+	// Closing the underlying SSH session channel on context cancellation immediately
+	// unblocks both stdin and stdout of the SFTP subsystem without deadlocking on
+	// sftp.File.mu or waiting for remote EOF.
+	stopSFTPCancel := context.AfterFunc(ctx, func() {
+		_ = sftpSess.Close()
+	})
+	defer stopSFTPCancel()
 
 	remoteDir := opts.RemoteDir
 	if remoteDir == "" {
 		wd, err := sftpClient.Getwd()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			wd = "."
 		}
 		remoteDir = path.Join(wd, DefaultRemoteDirName)
@@ -205,14 +247,25 @@ func EnsureRemoteBinary(ctx context.Context, client *ssh.Client, opts DeployOpti
 			SHA256:           expectedHash,
 			Skipped:          true,
 			BytesTransferred: 0,
+			WireBytes:        0,
+			Method:           "skipped",
 		}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Ensure ~/.curia-remote (0700) and ~/.curia-remote/bin (0700).
 	if err := ensureRemoteDir(sftpClient, remoteDir, 0o700); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if err := ensureRemoteDir(sftpClient, binDir, 0o700); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 
@@ -221,50 +274,91 @@ func EnsureRemoteBinary(ctx context.Context, client *ssh.Client, opts DeployOpti
 	_, _ = rand.Read(rb[:])
 	tmpBin := path.Join(binDir, fmt.Sprintf(".curia.%d.%s.tmp", os.Getpid(), hex.EncodeToString(rb[:])))
 
-	localFile, err := os.Open(localPath)
-	if err != nil {
-		return nil, err
-	}
-	defer localFile.Close()
-
-	remoteFile, err := sftpClient.OpenFile(tmpBin, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-	if err != nil {
-		return nil, fmt.Errorf("create remote temp binary %s: %w", tmpBin, err)
-	}
-
-	written, copyErr := copyWithContext(ctx, remoteFile, localFile, func() { _ = remoteFile.Close() })
-	closeErr := remoteFile.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = sftpClient.Remove(tmpBin)
-		if copyErr != nil {
-			return nil, fmt.Errorf("upload binary via SFTP: %w", copyErr)
+	cleanupTmp := func() {
+		if err := sftpClient.Remove(tmpBin); err != nil {
+			// If SFTP was closed (e.g. on timeout), best-effort remove via a short exec.
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			quoted := "'" + strings.ReplaceAll(tmpBin, "'", `'\''`) + "'"
+			_, _ = runSSHExec(cleanCtx, client, "rm -f "+quoted)
 		}
-		return nil, fmt.Errorf("close remote temp binary: %w", closeErr)
 	}
+
+	var (
+		written   int64
+		wireBytes int64
+		method    string
+		uploadErr error
+	)
+
+	// Prefer gzip-compressed streaming over SSH exec for binaries >= 64 KiB
+	// (20 MiB -> ~8 MiB with full SSH/TCP windowing); fall back to concurrent SFTP
+	// if remote gzip is unavailable or the SSH exec channel rejects it.
+	if localSize >= minGzipUploadBytes {
+		written, wireBytes, uploadErr = uploadBinaryGzip(ctx, client, localPath, localSize, tmpBin, opts.OnProgress)
+		if uploadErr == nil {
+			method = "gzip"
+		} else if ctx.Err() != nil {
+			cleanupTmp()
+			return nil, fmt.Errorf("upload binary (gzip): %w", ctx.Err())
+		} else {
+			_ = sftpClient.Remove(tmpBin)
+		}
+	}
+
+	if method == "" {
+		written, uploadErr = uploadBinarySFTP(ctx, sftpClient, localPath, localSize, tmpBin, opts.OnProgress)
+		if uploadErr != nil {
+			cleanupTmp()
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("upload binary via SFTP: %w", ctx.Err())
+			}
+			return nil, fmt.Errorf("upload binary via SFTP: %w", uploadErr)
+		}
+		wireBytes = written
+		method = "sftp"
+	}
+
 	if written != localSize {
-		_ = sftpClient.Remove(tmpBin)
-		return nil, fmt.Errorf("SFTP upload size mismatch: wrote %d, expected %d", written, localSize)
+		cleanupTmp()
+		return nil, fmt.Errorf("upload size mismatch (%s): wrote %d, expected %d", method, written, localSize)
+	}
+	if st, statErr := sftpClient.Stat(tmpBin); statErr != nil {
+		cleanupTmp()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("stat remote temp binary %s: %w", tmpBin, statErr)
+	} else if st.Size() != localSize {
+		cleanupTmp()
+		return nil, fmt.Errorf("remote temp binary size mismatch (%s): got %d, expected %d", method, st.Size(), localSize)
 	}
 
 	if err := sftpClient.Chmod(tmpBin, 0o755); err != nil {
-		_ = sftpClient.Remove(tmpBin)
+		cleanupTmp()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("chmod 0755 remote temp binary: %w", err)
 	}
 
 	// Verify remote SHA-256 BEFORE atomic rename.
 	remoteHash, err := verifyRemoteFileSHA256(ctx, client, sftpClient, tmpBin)
 	if err != nil {
-		_ = sftpClient.Remove(tmpBin)
+		cleanupTmp()
 		return nil, fmt.Errorf("verify remote SHA-256: %w", err)
 	}
 	if !strings.EqualFold(remoteHash, expectedHash) {
-		_ = sftpClient.Remove(tmpBin)
+		cleanupTmp()
 		return nil, fmt.Errorf("remote SHA-256 mismatch: got %s, expected %s", remoteHash, expectedHash)
 	}
 
 	// Atomic rename tmp -> ~/.curia-remote/bin/curia (POSIX rename atomically replaces existing binary).
 	if err := atomicSFTPRename(sftpClient, tmpBin, binPath); err != nil {
-		_ = sftpClient.Remove(tmpBin)
+		cleanupTmp()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("atomic rename remote binary: %w", err)
 	}
 
@@ -302,7 +396,229 @@ func EnsureRemoteBinary(ctx context.Context, client *ssh.Client, opts DeployOpti
 		SHA256:           expectedHash,
 		Skipped:          false,
 		BytesTransferred: written,
+		WireBytes:        wireBytes,
+		Method:           method,
 	}, nil
+}
+
+type countingWriter struct {
+	w io.Writer
+	n atomic.Int64
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	if n > 0 {
+		cw.n.Add(int64(n))
+	}
+	return n, err
+}
+
+func (cw *countingWriter) Bytes() int64 {
+	return cw.n.Load()
+}
+
+type progressReader struct {
+	ctx        context.Context
+	r          io.Reader
+	total      int64
+	method     string
+	wireBytes  func() int64
+	onProgress func(DeployProgress)
+	sent       int64
+	lastEmit   time.Time
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	if pr.ctx != nil {
+		if err := pr.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.sent += int64(n)
+		pr.emit(false)
+	}
+	if err == io.EOF {
+		pr.emit(true)
+	}
+	return n, err
+}
+
+func (pr *progressReader) emit(done bool) {
+	if pr.onProgress == nil {
+		return
+	}
+	now := time.Now()
+	if !done && !pr.lastEmit.IsZero() && now.Sub(pr.lastEmit) < 250*time.Millisecond {
+		return
+	}
+	pr.lastEmit = now
+	wire := pr.sent
+	if pr.wireBytes != nil {
+		wire = pr.wireBytes()
+	}
+	pr.onProgress(DeployProgress{
+		Method:        pr.method,
+		BytesSent:     pr.sent,
+		TotalBytes:    pr.total,
+		WireBytesSent: wire,
+		Done:          done,
+	})
+}
+
+func newConcurrentSFTPClient(ctx context.Context, client *ssh.Client) (*sftp.Client, *ssh.Session, error) {
+	sess, err := client.NewSession()
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = sess.Close()
+	})
+	defer stop()
+
+	if err := sess.RequestSubsystem("sftp"); err != nil {
+		_ = sess.Close()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, err
+	}
+	pw, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, err
+	}
+	pr, err := sess.StdoutPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, err
+	}
+	sc, err := sftp.NewClientPipe(
+		pr,
+		pw,
+		sftp.UseConcurrentWrites(true),
+		sftp.MaxConcurrentRequestsPerFile(sftpMaxConcurrentWrites),
+	)
+	if err != nil {
+		_ = sess.Close()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, err
+	}
+	return sc, sess, nil
+}
+
+func uploadBinaryGzip(ctx context.Context, client *ssh.Client, localPath string, localSize int64, tmpBin string, onProgress func(DeployProgress)) (int64, int64, error) {
+	localFile, err := os.Open(localPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer localFile.Close()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer sess.Close()
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = sess.Close()
+	})
+	defer stopCancel()
+
+	var stderrBuf bytes.Buffer
+	sess.Stderr = &stderrBuf
+
+	stdinPipe, err := sess.StdinPipe()
+	if err != nil {
+		return 0, 0, err
+	}
+
+	quoted := "'" + strings.ReplaceAll(tmpBin, "'", `'\''`) + "'"
+	cmd := fmt.Sprintf("command -v gzip >/dev/null 2>&1 || exit 127; umask 077; gzip -dc > %s", quoted)
+	if err := sess.Start(cmd); err != nil {
+		return 0, 0, err
+	}
+
+	wireCounter := &countingWriter{w: stdinPipe}
+	gz, err := gzip.NewWriterLevel(wireCounter, gzip.BestSpeed)
+	if err != nil {
+		_ = stdinPipe.Close()
+		_ = sess.Close()
+		return 0, 0, err
+	}
+
+	pr := &progressReader{
+		ctx:        ctx,
+		r:          localFile,
+		total:      localSize,
+		method:     "gzip",
+		wireBytes:  wireCounter.Bytes,
+		onProgress: onProgress,
+	}
+
+	written, copyErr := io.Copy(gz, pr)
+	gzCloseErr := gz.Close()
+	stdinCloseErr := stdinPipe.Close()
+	waitErr := sess.Wait()
+
+	if ctx.Err() != nil {
+		return written, wireCounter.Bytes(), ctx.Err()
+	}
+	if copyErr != nil {
+		return written, wireCounter.Bytes(), copyErr
+	}
+	if gzCloseErr != nil {
+		return written, wireCounter.Bytes(), gzCloseErr
+	}
+	if stdinCloseErr != nil {
+		return written, wireCounter.Bytes(), stdinCloseErr
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg != "" {
+			return written, wireCounter.Bytes(), fmt.Errorf("%w: %s", waitErr, msg)
+		}
+		return written, wireCounter.Bytes(), waitErr
+	}
+	pr.emit(true)
+	return written, wireCounter.Bytes(), nil
+}
+
+func uploadBinarySFTP(ctx context.Context, sc *sftp.Client, localPath string, localSize int64, tmpBin string, onProgress func(DeployProgress)) (int64, error) {
+	localFile, err := os.Open(localPath)
+	if err != nil {
+		return 0, err
+	}
+	defer localFile.Close()
+
+	remoteFile, err := sc.OpenFile(tmpBin, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		return 0, fmt.Errorf("create remote temp binary %s: %w", tmpBin, err)
+	}
+
+	pr := &progressReader{
+		ctx:        ctx,
+		r:          localFile,
+		total:      localSize,
+		method:     "sftp",
+		onProgress: onProgress,
+	}
+	written, copyErr := remoteFile.ReadFromWithConcurrency(pr, sftpMaxConcurrentWrites)
+	closeErr := remoteFile.Close()
+	if ctx.Err() != nil {
+		return written, ctx.Err()
+	}
+	if copyErr != nil {
+		return written, copyErr
+	}
+	if closeErr != nil {
+		return written, fmt.Errorf("close remote temp binary: %w", closeErr)
+	}
+	return written, nil
 }
 
 // StageWorkerToken writes `~/.curia-remote/workers/<worker>/token` with mode 0600 via SFTP atomically.
@@ -425,7 +741,7 @@ func verifyRemoteFileSHA256(ctx context.Context, client *ssh.Client, sc *sftp.Cl
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := copyWithContext(ctx, h, f, func() { _ = f.Close() }); err != nil {
+	if _, err := copyWithContext(ctx, h, f, func() { _ = sc.Close() }); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

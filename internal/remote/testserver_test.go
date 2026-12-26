@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/curia-work/curia/internal/tmuxcc"
@@ -38,6 +39,14 @@ type embeddedSSHServer struct {
 	// under RestrictedPATH (used by the zero-Python E2E test).
 	ExecRealBinary string
 	RestrictedPATH string
+
+	// AllowGzipExec enables real `sh -c` execution for `gzip -dc` upload commands in tests.
+	AllowGzipExec bool
+	// StallGzipExec simulates a hung remote `gzip -dc` process until the SSH channel closes.
+	StallGzipExec bool
+	// StallSFTPAfterBytes, when > 0, blocks the SFTP server's reads after N bytes until the
+	// SSH channel closes (used to verify context timeout aborts SFTP without deadlocking).
+	StallSFTPAfterBytes int64
 
 	ln         net.Listener
 	serverCfg  *ssh.ServerConfig
@@ -250,7 +259,11 @@ func (s *embeddedSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Reque
 				n := binary.BigEndian.Uint32(req.Payload[:4])
 				if int(4+n) <= len(req.Payload) && string(req.Payload[4:4+n]) == "sftp" {
 					_ = req.Reply(true, nil)
-					sftpSrv, err := sftp.NewServer(ch, sftp.WithServerWorkingDirectory(s.RemoteHome))
+					var rw io.ReadWriteCloser = ch
+					if s.StallSFTPAfterBytes > 0 {
+						rw = &stallingRWC{ReadWriteCloser: ch, limit: s.StallSFTPAfterBytes}
+					}
+					sftpSrv, err := sftp.NewServer(rw, sftp.WithServerWorkingDirectory(s.RemoteHome))
 					if err == nil {
 						_ = sftpSrv.Serve()
 						_ = sftpSrv.Close()
@@ -370,6 +383,44 @@ func (s *embeddedSSHServer) execCommand(ch ssh.Channel, cmdStr string) uint32 {
 		return 0
 	}
 
+	if strings.Contains(trimmed, "gzip -dc") {
+		if s.StallGzipExec {
+			// Read a small prefix, then hold the session open without sending exit-status
+			// so the client's upload/wait stalls until context cancellation closes the channel.
+			buf := make([]byte, 1024)
+			_, _ = ch.Read(buf)
+			<-time.After(5 * time.Second)
+			return 1
+		}
+		if s.AllowGzipExec {
+			cmd := exec.Command("/bin/sh", "-c", trimmed)
+			cmd.Dir = s.RemoteHome
+			cmd.Stdin = ch
+			cmd.Stdout = ch
+			cmd.Stderr = ch.Stderr()
+			if err := cmd.Run(); err != nil {
+				if ee, ok := err.(*exec.ExitError); ok {
+					return uint32(ee.ExitCode())
+				}
+				return 1
+			}
+			return 0
+		}
+	}
+
+	if strings.HasPrefix(trimmed, "rm -f ") {
+		firstQuote := strings.IndexByte(trimmed, '\'')
+		if firstQuote >= 0 {
+			rest := trimmed[firstQuote+1:]
+			secondQuote := strings.IndexByte(rest, '\'')
+			if secondQuote > 0 {
+				_ = os.Remove(rest[:secondQuote])
+				return 0
+			}
+		}
+		return 0
+	}
+
 	if strings.Contains(trimmed, "--self-hash") || strings.Contains(trimmed, "sha256sum") {
 		// Extract the single-quoted file path and compute SHA-256 directly in Go.
 		firstQuote := strings.IndexByte(trimmed, '\'')
@@ -403,4 +454,26 @@ func extractShellArg(s string) string {
 		return fields[0]
 	}
 	return ""
+}
+
+type stallingRWC struct {
+	io.ReadWriteCloser
+	limit int64
+	read  int64
+}
+
+func (s *stallingRWC) Read(p []byte) (int, error) {
+	if s.read >= s.limit {
+		// Wait until underlying channel is closed by client timeout; do not process SFTP packets.
+		buf := make([]byte, 1)
+		for {
+			_, err := s.ReadWriteCloser.Read(buf)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	n, err := s.ReadWriteCloser.Read(p)
+	s.read += int64(n)
+	return n, err
 }

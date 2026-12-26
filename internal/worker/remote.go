@@ -345,18 +345,21 @@ func (m *Manager) deployRemoteWorkerFiles(ctx context.Context, client *ssh.Clien
 	}
 	rpaths := makeRemoteWorkerPaths(rHome, name)
 
-	// Deploy static Go curia binary via internal/remote SFTP (zero Python!).
+	// Deploy static Go curia binary via internal/remote (zero Python!).
 	depRes, depErr := remote.EnsureRemoteBinary(ctx, client, remote.DeployOptions{
 		RemoteDir: rpaths.RemoteDir,
 		Provider: remote.DefaultBinaryProvider{
 			SearchDirs: []string{filepath.Dir(m.CuriaBin)},
 		},
 	})
+	if ctx.Err() != nil {
+		return rpaths, fmt.Errorf("deploy remote binary: %w", ctx.Err())
+	}
 	if depErr == nil && depRes != nil && depRes.RemoteBinaryPath != "" {
 		rpaths.CuriaBin = depRes.RemoteBinaryPath
 	}
 
-	sc, err := sftp.NewClient(client)
+	sc, err := sftp.NewClient(client, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		// Fallback to POSIX sh writes when SFTP subsystem isn't enabled on test SSH server.
 		if err := remoteEnsureDir(ctx, client, rpaths.WorkerDir, "0700"); err != nil {

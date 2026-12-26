@@ -1,11 +1,14 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,6 +69,9 @@ func TestSFTPAtomicDeployAndZeroByteSkip(t *testing.T) {
 	}
 	if res1.SHA256 != expectedHashV1 {
 		t.Fatalf("1st deploy SHA256=%s, want %s", res1.SHA256, expectedHashV1)
+	}
+	if res1.Method != "sftp" {
+		t.Fatalf("1st deploy Method=%q, want sftp (fallback when gzip unavailable)", res1.Method)
 	}
 
 	// Verify on-disk remote permissions (0755), SHA-256, and absence of leftover .tmp files.
@@ -198,4 +204,206 @@ func TestKnownHostsStrictAndAcceptNew(t *testing.T) {
 		t.Fatalf("strict check after accept-new failed: %v", err)
 	}
 	_ = b2.Close()
+}
+
+func TestGzipStreamingDeployIdempotentAndProgress(t *testing.T) {
+	remoteHome := t.TempDir()
+	sshSrv := startEmbeddedSSHServer(t, remoteHome)
+	sshSrv.AllowGzipExec = true
+
+	// Build a highly compressible 512 KiB payload so wire bytes << total bytes.
+	localDir := t.TempDir()
+	binPath := filepath.Join(localDir, "curia-compressible")
+	payload := bytes.Repeat([]byte("curia-zero-python-static-binary-block-0123456789abcdef\n"), 10*1024)
+	if err := os.WriteFile(binPath, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	expectedHash, _, err := FileSHA256(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	bundle, _, err := DialSSH(ctx, "dev@"+sshSrv.Addr, DialOptions{
+		SSHConfig:        &SSHConfig{},
+		ExtraAuthMethods: []ssh.AuthMethod{ssh.PublicKeys(sshSrv.ClientSigner)},
+		HostKeyCallback:  ssh.FixedHostKey(sshSrv.HostKey),
+		DisableSSHAgent:  true,
+	})
+	if err != nil {
+		t.Fatalf("DialSSH: %v", err)
+	}
+	defer bundle.Close()
+
+	remoteDir := filepath.Join(remoteHome, DefaultRemoteDirName)
+	var (
+		progMu   sync.Mutex
+		progress []DeployProgress
+	)
+	res1, err := EnsureRemoteBinary(ctx, bundle.Client, DeployOptions{
+		RemoteDir: remoteDir,
+		Version:   "0.2.0-gzip",
+		Provider: BinaryProviderFunc(func(_, _ string) (string, error) {
+			return binPath, nil
+		}),
+		OnProgress: func(p DeployProgress) {
+			progMu.Lock()
+			progress = append(progress, p)
+			progMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureRemoteBinary (gzip): %v", err)
+	}
+	if res1.Skipped || res1.Method != "gzip" {
+		t.Fatalf("expected gzip deploy, got %+v", res1)
+	}
+	if res1.BytesTransferred != int64(len(payload)) {
+		t.Fatalf("BytesTransferred=%d, want %d", res1.BytesTransferred, len(payload))
+	}
+	if res1.WireBytes <= 0 || res1.WireBytes >= res1.BytesTransferred/4 {
+		t.Fatalf("expected compressed wire bytes << total bytes, got wire=%d total=%d", res1.WireBytes, res1.BytesTransferred)
+	}
+	if res1.SHA256 != expectedHash {
+		t.Fatalf("SHA256=%s, want %s", res1.SHA256, expectedHash)
+	}
+
+	progMu.Lock()
+	if len(progress) == 0 || !progress[len(progress)-1].Done {
+		progMu.Unlock()
+		t.Fatalf("expected progress callback with terminal Done=true, got %+v", progress)
+	}
+	progMu.Unlock()
+
+	// Verify 0755 permissions, exact hash on disk, and zero leftover .tmp files.
+	remoteBin := filepath.Join(remoteDir, "bin", "curia")
+	st, err := os.Stat(remoteBin)
+	if err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("remote binary stat=%v err=%v", st, err)
+	}
+	diskHash, _, err := FileSHA256(remoteBin)
+	if err != nil || diskHash != expectedHash {
+		t.Fatalf("disk hash=%s err=%v want %s", diskHash, err, expectedHash)
+	}
+	entries, err := os.ReadDir(filepath.Join(remoteDir, "bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file: %s", e.Name())
+		}
+	}
+
+	// Second deploy MUST be idempotent (0 bytes transferred, Skipped=true).
+	res2, err := EnsureRemoteBinary(ctx, bundle.Client, DeployOptions{
+		RemoteDir: remoteDir,
+		Version:   "0.2.0-gzip",
+		Provider: BinaryProviderFunc(func(_, _ string) (string, error) {
+			return binPath, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("EnsureRemoteBinary (2nd): %v", err)
+	}
+	if !res2.Skipped || res2.BytesTransferred != 0 || res2.WireBytes != 0 || res2.Method != "skipped" {
+		t.Fatalf("expected idempotent skip, got %+v", res2)
+	}
+}
+
+func TestEnsureRemoteBinaryTimeoutDoesNotDeadlock(t *testing.T) {
+	// Subtest 1: SFTP upload stalls mid-transfer; context timeout MUST abort promptly
+	// without deadlocking on sftp.File.mu.
+	t.Run("stalled_sftp", func(t *testing.T) {
+		remoteHome := t.TempDir()
+		sshSrv := startEmbeddedSSHServer(t, remoteHome)
+		// Stall SFTP after handshake/mkdir/open (~2 KiB) while uploading a 512 KiB payload.
+		sshSrv.StallSFTPAfterBytes = 2048
+
+		localDir := t.TempDir()
+		binPath := filepath.Join(localDir, "curia-stall-sftp")
+		payload := make([]byte, 512*1024)
+		_, _ = rand.Read(payload)
+		if err := os.WriteFile(binPath, payload, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+		bundle, _, err := DialSSH(dialCtx, "dev@"+sshSrv.Addr, DialOptions{
+			SSHConfig:        &SSHConfig{},
+			ExtraAuthMethods: []ssh.AuthMethod{ssh.PublicKeys(sshSrv.ClientSigner)},
+			HostKeyCallback:  ssh.FixedHostKey(sshSrv.HostKey),
+			DisableSSHAgent:  true,
+		})
+		if err != nil {
+			t.Fatalf("DialSSH: %v", err)
+		}
+		defer bundle.Close()
+
+		t0 := time.Now()
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer syncCancel()
+		_, err = EnsureRemoteBinary(syncCtx, bundle.Client, DeployOptions{
+			RemoteDir: filepath.Join(remoteHome, DefaultRemoteDirName),
+			Provider: BinaryProviderFunc(func(_, _ string) (string, error) {
+				return binPath, nil
+			}),
+		})
+		elapsed := time.Since(t0)
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on stalled SFTP, got err=%v (elapsed=%v)", err, elapsed)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("stalled SFTP timeout took too long (possible deadlock): %v", elapsed)
+		}
+	})
+
+	// Subtest 2: gzip exec upload stalls mid-transfer; context timeout MUST abort promptly
+	// and NOT silently fall back to SFTP after deadline expiration.
+	t.Run("stalled_gzip", func(t *testing.T) {
+		remoteHome := t.TempDir()
+		sshSrv := startEmbeddedSSHServer(t, remoteHome)
+		sshSrv.StallGzipExec = true
+
+		localDir := t.TempDir()
+		binPath := filepath.Join(localDir, "curia-stall-gzip")
+		payload := make([]byte, 512*1024)
+		_, _ = rand.Read(payload)
+		if err := os.WriteFile(binPath, payload, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+		bundle, _, err := DialSSH(dialCtx, "dev@"+sshSrv.Addr, DialOptions{
+			SSHConfig:        &SSHConfig{},
+			ExtraAuthMethods: []ssh.AuthMethod{ssh.PublicKeys(sshSrv.ClientSigner)},
+			HostKeyCallback:  ssh.FixedHostKey(sshSrv.HostKey),
+			DisableSSHAgent:  true,
+		})
+		if err != nil {
+			t.Fatalf("DialSSH: %v", err)
+		}
+		defer bundle.Close()
+
+		t0 := time.Now()
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer syncCancel()
+		_, err = EnsureRemoteBinary(syncCtx, bundle.Client, DeployOptions{
+			RemoteDir: filepath.Join(remoteHome, DefaultRemoteDirName),
+			Provider: BinaryProviderFunc(func(_, _ string) (string, error) {
+				return binPath, nil
+			}),
+		})
+		elapsed := time.Since(t0)
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on stalled gzip, got err=%v (elapsed=%v)", err, elapsed)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("stalled gzip timeout took too long (possible deadlock): %v", elapsed)
+		}
+	})
 }
