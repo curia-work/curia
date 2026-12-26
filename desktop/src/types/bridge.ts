@@ -175,8 +175,27 @@ export interface WindowActivityState {
   visible: boolean;
 }
 
+export interface QuitActiveWorker {
+  name: string;
+  status: string;
+  raw_state?: string;
+  engine?: string;
+}
+
+export interface QuitContext {
+  daemonRunning: boolean;
+  daemonStartedByShell: boolean;
+  activeWorkers: QuitActiveWorker[];
+}
+
+export type QuitExecutionMode = 'shell_only' | 'stop_all' | 'cancel';
+
 export interface DesktopBridge {
   isElectron: boolean;
+  /** True when running inside the native Tauri 2 desktop shell. */
+  isTauri?: boolean;
+  /** Controls whether the frameless custom WindowTitleBar is rendered (defaults to `isElectron`). */
+  hasCustomTitlebar?: boolean;
   /** Synchronous OS platform string exposed by host shell (e.g. Tauri 2 or web runtime). */
   platform?: string;
   getAppInfo(): Promise<{ platform: string; version: string; electronVersion: string }>;
@@ -188,6 +207,10 @@ export interface DesktopBridge {
   bootstrapLocal?(): Promise<LocalBootstrapState>;
   getBootstrapState?(): Promise<LocalBootstrapState>;
   onBootstrapStateChange?(listener: (state: LocalBootstrapState) => void): () => void;
+  restartLocalDaemon?(): Promise<LocalBootstrapState>;
+  getQuitContext?(): Promise<QuitContext>;
+  requestQuit?(): Promise<void>;
+  executeQuit?(mode: QuitExecutionMode): Promise<void>;
   importSshConfig(): Promise<SshHostEntry[]>;
   connectServer(profile: ServerProfile): Promise<ServerConnectionResult>;
   disconnectServer(serverId: string): Promise<{ ok: boolean }>;

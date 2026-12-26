@@ -82,6 +82,16 @@ func TestHTTPSecurityHelpers(t *testing.T) {
 	if IsStrictSameOrigin("http://127.0.0.1:5173", "127.0.0.1:17830", nil) {
 		t.Fatal("expected cross-port loopback origin rejected under strict same-origin")
 	}
+	for _, good := range []string{"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"} {
+		if !IsAllowedTauriOrigin(good) {
+			t.Errorf("IsAllowedTauriOrigin(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"", "tauri://evil.com", "tauri://localhost:1234", "tauri://localhost/x", "http://tauri.localhost.evil.com"} {
+		if IsAllowedTauriOrigin(bad) {
+			t.Errorf("IsAllowedTauriOrigin(%q) = true, want false", bad)
+		}
+	}
 	if !VerifyTokenConstantTime("secret-token", "secret-token") || VerifyTokenConstantTime("", "") {
 		t.Fatal("VerifyTokenConstantTime mismatch")
 	}

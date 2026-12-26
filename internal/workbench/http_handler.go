@@ -148,6 +148,9 @@ func IsAllowedLoopbackOrigin(origin string) bool {
 }
 
 func (s *Service) isAllowedOriginForRequest(origin, reqHost string) bool {
+	if util.IsAllowedTauriOrigin(origin) {
+		return true
+	}
 	if s.StrictSameOrigin {
 		return util.IsStrictSameOrigin(origin, reqHost, s.AllowedHosts)
 	}

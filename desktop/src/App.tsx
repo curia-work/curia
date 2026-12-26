@@ -116,7 +116,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const bridge = getDesktopBridge();
-    if (bridge.isElectron) return;
+    if (bridge.hasCustomTitlebar ?? bridge.isElectron) return;
     const parts: string[] = [];
     if (pwaSessionName) parts.push(pwaSessionName);
     if (pwaRemoteLabel) parts.push(pwaRemoteLabel);
@@ -230,6 +230,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const st = useWorkbenchStore.getState();
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'q') {
+        const bridge = getDesktopBridge();
+        if (typeof bridge.requestQuit === 'function') {
+          e.preventDefault();
+          void bridge.requestQuit();
+          return;
+        }
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen(!st.commandPaletteOpen);

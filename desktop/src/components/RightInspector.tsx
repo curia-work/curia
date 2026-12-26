@@ -202,7 +202,8 @@ interface AiParseState {
 
 export const RightInspector: React.FC = React.memo(() => {
   const { t } = useI18n();
-  const isElectron = getDesktopBridge().isElectron;
+  const bridge = getDesktopBridge();
+  const isElectron = bridge.hasCustomTitlebar ?? bridge.isElectron;
   const {
     servers,
     serverOrder,

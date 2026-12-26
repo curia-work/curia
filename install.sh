@@ -8,15 +8,18 @@ BIN_DIR="${CURIA_INSTALL_DIR:-$HOME/.local/bin}"
 DIST_DIR="${DIST_DIR:-$here/dist-go}"
 BUILD=1
 WITH_UI=0
+WITH_DESKTOP=0
 
 for arg in "$@"; do
   case "$arg" in
-    --no-build) BUILD=0 ;;
-    --with-ui)  WITH_UI=1 ;;
+    --no-build)     BUILD=0 ;;
+    --with-ui)      WITH_UI=1 ;;
+    --with-desktop) WITH_DESKTOP=1 ;;
     -h|--help)
-      echo "Usage: ./install.sh [--with-ui] [--no-build]"
-      echo "  --with-ui   embed built desktop/dist Workbench Web UI into the Go binary"
-      echo "  --no-build  skip 'go build' and install existing \$DIST_DIR/curia"
+      echo "Usage: ./install.sh [--with-ui] [--with-desktop] [--no-build]"
+      echo "  --with-ui       embed built desktop/dist Workbench Web UI into the Go binary"
+      echo "  --with-desktop  also install the native Tauri 2 desktop shell (curia-desktop)"
+      echo "  --no-build      skip build steps and install existing prebuilt binaries"
       exit 0
       ;;
     *)
@@ -84,6 +87,15 @@ done
 
 echo "installed $BIN_DIR/curia"
 echo "linked    $BIN_DIR/curia-agy-statusline -> curia"
+
+if [ "$WITH_DESKTOP" -eq 1 ]; then
+  if [ "$BUILD" -eq 0 ]; then
+    "$here/desktop/scripts/install-linux-desktop.sh" --no-build
+  else
+    "$here/desktop/scripts/install-linux-desktop.sh"
+  fi
+fi
+
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;
   *) echo "note: add $BIN_DIR to your PATH (e.g. export PATH=\"$BIN_DIR:\$PATH\")" ;;

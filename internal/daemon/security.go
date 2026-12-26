@@ -83,7 +83,7 @@ func IsAllowedOrigin(origin string) bool {
 	if origin == "" {
 		return true
 	}
-	return util.IsAllowedLoopbackOrigin(origin)
+	return util.IsAllowedLoopbackOrigin(origin) || util.IsAllowedTauriOrigin(origin)
 }
 
 // VerifyTokenConstantTime compares got against expected in constant time.
