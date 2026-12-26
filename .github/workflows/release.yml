@@ -1,0 +1,464 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.1.0 or v0.1.0-rc.1)"
+        required: true
+        type: string
+      draft:
+        description: "Create or keep the GitHub Release as a draft"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate Release Metadata, Zero-Python Gate & Build Web UI
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      msi_version: ${{ steps.meta.outputs.msi_version }}
+      draft: ${{ steps.meta.outputs.draft }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      has_tauri: ${{ steps.meta.outputs.has_tauri }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            if [ "${INPUT_DRAFT}" = "false" ]; then
+              DRAFT="false"
+            else
+              DRAFT="true"
+            fi
+          else
+            TAG="${REF_NAME}"
+            DRAFT="false"
+          fi
+
+          if ! [[ "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: release tag '${TAG}' must be SemVer prefixed with 'v' (e.g. v0.1.0 or v0.1.0-rc.1)" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          MSI_VERSION="${BASH_REMATCH[1]}"
+          if [ -n "${BASH_REMATCH[2]:-}" ]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          if [ -f "desktop/src-tauri/tauri.conf.json" ]; then
+            HAS_TAURI="true"
+          else
+            HAS_TAURI="false"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "msi_version=${MSI_VERSION}"
+            echo "draft=${DRAFT}"
+            echo "prerelease=${PRERELEASE}"
+            echo "has_tauri=${HAS_TAURI}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved release metadata: tag=${TAG} version=${VERSION} msi_version=${MSI_VERSION} draft=${DRAFT} prerelease=${PRERELEASE} has_tauri=${HAS_TAURI}"
+
+      - name: Enforce zero-Python static gate
+        run: |
+          make check-zero-python
+          if grep -rnE 'FallbackExec|CURIA_PYTHON_BIN|CURIA_FALLBACK_ACTIVE|CURIA_DAEMON_RUNTIME|CURIA_PYTHON_DAEMON' cmd/ internal/; then
+            echo "ERROR: found legacy Python fallback reference in Go source" >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Build Workbench Web UI bundle
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build:renderer
+          find dist -name '*.map' -delete
+          test -f dist/index.html
+
+      - name: Upload built Web UI bundle for Go embedding
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-ui-dist
+          path: desktop/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  build-go:
+    name: Go Static Binary (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Note: cmd/curia is a POSIX/tmux runtime (syscall.Kill/Exec/Setsid/O_NOFOLLOW,
+        # creack/pty, Unix termios) and does not compile for GOOS=windows yet.
+        # Native Windows desktop installers are built in the build-desktop job below.
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Download built Web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: workbench-ui-dist
+          path: desktop/dist
+
+      - name: Embed Web UI and cross-compile static curia binary
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+
+          # Mirror Makefile build-go-ui embedding semantics
+          rm -rf internal/workbench/ui_dist
+          mkdir -p internal/workbench/ui_dist
+          cp -R desktop/dist/. internal/workbench/ui_dist/
+          find internal/workbench/ui_dist -name '*.map' -delete
+          test -f internal/workbench/ui_dist/index.html
+
+          PKG_DIR="curia_${RELEASE_VERSION}_${TARGET_GOOS}_${TARGET_GOARCH}"
+          STAGE_DIR="dist-stage/${PKG_DIR}"
+          mkdir -p "${STAGE_DIR}" dist-release
+
+          LDFLAGS="-s -w -X github.com/curia-work/curia/internal/cli.Version=${RELEASE_TAG}"
+          CGO_ENABLED=0 GOOS="${TARGET_GOOS}" GOARCH="${TARGET_GOARCH}" \
+            go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE_DIR}/curia" ./cmd/curia
+
+          chmod 0755 "${STAGE_DIR}/curia"
+          ln -sf curia "${STAGE_DIR}/curia-agy-statusline"
+          cp LICENSE README.md "${STAGE_DIR}/"
+
+          if [ "${TARGET_GOOS}" = "linux" ] && [ "${TARGET_GOARCH}" = "amd64" ]; then
+            "${STAGE_DIR}/curia" --version
+          fi
+
+          ARCHIVE="dist-release/${PKG_DIR}.tar.gz"
+          tar -C dist-stage -czf "${ARCHIVE}" "${PKG_DIR}"
+          ls -lh "${ARCHIVE}"
+
+      - name: Upload Go release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-go-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist-release/*
+          retention-days: 1
+          if-no-files-found: error
+
+  build-desktop:
+    name: Tauri 2 Desktop (${{ matrix.platform_id }})
+    needs: [prepare]
+    if: needs.prepare.outputs.has_tauri == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_id: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+          - platform_id: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - platform_id: darwin-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+          - platform_id: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install Tauri 2 Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            patchelf \
+            xdg-utils \
+            libfuse2
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Prepare Tauri release config & signing mode
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi_version }}
+          APPLE_CERTIFICATE_SECRET: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD_SECRET: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_SECRET: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID_SECRET: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD_SECRET: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID_SECRET: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER_SECRET: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_SECRET: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH_SECRET: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: |
+          set -euo pipefail
+
+          CONF_PATH="desktop/src-tauri/tauri.release.conf.json"
+
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            # WiX MSI requires strictly numeric X.Y.Z ProductVersion even for prerelease tags.
+            cat > "${CONF_PATH}" <<EOF
+          {
+            "version": "${MSI_VERSION}"
+          }
+          EOF
+          elif [ "${RUNNER_OS}" = "macOS" ]; then
+            if [ -n "${APPLE_CERTIFICATE_SECRET}" ]; then
+              echo "macOS signing mode: Developer ID certificate (from repository secrets)"
+              cat > "${CONF_PATH}" <<EOF
+          {
+            "version": "${RELEASE_VERSION}"
+          }
+          EOF
+              for var in \
+                APPLE_CERTIFICATE \
+                APPLE_CERTIFICATE_PASSWORD \
+                APPLE_SIGNING_IDENTITY \
+                APPLE_ID \
+                APPLE_PASSWORD \
+                APPLE_TEAM_ID \
+                APPLE_API_ISSUER \
+                APPLE_API_KEY \
+                APPLE_API_KEY_PATH; do
+                src="${var}_SECRET"
+                val="${!src:-}"
+                if [ -n "${val}" ]; then
+                  {
+                    echo "${var}<<__CURIA_SIGNING_EOF__"
+                    printf '%s\n' "${val}"
+                    echo "__CURIA_SIGNING_EOF__"
+                  } >> "${GITHUB_ENV}"
+                fi
+              done
+            else
+              echo "macOS signing mode: ad-hoc signing (no APPLE_CERTIFICATE secret configured)"
+              cat > "${CONF_PATH}" <<EOF
+          {
+            "version": "${RELEASE_VERSION}",
+            "bundle": {
+              "macOS": {
+                "signingIdentity": "-"
+              }
+            }
+          }
+          EOF
+            fi
+          else
+            cat > "${CONF_PATH}" <<EOF
+          {
+            "version": "${RELEASE_VERSION}"
+          }
+          EOF
+          fi
+
+      - name: Build Tauri 2 desktop bundles
+        uses: tauri-apps/tauri-action@v1
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          projectPath: desktop
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: false
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
+
+      - name: Stage and verify desktop installers
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi_version }}
+        run: |
+          set -euo pipefail
+
+          BUNDLE_ROOT="desktop/src-tauri/target/${TARGET}/release/bundle"
+          if [ ! -d "${BUNDLE_ROOT}" ]; then
+            BUNDLE_ROOT="desktop/src-tauri/target/release/bundle"
+          fi
+          STAGE_DIR="dist-desktop"
+          mkdir -p "${STAGE_DIR}"
+
+          stage_files() {
+            local dir="$1"
+            local pattern="$2"
+            local matched=0
+            shopt -s nullglob
+            for f in "${BUNDLE_ROOT}/${dir}"/${pattern}; do
+              [ -f "${f}" ] || continue
+              local base
+              base=$(basename "${f}")
+              # Replace spaces from productName ("Curia Workbench") with hyphens for clean URLs & SHA256SUMS.
+              base="${base// /-}"
+              if [ "${RUNNER_OS}" = "Windows" ] && [ "${MSI_VERSION}" != "${RELEASE_VERSION}" ]; then
+                base="${base/_${MSI_VERSION}_/_${RELEASE_VERSION}_}"
+              fi
+              cp "${f}" "${STAGE_DIR}/${base}"
+              matched=$((matched + 1))
+            done
+            shopt -u nullglob
+            if [ "${matched}" -eq 0 ]; then
+              echo "ERROR: expected bundle matching '${dir}/${pattern}' under '${BUNDLE_ROOT}'" >&2
+              find "${BUNDLE_ROOT}" -maxdepth 3 -ls || true
+              exit 1
+            fi
+          }
+
+          case "${RUNNER_OS}" in
+            Linux)
+              stage_files "deb" "*.deb"
+              stage_files "appimage" "*.AppImage"
+              ;;
+            macOS)
+              stage_files "dmg" "*.dmg"
+              ;;
+            Windows)
+              stage_files "msi" "*.msi"
+              stage_files "nsis" "*.exe"
+              ;;
+            *)
+              echo "ERROR: unsupported runner OS '${RUNNER_OS}'" >&2
+              exit 1
+              ;;
+          esac
+
+          ls -lh "${STAGE_DIR}"
+
+      - name: Upload desktop release installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.platform_id }}
+          path: dist-desktop/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate Checksums & Publish GitHub Release
+    needs: [prepare, build-go, build-desktop]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.build-go.result == 'success' &&
+      (needs.build-desktop.result == 'success' || needs.build-desktop.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\0' | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          echo "=== Release Assets ==="
+          ls -lh
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Curia ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
