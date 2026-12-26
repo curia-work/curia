@@ -1028,8 +1028,29 @@ func runHostSync(args []string) int {
 		return 1
 	}
 
+	hooksRes, hooksErr := remote.SyncRemoteHooks(ctx, bundle.Client, remote.SyncHooksOptions{
+		RemoteBin: res.RemoteBinaryPath,
+	})
+	if hooksErr != nil {
+		fmt.Fprintf(os.Stderr, "host sync %s: sync remote hooks: %v\n", view.Target, hooksErr)
+		return 1
+	}
+
 	if pa.bools["json"] {
-		b, _ := json.MarshalIndent(res, "", "  ")
+		out := map[string]any{
+			"RemoteOS":         res.RemoteOS,
+			"RemoteArch":       res.RemoteArch,
+			"RemoteBinaryPath": res.RemoteBinaryPath,
+			"SHA256":           res.SHA256,
+			"Skipped":          res.Skipped,
+			"BytesTransferred": res.BytesTransferred,
+			"Method":           res.Method,
+			"hooks":            hooksRes,
+		}
+		if res.WireBytes > 0 {
+			out["WireBytes"] = res.WireBytes
+		}
+		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
 		return 0
 	}
@@ -1041,6 +1062,13 @@ func runHostSync(args []string) int {
 	}
 	fmt.Printf("host sync %s (%s/%s): %s -> %s (%s)\n",
 		view.Target, res.RemoteOS, res.RemoteArch, verb, res.RemoteBinaryPath, res.SHA256[:min(12, len(res.SHA256))])
+	if hooksRes != nil && (len(hooksRes.Updated) > 0 || len(hooksRes.Migrated) > 0) {
+		extra := ""
+		if len(hooksRes.Migrated) > 0 {
+			extra = fmt.Sprintf(" (migrated legacy: %s)", strings.Join(hooksRes.Migrated, ", "))
+		}
+		fmt.Printf("host sync %s: hooks updated (%s)%s\n", view.Target, strings.Join(hooksRes.Updated, ", "), extra)
+	}
 	return 0
 }
 

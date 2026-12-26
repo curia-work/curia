@@ -1021,7 +1021,7 @@ func installGlobalHooksFile(
 		kept := make([]any, 0, len(items))
 		for _, item := range items {
 			b, _ := json.Marshal(item)
-			if !strings.Contains(string(b), "CURIA_WORKER") {
+			if !strings.Contains(string(b), "CURIA_WORKER") && !strings.Contains(string(b), "AGENTSEC_WORKER") {
 				kept = append(kept, item)
 			}
 		}

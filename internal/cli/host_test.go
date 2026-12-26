@@ -387,7 +387,18 @@ func TestHostCheckAndSyncEndToEndZeroPython(t *testing.T) {
 		t.Fatalf("expected NOT READY for missing dir, err=%v out=%s", errFail, outFail)
 	}
 
-	// `curia host sync` uploads static binary via SFTP on first run, skips on second run.
+	// Seed legacy agentsec-worker hook in remoteHome before `curia host sync`.
+	legacyHooksDir := filepath.Join(remoteHome, ".gemini", "config")
+	if err := os.MkdirAll(legacyHooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyHooksPath := filepath.Join(legacyHooksDir, "hooks.json")
+	if err := os.WriteFile(legacyHooksPath, []byte(`{"agentsec-worker":{"Stop":[{"type":"command","command":"[ -z \"${AGENTSEC_WORKER:-}\" ] || /old/agentsec hook agent-stop agy"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// `curia host sync` uploads static binary via SFTP on first run, skips on second run,
+	// and migrates legacy agentsec-worker hooks to curia-worker.
 	outSync1, err := run("host", "sync", "rem", "--bin", bin, "--ssh-config", sshCfgPath, "--json")
 	if err != nil {
 		t.Fatalf("host sync 1 failed: err=%v\n%s", err, outSync1)
@@ -395,6 +406,13 @@ func TestHostCheckAndSyncEndToEndZeroPython(t *testing.T) {
 	var s1 map[string]any
 	if err := json.Unmarshal([]byte(outSync1), &s1); err != nil || s1["Skipped"] != false {
 		t.Fatalf("expected Skipped=false on first sync, got %s", outSync1)
+	}
+	syncedHooksBytes, err := os.ReadFile(legacyHooksPath)
+	if err != nil {
+		t.Fatalf("read synced hooks.json: %v", err)
+	}
+	if strings.Contains(string(syncedHooksBytes), "agentsec-worker") || !strings.Contains(string(syncedHooksBytes), "curia-worker") {
+		t.Fatalf("expected host sync to migrate agentsec-worker -> curia-worker, got: %s", string(syncedHooksBytes))
 	}
 	outSync2, err := run("host", "sync", "rem", "--bin", bin, "--ssh-config", sshCfgPath, "--json")
 	if err != nil {

@@ -572,6 +572,9 @@ func InstallAgyHookGroup(ctx *RuntimeContext, path, groupName string, groupSpec 
 			return res, fmt.Errorf("parse %s: %w", path, jerr)
 		}
 	}
+	if groupName == "curia-worker" {
+		delete(conf, "agentsec-worker")
+	}
 	conf[groupName] = groupSpec
 	out, err := json.MarshalIndent(conf, "", "  ")
 	if err != nil {
