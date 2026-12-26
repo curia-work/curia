@@ -119,9 +119,9 @@ func TestWorkerLifecycleCLIZeroPythonEndToEnd(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "spawned w-cli") {
 		t.Fatalf("spawn failed: code=%d out=%q err=%q", code, out, errOut)
 	}
-	// status shows STARTING
+	// status shows STARTING (or already PROGRESS if curia-sim's fast startup hook fired before status ran)
 	out, errOut, code = runCLI("", "status")
-	if code != 0 || !strings.Contains(out, "w-cli") || !strings.Contains(out, "STARTING") {
+	if code != 0 || !strings.Contains(out, "w-cli") || (!strings.Contains(out, "STARTING") && !strings.Contains(out, "PROGRESS")) {
 		t.Fatalf("status after spawn failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
