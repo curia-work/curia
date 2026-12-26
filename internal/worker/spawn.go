@@ -774,11 +774,10 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 		if action.Kind != "" && action.Kind != "none" {
 			allowAuto := action.AutoAnswer && len(action.Keys) > 0 && !answeredKinds[action.Kind]
 			if allowAuto && action.Kind == "trust" {
-				// Enforce strict 100% normalized exact match against registered dir before auto-confirming.
-				trustPath := tui.ExtractWorkspaceTrustPath(util.SplitLines(tui.StripANSI(screen)))
-				if !tui.ExactWorkspaceTrustPathMatch(trustPath, expectedDir, isRemote) {
+				ok, rejectHint := verifyStartupTrustDialog(screen, ag.Spec().ID, expectedDir, isRemote)
+				if !ok {
 					allowAuto = false
-					action.Hint = fmt.Sprintf("workspace trust path %q did not exactly match registered dir %q; refusing auto-confirm", trustPath, expectedDir)
+					action.Hint = rejectHint
 				}
 			}
 			if allowAuto {
@@ -809,6 +808,27 @@ func (m *Manager) waitForStartup(ctx context.Context, name, windowID, paneID str
 			return false, "", "", nil
 		}
 	}
+}
+
+// verifyStartupTrustDialog strictly verifies that a workspace-trust dialog detected
+// during spawn or wake displays an explicit path inside the modal dialog itself
+// (never historical scrollback) that 100% matches expectedDir after normalization
+// and does not have "No" selected.
+func verifyStartupTrustDialog(screen, agent, expectedDir string, isRemote bool) (bool, string) {
+	proj := tui.NewProjector()
+	state := proj.Project(screen, agent)
+	dlg := state.PromptDialog
+	if dlg == nil || !tui.IsWorkspaceTrustDialog(dlg) {
+		return false, fmt.Sprintf("workspace trust modal could not be verified for registered dir %q; refusing auto-confirm", expectedDir)
+	}
+	trustPath := tui.ExtractDialogTrustPath(dlg)
+	if !tui.ExactWorkspaceTrustPathMatch(trustPath, expectedDir, isRemote) {
+		return false, fmt.Sprintf("workspace trust path %q did not exactly match registered dir %q; refusing auto-confirm", trustPath, expectedDir)
+	}
+	if _, ok := tui.TrustConfirmKeys(agent, dlg, screen); !ok {
+		return false, fmt.Sprintf("workspace trust dialog has unsafe selection (path=%q); refusing auto-confirm", trustPath)
+	}
+	return true, ""
 }
 
 func screenTail(screen string, maxChars int) string {

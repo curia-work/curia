@@ -628,13 +628,7 @@ func (d *Daemon) checkActiveWorkerDialogs(ctx context.Context) {
 			hostTag = fmt.Sprintf(" (host=%s)", host)
 		}
 		if tui.IsWorkspaceTrustDialog(dlg) {
-			trustPath := strings.TrimSpace(dlg.TrustPath)
-			if trustPath == "" {
-				trustPath = tui.ExtractWorkspaceTrustPath(util.SplitLines(dlg.CommandOrDetail + "\n" + dlg.Title))
-			}
-			if trustPath == "" {
-				trustPath = tui.ExtractWorkspaceTrustPath(util.SplitLines(tui.StripANSI(screen)))
-			}
+			trustPath := tui.ExtractDialogTrustPath(dlg)
 			regDir := strings.TrimSpace(w.String("dir"))
 			exactMatch := tui.ExactWorkspaceTrustPathMatch(trustPath, regDir, isRemote)
 			keys, keysOK := tui.TrustConfirmKeys(agent, dlg, screen)
@@ -674,6 +668,14 @@ func (d *Daemon) checkActiveWorkerDialogs(ctx context.Context) {
 						name, host, win, agent, trustPath, regDir, keys, attempts+1))
 					continue
 				}
+				d.logLifecycleLine(fmt.Sprintf("[trust-send-error] worker=%s host=%s window=%s agent=%s path=%q err=%v",
+					name, host, win, agent, trustPath, sendErr))
+				detail := cfg.Tr(
+					fmt.Sprintf("目录信任框自动确认发送按键失败（%v）", sendErr),
+					fmt.Sprintf("workspace trust auto-confirm failed to send keys (%v)", sendErr),
+				)
+				d.alertDaemonBlockedDialog(cfg, name, hostTag, w, detail, "trust-send-error|"+name+"|"+util.TruncateRunes(trustPath, 48))
+				continue
 			}
 			reason := fmt.Sprintf("path=%q != registered dir=%q", trustPath, regDir)
 			if exactMatch && !keysOK {

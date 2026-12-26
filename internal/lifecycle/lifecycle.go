@@ -918,11 +918,7 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 			continue
 		}
 
-		refTS := w.String("last_report_at")
-		if refTS == "" {
-			refTS = w.String("started_at")
-		}
-		refTime, okTS := parseFlexibleTime(refTS)
+		refTS, refTime, okTS := latestWorkerActivityTime(w)
 
 		// 1a. Active worker (STARTING / PROGRESS / WORKING / RUNNING) local & remote tmux window/server check.
 		if res, hasRes := windowResults[name]; hasRes {
@@ -1167,6 +1163,28 @@ func (s *Scheduler) emitAlertWithPayload(subtype, key, text, kind, priority stri
 		}
 		s.onEvent("lifecycle."+subtype, payload)
 	}
+}
+
+func latestWorkerActivityTime(w registry.Worker) (string, time.Time, bool) {
+	var bestRaw string
+	var bestTime time.Time
+	var ok bool
+	for _, field := range []string{"last_report_at", "woken_at", "started_at"} {
+		raw := strings.TrimSpace(w.String(field))
+		if raw == "" {
+			continue
+		}
+		t, parsed := parseFlexibleTime(raw)
+		if !parsed {
+			continue
+		}
+		if !ok || t.After(bestTime) {
+			bestRaw = raw
+			bestTime = t
+			ok = true
+		}
+	}
+	return bestRaw, bestTime, ok
 }
 
 func parseFlexibleTime(raw string) (time.Time, bool) {

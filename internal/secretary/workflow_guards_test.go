@@ -415,3 +415,114 @@ func TestDiskHygieneReadOnlyDoctorAndStale(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewRegressionsScrollbackSleepCadenceSendErrAndDiskHygieneEdgeCases(t *testing.T) {
+	// 1. P1-1: Scrollback containing registered dir must NEVER pass pathless trust modal;
+	//    P2: SendKeys failure logs [trust-send-error] and NOT [trust-reject].
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"language":"zh","secretary_agent":"agy"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scrollDir := filepath.Join(home, "work", "w-scroll")
+	sendErrDir := filepath.Join(home, "work", "w-senderr")
+	_ = os.MkdirAll(scrollDir, 0o755)
+	_ = os.MkdirAll(sendErrDir, 0o755)
+
+	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	_ = registry.New(home).Update(func(r *registry.Registry) error {
+		r.Workers["w-scroll"] = registry.Worker{"status": "STARTING", "agent": "agy", "window": "@1", "dir": scrollDir, "started_at": now.Format(time.RFC3339)}
+		r.Workers["w-senderr"] = registry.Worker{"status": "STARTING", "agent": "agy", "window": "@2", "dir": sendErrDir, "started_at": now.Format(time.RFC3339)}
+		return nil
+	})
+
+	screens := map[string]string{
+		"@1": scrollDir + "\n" + strings.Repeat("historical line\n", 20) + "Do you trust the contents of this project?\n> 1. Yes, I trust this folder\n  2. No, exit\n↑/↓ Navigate · enter Confirm\n",
+		"@2": "Accessing workspace:\n" + sendErrDir + "\nDo you trust the contents of this project?\n> 1. Yes, I trust this folder\n  2. No, exit\n↑/↓ Navigate · enter Confirm\n",
+	}
+	var sentTargets []string
+	ctrl := NewController(home)
+	ctrl.NowFn = func() time.Time { return now }
+	ctrl.Tmux = &TmuxRunner{
+		RunFn: func(args ...string) (string, error) {
+			if len(args) > 0 && args[0] == "list-windows" {
+				return "@1\n@2\n", nil
+			}
+			if len(args) >= 3 && args[0] == "capture-pane" {
+				target := args[len(args)-1]
+				if args[len(args)-2] == "-S" {
+					target = args[len(args)-3]
+				}
+				return screens[target], nil
+			}
+			if len(args) >= 4 && args[0] == "send-keys" {
+				sentTargets = append(sentTargets, args[2])
+				return "", errors.New("tmux pane busy")
+			}
+			return "", nil
+		},
+	}
+
+	var alerts []string
+	eng := hooks.NewEngine(home)
+	eng.RaiseAlertFn = func(text, _ string) { alerts = append(alerts, text) }
+	muted, stuck := ctrl.CheckStuckDialogs(eng)
+	if len(muted) != 0 {
+		t.Fatalf("expected 0 autoMuted, got %v", muted)
+	}
+	if strings.Join(stuck, ",") != "w-scroll,w-senderr" {
+		t.Fatalf("expected both w-scroll and w-senderr in stuck, got %v", stuck)
+	}
+	if strings.Join(sentTargets, ",") != "@2" {
+		t.Fatalf("expected send-keys attempted ONLY on verified @2 (never @1 scrollback), got %v", sentTargets)
+	}
+	logRaw, _ := os.ReadFile(filepath.Join(home, "lifecycle.log"))
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "[trust-reject] worker=w-scroll") {
+		t.Fatalf("expected [trust-reject] for w-scroll in lifecycle.log:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "[trust-send-error] worker=w-senderr") || strings.Contains(logStr, "[trust-reject] worker=w-senderr") {
+		t.Fatalf("expected [trust-send-error] (and NOT [trust-reject]) for w-senderr:\n%s", logStr)
+	}
+
+	// 2. P1-3: nextRemindersSleep uses 4s ONLY when STARTING worker exists, 15s for PROGRESS.
+	_ = registry.New(home).Update(func(r *registry.Registry) error {
+		r.Workers["w-scroll"]["status"] = "STARTING"
+		return nil
+	})
+	if got := ctrl.nextRemindersSleep(); got != StartingFastPollSecs*time.Second {
+		t.Fatalf("expected %ds sleep with STARTING worker, got %v", StartingFastPollSecs, got)
+	}
+	_ = registry.New(home).Update(func(r *registry.Registry) error {
+		r.Workers["w-scroll"]["status"] = "PROGRESS"
+		r.Workers["w-senderr"]["status"] = "PROGRESS"
+		return nil
+	})
+	if got := ctrl.nextRemindersSleep(); got != ReminderCheckSecs*time.Second {
+		t.Fatalf("expected %ds sleep when only PROGRESS workers exist, got %v", ReminderCheckSecs, got)
+	}
+
+	// 3. P1-4a: Renamed worker's original dir under $CURIA_HOME/work/<old-name> MUST NOT be flagged as orphan!
+	hyHome := t.TempDir()
+	oldDir := filepath.Join(hyHome, "work", "old-worker-name")
+	_ = os.MkdirAll(oldDir, 0o755)
+	_ = os.WriteFile(filepath.Join(oldDir, "big.bin"), make([]byte, 4096), 0o644)
+	_ = registry.New(hyHome).Update(func(r *registry.Registry) error {
+		r.Workers["renamed-worker"] = registry.Worker{"status": "PROGRESS", "dir": oldDir}
+		return nil
+	})
+	hyCtrl := NewController(hyHome)
+	hyCtrl.NowFn = func() time.Time { return now }
+	rep := hyCtrl.CheckDiskHygieneWithOptions(DiskHygieneOptions{OrphanWorkMinBytes: 1024})
+	if rep.OrphanWorkCount != 0 {
+		t.Fatalf("renamed worker's original work dir must not be flagged as orphan, got %+v", rep.Findings)
+	}
+
+	// 4. P1-4b: Corrupt registry.json MUST skip work/ orphan scan fail-safely!
+	if err := os.WriteFile(filepath.Join(hyHome, "registry.json"), []byte("{corrupt-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repCorrupt := hyCtrl.CheckDiskHygieneWithOptions(DiskHygieneOptions{OrphanWorkMinBytes: 1024})
+	if repCorrupt.OrphanWorkCount != 0 {
+		t.Fatalf("corrupt registry.json must skip work/ orphan scan, got %+v", repCorrupt.Findings)
+	}
+}

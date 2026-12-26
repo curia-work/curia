@@ -157,3 +157,58 @@ func TestPaneDeadNonZeroExitAndFastStartingInterval(t *testing.T) {
 		t.Fatalf("expected normal 15s wait when no STARTING worker exists, got %v", wait)
 	}
 }
+
+func TestStartingStallUsesWokenAtAfterWake(t *testing.T) {
+	home := t.TempDir()
+	wakeAt := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	clk := &fakeClock{now: wakeAt}
+
+	umbStore, err := umb.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer umbStore.Close()
+
+	regStore := registry.New(home)
+	if err := regStore.Update(func(reg *registry.Registry) error {
+		reg.Workers["w-woken"] = registry.Worker{
+			"status":         "STARTING",
+			"started_at":     wakeAt.Add(-2 * time.Hour).Format(time.RFC3339),
+			"last_report_at": wakeAt.Add(-1 * time.Hour).Format(time.RFC3339),
+			"woken_at":       wakeAt.Format(time.RFC3339),
+			"window":         "@50",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := NewScheduler(SchedulerOptions{
+		Home:                   home,
+		Clock:                  clk,
+		UMB:                    umbStore,
+		Registry:               regStore,
+		StartingStallThreshold: DefaultStartingStallThreshold,
+		StallThreshold:         DefaultStallThreshold,
+		WindowLivenessCheck: func(_ string, w registry.Worker) WindowCheckResult {
+			return WindowCheckResult{Status: WindowStatusAlive, Window: w.String("window")}
+		},
+	})
+
+	// T+4s and T+2m59s after wake: MUST NOT false-alarm based on old pre-shelve started_at/last_report_at!
+	clk.Advance(4 * time.Second)
+	if s := sched.Tick(); len(s.StalledWorkers) != 0 {
+		t.Fatalf("unexpected false STARTING stall 4s after wake: %+v", s.StalledWorkers)
+	}
+	clk.Advance(2*time.Minute + 55*time.Second)
+	if s := sched.Tick(); len(s.StalledWorkers) != 0 {
+		t.Fatalf("unexpected false STARTING stall 2m59s after wake: %+v", s.StalledWorkers)
+	}
+
+	// T+3m01s after wake: still STARTING with no new report -> MUST alert!
+	clk.Advance(2 * time.Second)
+	s := sched.Tick()
+	if len(s.StalledWorkers) != 1 || s.StalledWorkers[0] != "w-woken" {
+		t.Fatalf("expected w-woken STARTING stall at 3m01s after wake, got %+v", s.StalledWorkers)
+	}
+}

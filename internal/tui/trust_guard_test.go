@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -126,5 +127,81 @@ func TestTrustConfirmKeysByAgent(t *testing.T) {
 	}
 	if keys, ok := TrustConfirmKeys("claude", permDlg, permScreen); ok || len(keys) > 0 {
 		t.Fatalf("permission dialog must NEVER return trust confirm keys, got (%v, %v)", keys, ok)
+	}
+}
+
+func TestTrustConfirmKeysNoSelectedWithTrailingBlankLinesAndStatusline(t *testing.T) {
+	proj := NewProjector()
+	trailingBlanks := strings.Repeat("\n", 30)
+	statusline := "auto · Gemini 4 Neon (High) │ ctx 6%\n5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h\n"
+
+	cases := []struct {
+		name   string
+		agent  string
+		screen string
+	}{
+		{
+			name:  "agy_30_blank_lines_and_statusline",
+			agent: "agy",
+			screen: "Accessing workspace:\n/tmp/work/w1\nDo you trust the contents of this project?\n  1. Yes, I trust this folder\n> 2. No, exit\n↑/↓ Navigate · enter Confirm\n" +
+				statusline + trailingBlanks,
+		},
+		{
+			name:  "boxed_unicode_cursor_and_blank_padding",
+			agent: "claude",
+			screen: "╭──────────────────────────────────────────╮\n" +
+				"│ Accessing workspace: /tmp/work/w1        │\n" +
+				"│ Do you trust the files in this folder?   │\n" +
+				"│   1. Yes, I trust this folder            │\n" +
+				"│ ▸ 2. No, exit                            │\n" +
+				"│ Enter to confirm · Esc to cancel         │\n" +
+				"╰──────────────────────────────────────────╯\n" +
+				statusline + trailingBlanks,
+		},
+		{
+			name:  "heavy_box_asterisk_cursor",
+			agent: "agy",
+			screen: "┃ Accessing workspace: /tmp/work/w1 ┃\n" +
+				"┃ Do you trust the contents of this project? ┃\n" +
+				"┃   1. Yes, I trust this folder ┃\n" +
+				"┃ * 2. No, exit ┃\n" +
+				"┃ ↑/↓ Navigate · enter Confirm ┃\n" + trailingBlanks,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dlg := proj.Project(tc.screen, tc.agent).PromptDialog
+			if dlg == nil {
+				t.Fatalf("expected trust dialog to be projected")
+			}
+			if keys, ok := TrustConfirmKeys(tc.agent, dlg, tc.screen); ok || len(keys) > 0 {
+				t.Fatalf("expected No-selected dialog to refuse auto-confirm, got (%v, %v)", keys, ok)
+			}
+		})
+	}
+}
+
+func TestExtractDialogTrustPathIgnoresScrollback(t *testing.T) {
+	proj := NewProjector()
+	// Historical scrollback contains registered dir, while the modal itself omits any path.
+	screen := strings.Join([]string{
+		"Previous command output:",
+		"/tmp/work/w-scroll",
+		"line 1", "line 2", "line 3", "line 4", "line 5",
+		"line 6", "line 7", "line 8", "line 9", "line 10",
+		"line 11", "line 12", "line 13", "line 14", "line 15",
+		"line 16", "line 17", "line 18", "line 19", "line 20",
+		"Do you trust the contents of this project?",
+		"> 1. Yes, I trust this folder",
+		"  2. No, exit",
+		"↑/↓ Navigate · enter Confirm",
+	}, "\n")
+	dlg := proj.Project(screen, "agy").PromptDialog
+	if dlg == nil {
+		t.Fatalf("expected trust dialog")
+	}
+	if got := ExtractDialogTrustPath(dlg); got != "" {
+		t.Fatalf("expected empty modal trust path (must not pick scrollback), got %q", got)
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var trustNoOptionSelectedRe = regexp.MustCompile(`(?im)^\s*[>❯›]\s*(?:[1-3]\.\s*)?No\b`)
+var trustNoOptionSelectedRe = regexp.MustCompile(`(?im)^\s*[>❯›▸*]\s*(?:[1-3]\.\s*)?No\b`)
 
 // TrustClassifyOptions configures workspace trust dialog classification.
 type TrustClassifyOptions struct {
@@ -602,6 +602,18 @@ func ExactWorkspaceTrustPathMatch(trustPath, registeredDir string, isRemote bool
 	return realCand == realReg
 }
 
+// ExtractDialogTrustPath extracts the workspace path strictly from the projected
+// modal dialog itself (never from historical scrollback above the dialog).
+func ExtractDialogTrustPath(dlg *PromptDialog) string {
+	if dlg == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(dlg.TrustPath); p != "" {
+		return p
+	}
+	return ExtractWorkspaceTrustPath(splitLines(dlg.CommandOrDetail + "\n" + dlg.Title))
+}
+
 // TrustConfirmKeys returns the safe tmux key sequence to confirm a verified
 // own-workspace trust dialog for the given CLI agent type, or (nil, false) if
 // confirming would be unsafe (e.g. "No" option is currently highlighted).
@@ -609,14 +621,28 @@ func TrustConfirmKeys(agent string, dialog *PromptDialog, screen string) ([]stri
 	if dialog == nil || !IsWorkspaceTrustDialog(dialog) {
 		return nil, false
 	}
-	// Check whether "No" is currently highlighted in the dialog area.
-	lines := splitLines(StripANSI(screen))
-	tail := lines
+	// Filter to non-empty lines, strip trailing statusline chrome, and check the
+	// bottom dialog lines (with and without box side borders) so trailing empty
+	// tmux padding lines can never push a highlighted "No" option out of window.
+	rawLines := splitLines(StripANSI(screen))
+	nonEmpty := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		if strings.TrimSpace(l) != "" {
+			nonEmpty = append(nonEmpty, l)
+		}
+	}
+	dialogLines := stripDialogStatusline(nonEmpty)
+	if len(dialogLines) == 0 {
+		dialogLines = nonEmpty
+	}
+	tail := dialogLines
 	if len(tail) > 14 {
 		tail = tail[len(tail)-14:]
 	}
-	if trustNoOptionSelectedRe.MatchString(strings.Join(tail, "\n")) {
-		return nil, false
+	for _, l := range tail {
+		if trustNoOptionSelectedRe.MatchString(l) || trustNoOptionSelectedRe.MatchString(stripBoxSideBorders(l)) {
+			return nil, false
+		}
 	}
 
 	hasOpt1 := len(dialog.Options) > 0 && strings.TrimSpace(dialog.Options[0].Keys) == "1"

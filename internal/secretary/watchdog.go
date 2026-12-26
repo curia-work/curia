@@ -718,13 +718,7 @@ func (c *Controller) CheckStuckDialogsContext(ctx context.Context, eng *hooks.En
 		}
 
 		if tui.IsWorkspaceTrustDialog(dlg) {
-			trustPath := strings.TrimSpace(dlg.TrustPath)
-			if trustPath == "" {
-				trustPath = tui.ExtractWorkspaceTrustPath(util.SplitLines(dlg.CommandOrDetail + "\n" + dlg.Title))
-			}
-			if trustPath == "" {
-				trustPath = tui.ExtractWorkspaceTrustPath(util.SplitLines(tui.StripANSI(screen)))
-			}
+			trustPath := tui.ExtractDialogTrustPath(dlg)
 			regDir := strings.TrimSpace(w.String("dir"))
 
 			exactMatch := tui.ExactWorkspaceTrustPathMatch(trustPath, regDir, isRemote)
@@ -772,7 +766,16 @@ func (c *Controller) CheckStuckDialogsContext(ctx context.Context, eng *hooks.En
 					autoMuted = append(autoMuted, name)
 					continue
 				}
-				c.appendLifecycleLog(fmt.Sprintf("[trust-send-error] worker=%s host=%s window=%s err=%v", name, hostLabel, win, sendErr))
+				c.appendLifecycleLog(fmt.Sprintf("[trust-send-error] worker=%s host=%s window=%s agent=%s path=%q err=%v",
+					name, hostLabel, win, agent, trustPath, sendErr))
+				detail := cfg.Tr(
+					fmt.Sprintf("目录信任框自动确认发送按键失败（%v）", sendErr),
+					fmt.Sprintf("workspace trust auto-confirm failed to send keys (%v)", sendErr),
+				)
+				alertKey := "trust-send-error|" + name + "|" + util.TruncateRunes(trustPath, 48)
+				c.alertBlockedDialog(cfg, eng, name, hostTag, w, detail, alertKey)
+				stuck = append(stuck, name)
+				continue
 			}
 
 			// Security boundary reject: path did NOT 100% match registered dir, or "No" selected!
@@ -910,10 +913,7 @@ func (c *Controller) runRemindersLoop(ctx context.Context, runPID int) error {
 		}
 		health.Publish(runPID)
 
-		sleepDur := ReminderCheckSecs * time.Second
-		if c.hasActiveWorker() {
-			sleepDur = StartingFastPollSecs * time.Second
-		}
+		sleepDur := c.nextRemindersSleep()
 		timer := time.NewTimer(sleepDur)
 		select {
 		case <-ctx.Done():
@@ -924,13 +924,20 @@ func (c *Controller) runRemindersLoop(ctx context.Context, runPID int) error {
 	}
 }
 
-func (c *Controller) hasActiveWorker() bool {
+func (c *Controller) nextRemindersSleep() time.Duration {
+	if c.hasStartingWorker() {
+		return StartingFastPollSecs * time.Second
+	}
+	return ReminderCheckSecs * time.Second
+}
+
+func (c *Controller) hasStartingWorker() bool {
 	reg, err := registry.New(c.Home).Read()
 	if err != nil || reg == nil {
 		return false
 	}
 	for _, w := range reg.Workers {
-		if lifecycle.IsActiveWorkerStatus(w.String("status")) {
+		if strings.EqualFold(strings.TrimSpace(w.String("status")), "STARTING") {
 			return true
 		}
 	}

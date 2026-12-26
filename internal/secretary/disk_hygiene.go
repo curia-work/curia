@@ -150,56 +150,93 @@ func (c *Controller) CheckDiskHygieneWithOptions(opts DiskHygieneOptions) *DiskH
 	}
 
 	// 2. Scan $CURIA_HOME/work/ for unregistered directories > 50 MB (read-only).
+	// Fail-safe: if registry.json cannot be read/parsed, skip orphan work scan rather
+	// than falsely flagging active or shelved worker directories.
 	regStore := registry.New(c.Home)
-	registered := map[string]bool{}
-	if reg, err := regStore.Read(); err == nil && reg != nil {
-		for wName := range reg.Workers {
-			registered[wName] = true
+	reg, regErr := regStore.Read()
+	if regErr == nil && reg != nil {
+		registered := map[string]bool{}
+		workRootClean := filepath.Clean(workDir)
+		workRootReal := workRootClean
+		if r, err := filepath.EvalSymlinks(workRootClean); err == nil {
+			workRootReal = filepath.Clean(r)
 		}
-	}
-	if entries, err := os.ReadDir(workDir); err == nil {
-		for _, de := range entries {
-			name := de.Name()
-			if name == "" || strings.HasPrefix(name, ".") {
-				continue
+		recordWorkerDir := func(rawDir string) {
+			d := strings.TrimSpace(rawDir)
+			if d == "" {
+				return
 			}
-			if registered[name] {
-				continue
+			if strings.HasPrefix(d, "~/") {
+				if h := c.userHomeDir(); h != "" {
+					d = filepath.Join(h, d[2:])
+				}
 			}
-			// Never flag a worker currently mid-spawn.
-			if regStore.ReadSpawning(name) != nil {
-				continue
+			cleaned := filepath.Clean(d)
+			resolved := cleaned
+			if r, err := filepath.EvalSymlinks(cleaned); err == nil {
+				resolved = filepath.Clean(r)
 			}
-			fullPath := filepath.Join(workDir, name)
-			info, err := os.Lstat(fullPath)
-			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				continue
+			for _, candidate := range []string{cleaned, resolved} {
+				for _, root := range []string{workRootClean, workRootReal} {
+					if rel, err := filepath.Rel(root, candidate); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+						top := strings.Split(rel, string(os.PathSeparator))[0]
+						if top != "" && top != "." && top != ".." {
+							registered[top] = true
+						}
+					}
+				}
 			}
-			size := dirSizeReadOnly(fullPath)
-			if size <= orphanMinBytes {
-				continue
+		}
+		for wName, w := range reg.Workers {
+			registered[wName] = true
+			if w != nil {
+				recordWorkerDir(w.String("dir"))
 			}
-			age := now.Sub(info.ModTime())
-			ageDays := int(age.Hours() / 24)
-			if ageDays < 0 {
-				ageDays = 0
+		}
+		if entries, err := os.ReadDir(workDir); err == nil {
+			for _, de := range entries {
+				name := de.Name()
+				if name == "" || strings.HasPrefix(name, ".") {
+					continue
+				}
+				if registered[name] {
+					continue
+				}
+				// Never flag a worker currently mid-spawn.
+				if regStore.ReadSpawning(name) != nil {
+					continue
+				}
+				fullPath := filepath.Join(workDir, name)
+				info, err := os.Lstat(fullPath)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+					continue
+				}
+				size := dirSizeReadOnly(fullPath)
+				if size <= orphanMinBytes {
+					continue
+				}
+				age := now.Sub(info.ModTime())
+				ageDays := int(age.Hours() / 24)
+				if ageDays < 0 {
+					ageDays = 0
+				}
+				rep.Findings = append(rep.Findings, DiskHygieneFinding{
+					Category:  "orphan_work",
+					Name:      name,
+					Path:      fullPath,
+					SizeBytes: size,
+					SizeHuman: formatHumanBytes(size),
+					AgeDays:   ageDays,
+					ModTime:   info.ModTime().UTC().Format(time.RFC3339),
+					Reason: cfg.Tr(
+						fmt.Sprintf("已不在 registry.json（既非活跃也非搁置）且体积超过 %s（当前 %s）", formatHumanBytes(orphanMinBytes), formatHumanBytes(size)),
+						fmt.Sprintf("not in registry.json (neither active nor shelved) and exceeds %s (%s)", formatHumanBytes(orphanMinBytes), formatHumanBytes(size)),
+					),
+					CleanupHint: "rm -rf " + agents.ShellQuote(fullPath),
+				})
+				rep.OrphanWorkCount++
+				rep.TotalReclaimBytes += size
 			}
-			rep.Findings = append(rep.Findings, DiskHygieneFinding{
-				Category:  "orphan_work",
-				Name:      name,
-				Path:      fullPath,
-				SizeBytes: size,
-				SizeHuman: formatHumanBytes(size),
-				AgeDays:   ageDays,
-				ModTime:   info.ModTime().UTC().Format(time.RFC3339),
-				Reason: cfg.Tr(
-					fmt.Sprintf("已不在 registry.json（既非活跃也非搁置）且体积超过 %s（当前 %s）", formatHumanBytes(orphanMinBytes), formatHumanBytes(size)),
-					fmt.Sprintf("not in registry.json (neither active nor shelved) and exceeds %s (%s)", formatHumanBytes(orphanMinBytes), formatHumanBytes(size)),
-				),
-				CleanupHint: "rm -rf " + agents.ShellQuote(fullPath),
-			})
-			rep.OrphanWorkCount++
-			rep.TotalReclaimBytes += size
 		}
 	}
 
