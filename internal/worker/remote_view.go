@@ -4,16 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/curia-work/curia/internal/agents"
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
+	"golang.org/x/sys/unix"
 )
 
 // RemoteViewTabName builds the local tmux mirror tab name for a remote worker,
@@ -158,7 +164,11 @@ func (m *Manager) arrangeLocalWorkerSidebar(cfg *config.Config) {
 	_ = cmd.Run()
 }
 
-// RunRemoteView attaches interactively to a remote worker's tmux window via `ssh -t`.
+// RunRemoteView attaches interactively to a remote worker's tmux window via `ssh -t`
+// proxied through a local Go PTY when stdin is a TTY, seamlessly intercepting:
+//   - Bracketed paste / drag-and-drop of local image files -> SFTP upload & path rewrite
+//   - Ctrl+V (0x16 / CSI-u) when local clipboard contains an image -> save locally, SFTP upload, inject remote path
+//
 // Intended to run inside a local tmux mirror tab (`<name>@<host>`): auto-reconnects on
 // transient SSH drops while the remote worker stays alive, and exits cleanly once the
 // worker is closed/shelved or the user detaches (rc == 0).
@@ -173,6 +183,37 @@ func (m *Manager) RunRemoteView(ctx context.Context, rawName string, retryDelay 
 	if retryDelay < 0 {
 		retryDelay = 2 * time.Second
 	}
+
+	stdinFD := int(os.Stdin.Fd())
+	stdinIsTTY := isTermFD(stdinFD)
+	var stdinCh chan []byte
+	if stdinIsTTY {
+		// Single persistent os.Stdin reader across reconnects so no goroutine steals
+		// keystrokes after a transient SSH disconnect.
+		stdinCh = make(chan []byte, 32)
+		go func() {
+			defer close(stdinCh)
+			buf := make([]byte, 4096)
+			for {
+				n, err := os.Stdin.Read(buf)
+				if n > 0 {
+					cp := make([]byte, n)
+					copy(cp, buf[:n])
+					select {
+					case stdinCh <- cp:
+					case <-ctx.Done():
+						return
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	uploader := &remoteViewUploader{mgr: m}
+	defer uploader.Close()
 
 	for {
 		if ctx.Err() != nil {
@@ -190,15 +231,28 @@ func (m *Manager) RunRemoteView(ctx context.Context, rawName string, retryDelay 
 			return nil
 		}
 
+		hc, err := remoteHostFromWorker(w, cfg)
+		if err != nil {
+			return err
+		}
+		uploader.SetHost(hc)
+
 		argv, err := RemoteAttachCommand(w, cfg)
 		if err != nil {
 			return err
 		}
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		runErr := cmd.Run()
+
+		var runErr error
+		if stdinIsTTY {
+			runErr = m.runRemoteViewPTYSession(ctx, argv, stdinFD, stdinCh, uploader)
+		} else {
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			runErr = cmd.Run()
+		}
+
 		if runErr == nil || ctx.Err() != nil {
 			return nil
 		}
@@ -210,6 +264,9 @@ func (m *Manager) RunRemoteView(ctx context.Context, rawName string, retryDelay 
 				return nil
 			}
 		}
+
+		// Reset cached SFTP client after an SSH drop so the next upload reconnects cleanly.
+		uploader.ResetDirect()
 
 		// Re-check whether the worker is still registered and alive remotely before reconnecting.
 		wAfter, err := m.Registry.Lookup(name, false)
@@ -236,3 +293,242 @@ func (m *Manager) RunRemoteView(ctx context.Context, rawName string, retryDelay 
 		}
 	}
 }
+
+func (m *Manager) runRemoteViewPTYSession(ctx context.Context, argv []string, stdinFD int, stdinCh <-chan []byte, uploader *remoteViewUploader) error {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ptmx.Close() }()
+
+	_ = pty.InheritSize(os.Stdin, ptmx)
+	winchCh := make(chan os.Signal, 2)
+	signal.Notify(winchCh, syscall.SIGWINCH)
+	winchDone := make(chan struct{})
+	go func() {
+		defer close(winchDone)
+		for range winchCh {
+			_ = pty.InheritSize(os.Stdin, ptmx)
+		}
+	}()
+	defer func() {
+		signal.Stop(winchCh)
+		close(winchCh)
+		<-winchDone
+	}()
+
+	restoreTerm := makeRawTerm(stdinFD)
+	defer restoreTerm()
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+
+	var stdoutMu sync.Mutex
+	writeNotice := func(msg string) {
+		stdoutMu.Lock()
+		defer stdoutMu.Unlock()
+		fmt.Fprintf(os.Stderr, "\r\n[curia] %s\r\n", msg)
+	}
+
+	proxy := NewRemotePasteProxy(RemotePasteProxyOptions{
+		Home:      m.Home,
+		SyncFile:  uploader.SyncFile,
+		SyncBytes: uploader.SyncBytes,
+		Clipboard: &OSClipboardReader{},
+		OnNotice:  writeNotice,
+		Now:       m.Now,
+	})
+
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		buf := make([]byte, 16*1024)
+		for {
+			n, rerr := ptmx.Read(buf)
+			if n > 0 {
+				stdoutMu.Lock()
+				_, _ = os.Stdout.Write(buf[:n])
+				stdoutMu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	inDone := make(chan struct{})
+	go func() {
+		defer close(inDone)
+		_ = proxy.RunChunks(sessCtx, stdinCh, ptmx)
+	}()
+
+	runErr := cmd.Wait()
+	sessCancel()
+	_ = ptmx.Close()
+	<-inDone
+	<-outDone
+	return runErr
+}
+
+// remoteViewUploader uploads local attachments for `curia remote-view`, preferring the
+// local daemon's persistent HostMux via UDS (`remote.sync_attachments`) and falling back
+// to a lazily dialed, cached Go SSH+SFTP connection.
+type remoteViewUploader struct {
+	mgr *Manager
+
+	mu       sync.Mutex
+	hc       RemoteHostConfig
+	syncer   *remote.AttachmentSyncer
+	closeFn  func() error
+}
+
+func (u *remoteViewUploader) SetHost(hc RemoteHostConfig) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.hc.Target != hc.Target || u.hc.Port != hc.Port || u.hc.IdentityFile != hc.IdentityFile {
+		u.resetLocked()
+	}
+	u.hc = hc
+}
+
+func (u *remoteViewUploader) ResetDirect() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.resetLocked()
+}
+
+func (u *remoteViewUploader) Close() {
+	u.ResetDirect()
+}
+
+func (u *remoteViewUploader) resetLocked() {
+	if u.syncer != nil {
+		_ = u.syncer.Close()
+		u.syncer = nil
+	}
+	if u.closeFn != nil {
+		_ = u.closeFn()
+		u.closeFn = nil
+	}
+}
+
+func (u *remoteViewUploader) ensureSyncerLocked(ctx context.Context) (*remote.AttachmentSyncer, error) {
+	if u.syncer != nil {
+		return u.syncer, nil
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cli, closeFn, err := u.mgr.dialRemote(dialCtx, u.hc)
+	if err != nil {
+		return nil, err
+	}
+	u.closeFn = closeFn
+	u.syncer = remote.NewAttachmentSyncer(cli, remote.AttachmentSyncOptions{})
+	return u.syncer, nil
+}
+
+func (u *remoteViewUploader) SyncFile(ctx context.Context, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, error) {
+	u.mu.Lock()
+	hc := u.hc
+	u.mu.Unlock()
+
+	if res, handled, err := u.mgr.syncRemoteAttachmentViaDaemon(hc, localPath, allowNonImage); handled {
+		return res, err
+	}
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		syncer, err := u.ensureSyncerLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		res, serr := syncer.SyncFile(opCtx, localPath, remote.AttachmentSyncOptions{
+			AllowNonImage: allowNonImage,
+		})
+		cancel()
+		if serr == nil {
+			return res, nil
+		}
+		// If the cached direct SSH connection dropped, reset and retry once.
+		if attempt == 0 && !isLocalValidationError(serr) {
+			u.resetLocked()
+			continue
+		}
+		return nil, serr
+	}
+	return nil, errors.New("remote attachment upload failed")
+}
+
+func (u *remoteViewUploader) SyncBytes(ctx context.Context, data []byte, filename, mimeType string) (*remote.AttachmentSyncResult, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		syncer, err := u.ensureSyncerLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		res, serr := syncer.SyncBytes(opCtx, data, filename, mimeType, remote.AttachmentSyncOptions{})
+		cancel()
+		if serr == nil {
+			return res, nil
+		}
+		if attempt == 0 && !isLocalValidationError(serr) {
+			u.resetLocked()
+			continue
+		}
+		return nil, serr
+	}
+	return nil, errors.New("remote attachment upload failed")
+}
+
+func isLocalValidationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "exceeds") ||
+		strings.Contains(s, "not a regular file") ||
+		strings.Contains(s, "magic header") ||
+		strings.Contains(s, "unsupported") ||
+		strings.Contains(s, "executable") ||
+		strings.Contains(s, "protected path")
+}
+
+func isTermFD(fd int) bool {
+	_, err := unix.IoctlGetTermios(fd, workerTermiosGetReq)
+	return err == nil
+}
+
+func makeRawTerm(fd int) func() {
+	orig, err := unix.IoctlGetTermios(fd, workerTermiosGetReq)
+	if err != nil || orig == nil {
+		return func() {}
+	}
+	raw := *orig
+	// Standard POSIX cfmakeraw flags so all keystrokes (Ctrl+C, Ctrl+V, Esc, Tab, arrows) pass cleanly.
+	raw.Iflag &^= unix.IGNBRK | unix.BRKINT | unix.PARMRK | unix.ISTRIP | unix.INLCR | unix.IGNCR | unix.ICRNL | unix.IXON
+	raw.Oflag &^= unix.OPOST
+	raw.Lflag &^= unix.ECHO | unix.ECHONL | unix.ICANON | unix.ISIG | unix.IEXTEN
+	raw.Cflag &^= unix.CSIZE | unix.PARENB
+	raw.Cflag |= unix.CS8
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
+	if err := unix.IoctlSetTermios(fd, workerTermiosSetReq, &raw); err != nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = unix.IoctlSetTermios(fd, workerTermiosSetReq, orig)
+		})
+	}
+}
+
+// Suppress unused import warning on platforms where io is used via RunRemoteView helpers.
+var _ = io.EOF

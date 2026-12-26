@@ -384,3 +384,287 @@ func (d *Daemon) handleRemoteSync(ctx context.Context, params map[string]any) (m
 		"worker":    workerName,
 	}, nil
 }
+
+// acquireRemoteSSHClient returns an active *ssh.Client for hostSpec, preferring the daemon's
+// persistent HostMux connection (zero new SSH handshake) and falling back to a direct DialSSH.
+func (d *Daemon) acquireRemoteSSHClient(ctx context.Context, hostSpec, tmuxSess string) (*ssh.Client, func() error, error) {
+	cfg := config.Load(d.Home)
+	rt, err := resolveRemoteTargetSpec(hostSpec, cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve remote host %q: %w", hostSpec, err)
+	}
+	if strings.TrimSpace(tmuxSess) != "" {
+		rt.TmuxSession = strings.TrimSpace(tmuxSess)
+	}
+	dialOpts := d.buildRemoteDialOptions(rt)
+	dialTarget := rt.dialTarget()
+
+	if d.RemoteMux != nil && !d.opts.DisableRemoteMux {
+		if resolved, rerr := dialOpts.SSHConfig.Resolve(dialTarget); rerr == nil {
+			if mux := d.RemoteMux.Get(resolved.CanonicalHostKey()); mux != nil && mux.Connected() {
+				if cli := mux.SSHClient(); cli != nil {
+					return cli, func() error { return nil }, nil
+				}
+			}
+		}
+	}
+
+	bundle, _, err := remote.DialSSH(ctx, dialTarget, dialOpts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial remote host %q: %w", rt.Target, err)
+	}
+	return bundle.Client, bundle.Close, nil
+}
+
+// handleRemoteSyncAttachments handles the UDS `remote.sync_attachments` RPC used by
+// `curia send` and `curia remote-view` to upload local attachments via the daemon's reused
+// HostMux SSH connection (zero extra SSH handshakes when HostMux is connected).
+func (d *Daemon) handleRemoteSyncAttachments(ctx context.Context, params map[string]any) (map[string]any, error) {
+	hostSpec, _ := params["host"].(string)
+	if strings.TrimSpace(hostSpec) == "" {
+		return nil, fmt.Errorf("host is required")
+	}
+	tmuxSess, _ := params["tmux_session"].(string)
+	allowNonImage, _ := params["allow_non_image"].(bool)
+
+	paths := extractStringSlice(params["paths"])
+	if single, _ := params["path"].(string); strings.TrimSpace(single) != "" {
+		paths = append(paths, strings.TrimSpace(single))
+	}
+	if len(paths) == 0 {
+		return map[string]any{"ok": true, "results": []any{}, "errors": map[string]string{}}, nil
+	}
+
+	cli, closeFn, err := d.acquireRemoteSSHClient(ctx, hostSpec, tmuxSess)
+	if err != nil {
+		return nil, err
+	}
+	defer closeFn()
+
+	syncer := remote.NewAttachmentSyncer(cli, remote.AttachmentSyncOptions{
+		AllowNonImage: allowNonImage,
+	})
+	defer syncer.Close()
+
+	results := make([]*remote.AttachmentSyncResult, 0, len(paths))
+	errMap := map[string]string{}
+	for _, p := range paths {
+		res, serr := syncer.SyncFile(ctx, p, remote.AttachmentSyncOptions{
+			AllowNonImage: allowNonImage,
+		})
+		if serr != nil {
+			errMap[p] = serr.Error()
+			continue
+		}
+		results = append(results, res)
+	}
+	return map[string]any{
+		"ok":      len(errMap) == 0,
+		"results": results,
+		"errors":  errMap,
+	}, nil
+}
+
+func remoteHostSpecForWorker(w registry.Worker) (hostSpec, tmuxSess string, ok bool) {
+	if w == nil {
+		return "", "", false
+	}
+	host := strings.TrimSpace(w.String("host"))
+	if host == "" {
+		return "", "", false
+	}
+	hostSpec = strings.TrimSpace(w.String("host_alias"))
+	if hostSpec == "" {
+		hostSpec = host
+	}
+	return hostSpec, strings.TrimSpace(w.String("remote_session")), true
+}
+
+// resolveExplicitSendAttachments resolves explicit `attachments` entries from POST /api/sessions/:name/send
+// into authoritative local paths (or already-remote paths).
+func (d *Daemon) resolveExplicitSendAttachments(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, &BadRequestError{Msg: "attachments must be an array"}
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		var candID, candPath, candRemote string
+		switch v := item.(type) {
+		case string:
+			s := strings.TrimSpace(v)
+			if s == "" {
+				continue
+			}
+			if strings.HasPrefix(s, "att-") {
+				candID = s
+			} else {
+				candPath = s
+			}
+		case map[string]any:
+			candID = strings.TrimSpace(strVal(v, "id"))
+			candPath = strings.TrimSpace(strVal(v, "path"))
+			candRemote = strings.TrimSpace(strVal(v, "remote_path"))
+		default:
+			return nil, &BadRequestError{Msg: "invalid attachment entry"}
+		}
+
+		if candID != "" && d.Attachments != nil {
+			if rec := d.Attachments.Get(candID); rec != nil {
+				if p := strings.TrimSpace(strVal(rec, "path")); p != "" {
+					out = append(out, p)
+					continue
+				}
+			}
+		}
+		if candPath != "" {
+			out = append(out, candPath)
+			continue
+		}
+		if candRemote != "" {
+			out = append(out, candRemote)
+			continue
+		}
+		if candID != "" {
+			return nil, &BadRequestError{Msg: fmt.Sprintf("unknown attachment id %q", candID)}
+		}
+	}
+	return out, nil
+}
+
+func appendAttachmentsBlock(text string, paths []string) string {
+	var missing []string
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.Contains(text, p) {
+			continue
+		}
+		missing = append(missing, p)
+	}
+	if len(missing) == 0 {
+		return text
+	}
+	var sb strings.Builder
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "" {
+		sb.WriteString(trimmed)
+		sb.WriteString("\n\n")
+	}
+	sb.WriteString("[Attachments]")
+	for _, p := range missing {
+		sb.WriteString("\n- ")
+		sb.WriteString(p)
+	}
+	return sb.String()
+}
+
+// prepareSessionMessageAttachments resolves explicit attachments and, when the target session
+// is a remote worker, lazily uploads both explicit attachments and any local image / [Attachments]
+// references in text via SFTP (reusing HostMux), rewriting paths to remote ~/.curia-remote/attachments/...
+func (d *Daemon) prepareSessionMessageAttachments(ctx context.Context, w registry.Worker, text string, rawAttachments any) (finalText string, resolvedPaths []string, warnings []string, err error) {
+	explicitPaths, err := d.resolveExplicitSendAttachments(rawAttachments)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	hostSpec, tmuxSess, isRemote := remoteHostSpecForWorker(w)
+	if !isRemote {
+		finalText = appendAttachmentsBlock(text, explicitPaths)
+		if explicitPaths == nil {
+			explicitPaths = []string{}
+		}
+		return finalText, explicitPaths, nil, nil
+	}
+
+	// Lazy SSH+SFTP syncer: only connects if at least one local file actually needs syncing.
+	var (
+		syncer  *remote.AttachmentSyncer
+		closeFn func() error
+	)
+	defer func() {
+		if syncer != nil {
+			_ = syncer.Close()
+		}
+		if closeFn != nil {
+			_ = closeFn()
+		}
+	}()
+
+	ensureSyncer := func() (*remote.AttachmentSyncer, error) {
+		if syncer != nil {
+			return syncer, nil
+		}
+		syncCtx := ctx
+		if syncCtx == nil {
+			syncCtx = context.Background()
+		}
+		opCtx, cancel := context.WithTimeout(syncCtx, 45*time.Second)
+		defer cancel()
+		cli, cf, derr := d.acquireRemoteSSHClient(opCtx, hostSpec, tmuxSess)
+		if derr != nil {
+			return nil, derr
+		}
+		closeFn = cf
+		syncer = remote.NewAttachmentSyncer(cli, remote.AttachmentSyncOptions{})
+		return syncer, nil
+	}
+
+	allowedRoots := d.allowedFileRoots()
+	resolvedPaths = make([]string, 0, len(explicitPaths))
+	for _, p := range explicitPaths {
+		if strings.Contains(p, "/.curia-remote/attachments/") {
+			resolvedPaths = append(resolvedPaths, p)
+			continue
+		}
+		s, serr := ensureSyncer()
+		if serr != nil {
+			return "", nil, nil, fmt.Errorf("sync attachment %q to remote host %s: %w", filepath.Base(p), hostSpec, serr)
+		}
+		opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		res, uerr := s.SyncFile(opCtx, p, remote.AttachmentSyncOptions{
+			AllowNonImage: true,
+			AllowedRoots:  allowedRoots,
+		})
+		cancel()
+		if uerr != nil {
+			return "", nil, nil, fmt.Errorf("sync attachment %q to remote host %s: %w", filepath.Base(p), hostSpec, uerr)
+		}
+		resolvedPaths = append(resolvedPaths, res.RemotePath)
+	}
+
+	rewritten := text
+	if strings.Contains(text, "/") || strings.Contains(text, "~") {
+		rw := remote.RewriteMessageAttachments(ctx, text, func(sctx context.Context, localPath string, allowNonImage bool) (*remote.AttachmentSyncResult, error) {
+			s, serr := ensureSyncer()
+			if serr != nil {
+				return nil, serr
+			}
+			syncOpts := remote.AttachmentSyncOptions{
+				AllowNonImage: allowNonImage,
+			}
+			if allowNonImage {
+				syncOpts.AllowedRoots = allowedRoots
+			}
+			opCtx, cancel := context.WithTimeout(sctx, 45*time.Second)
+			defer cancel()
+			return s.SyncFile(opCtx, localPath, syncOpts)
+		})
+		rewritten = rw.Text
+		warnings = rw.Warnings
+		for _, sr := range rw.Synced {
+			if sr.RemotePath != "" && !containsStr(resolvedPaths, sr.RemotePath) {
+				resolvedPaths = append(resolvedPaths, sr.RemotePath)
+			}
+		}
+	}
+
+	finalText = appendAttachmentsBlock(rewritten, resolvedPaths)
+	return finalText, resolvedPaths, warnings, nil
+}

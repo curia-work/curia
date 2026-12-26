@@ -485,6 +485,7 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 		d.UDS = uds.NewServer(d.Home, sockPath)
 		if !d.opts.DisableRemoteMux {
 			d.UDS.OnRemoteSync = d.handleRemoteSync
+			d.UDS.OnRemoteSyncAttachments = d.handleRemoteSyncAttachments
 		}
 		if err := d.UDS.Start(); err != nil {
 			d.cleanupOnStartFailure()

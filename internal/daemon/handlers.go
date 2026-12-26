@@ -729,7 +729,18 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 		text := strVal(body, "text")
 		submit := boolVal(body, "submit", true)
 		force := boolVal(body, "force", false)
-		res, conflict := d.deliverToSession(sname, text, submit, force, "user:api", "user_message")
+		meta, _ := d.sessionMetaAndEngine(sname)
+		finalText, resolvedAtts, warnings, err := d.prepareSessionMessageAttachments(r.Context(), meta, text, body["attachments"])
+		if err != nil {
+			var badReq *BadRequestError
+			if errors.As(err, &badReq) {
+				d.writeDomainError(w, r, badReq)
+			} else {
+				writeJSONError(w, r, http.StatusBadGateway, err.Error())
+			}
+			return
+		}
+		res, conflict := d.deliverToSessionPrepared(sname, finalText, submit, force, "user:api", "user_message", resolvedAtts, warnings)
 		if conflict != nil {
 			writeJSON(w, r, http.StatusConflict, conflict)
 			return
@@ -1439,7 +1450,36 @@ func (d *Daemon) sessionMetaAndEngine(name string) (registry.Worker, string) {
 }
 
 func (d *Daemon) deliverToSession(name, text string, submit, force bool, source, kind string) (map[string]any, *GuardConflict) {
+	meta, _ := d.sessionMetaAndEngine(name)
+	finalText := text
+	var resolvedAtts, warnings []string
+	if _, _, isRemote := remoteHostSpecForWorker(meta); isRemote && (strings.Contains(text, "/") || strings.Contains(text, "~")) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ft, atts, warns, err := d.prepareSessionMessageAttachments(ctx, meta, text, nil)
+		cancel()
+		if err == nil {
+			finalText = ft
+			resolvedAtts = atts
+			warnings = warns
+		} else {
+			warnings = append(warnings, err.Error())
+		}
+	}
+	return d.deliverToSessionPrepared(name, finalText, submit, force, source, kind, resolvedAtts, warnings)
+}
+
+func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool, source, kind string, attachments, warnings []string) (map[string]any, *GuardConflict) {
 	_, eng := d.sessionMetaAndEngine(name)
+	if attachments == nil {
+		attachments = []string{}
+	}
+	attachResult := func(res map[string]any) map[string]any {
+		res["attachments"] = attachments
+		if len(warnings) > 0 {
+			res["warnings"] = warnings
+		}
+		return res
+	}
 
 	// Priority 1: Live local PTY session
 	if sess := d.PTYHost.GetSession(name); sess != nil && sess.IsAlive() {
@@ -1447,12 +1487,11 @@ func (d *Daemon) deliverToSession(name, text string, submit, force bool, source,
 			return nil, conflict
 		}
 		_ = sess.SendInput(text, true, submit)
-		return map[string]any{
-			"ok":          true,
-			"via":         "pty",
-			"session":     name,
-			"attachments": []string{},
-		}, nil
+		return attachResult(map[string]any{
+			"ok":      true,
+			"via":     "pty",
+			"session": name,
+		}), nil
 	}
 
 	// Priority 2: Connected tmux -CC pane
@@ -1474,13 +1513,12 @@ func (d *Daemon) deliverToSession(name, text string, submit, force bool, source,
 				Error:   err.Error(),
 			}
 		}
-		return map[string]any{
-			"ok":          true,
-			"via":         "tmux_cc",
-			"session":     name,
-			"target":      paneID,
-			"attachments": []string{},
-		}, nil
+		return attachResult(map[string]any{
+			"ok":      true,
+			"via":     "tmux_cc",
+			"session": name,
+			"target":  paneID,
+		}), nil
 	}
 
 	// Priority 3: Durable UMB delivery (always succeeds without losing message)
@@ -1495,13 +1533,12 @@ func (d *Daemon) deliverToSession(name, text string, submit, force bool, source,
 		WakePolicy: "immediate",
 		Ring:       true,
 	})
-	return map[string]any{
-		"ok":          true,
-		"via":         "umb",
-		"session":     name,
-		"event":       ev,
-		"attachments": []string{},
-	}, nil
+	return attachResult(map[string]any{
+		"ok":      true,
+		"via":     "umb",
+		"session": name,
+		"event":   ev,
+	}), nil
 }
 
 func (d *Daemon) sendKeysToSession(name string, keys []string) (string, error) {

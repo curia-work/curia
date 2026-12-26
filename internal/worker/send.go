@@ -28,10 +28,12 @@ type SendOptions struct {
 
 // SendResult describes the outcome of Manager.Send.
 type SendResult struct {
-	Worker  string `json:"worker"`
-	Via     string `json:"via"` // "queued", "uds", "pty", "pasted", "remote_pasted"
-	Busy    bool   `json:"busy"`
-	Message string `json:"message"`
+	Worker            string   `json:"worker"`
+	Via               string   `json:"via"` // "queued", "uds", "pty", "pasted", "remote_pasted"
+	Busy              bool     `json:"busy"`
+	Message           string   `json:"message"`
+	SyncedAttachments []string `json:"synced_attachments,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
 }
 
 // Send delivers a message to a running worker with ZERO Python fallback.
@@ -76,7 +78,7 @@ func (m *Manager) Send(ctx context.Context, opts SendOptions) (*SendResult, erro
 		return nil, wrapErr(ErrInvalidInput, "NOT SENT: a pasted /model doesn't switch a %s worker's model. Run `curia model %s <model>`: it restarts the agent on the new model, conversation kept.", ag.Spec().Label, name)
 	}
 
-	via, err := m.deliverMessage(ctx, name, w, ag, cfg, trimmed, by, opts.Force, opts.SubmitDelay)
+	via, syncedAtts, warnings, err := m.deliverMessage(ctx, name, w, ag, cfg, trimmed, by, opts.Force, opts.SubmitDelay)
 	if err != nil {
 		return nil, err
 	}
@@ -110,10 +112,12 @@ func (m *Manager) Send(ctx context.Context, opts SendOptions) (*SendResult, erro
 		msg = fmt.Sprintf("sent to %s%s", name, busySuffix)
 	}
 	return &SendResult{
-		Worker:  name,
-		Via:     via,
-		Busy:    busy,
-		Message: msg,
+		Worker:            name,
+		Via:               via,
+		Busy:              busy,
+		Message:           msg,
+		SyncedAttachments: syncedAtts,
+		Warnings:          warnings,
 	}, nil
 }
 
@@ -146,14 +150,21 @@ func (m *Manager) agyWorkerAllowsQueuedEvents(name string) bool {
 	return strings.Contains(string(b), "curia watch")
 }
 
-func (m *Manager) deliverMessage(ctx context.Context, name string, w registry.Worker, ag agents.Agent, cfg *config.Config, trimmed, by string, force bool, submitDelay time.Duration) (string, error) {
+func (m *Manager) deliverMessage(ctx context.Context, name string, w registry.Worker, ag agents.Agent, cfg *config.Config, trimmed, by string, force bool, submitDelay time.Duration) (string, []string, []string, error) {
+	var (
+		syncedAtts []string
+		warnings   []string
+	)
+	if w.String("host") != "" {
+		trimmed, syncedAtts, warnings = m.rewriteRemoteMessageAttachments(ctx, w, trimmed, cfg)
+	}
 	fullText := m.messageHeader(cfg, by) + "\n" + trimmed
 
 	// 1. Agy worker (local OR remote): enqueue to UMB for its background `curia watch`.
 	if ag.Spec().Protocol == "agy" && cfg.AgyWorkerEventsEnabled() && !force && m.agyWorkerAllowsQueuedEvents(name) {
 		st, err := m.umb()
 		if err != nil {
-			return "", err
+			return "", syncedAtts, warnings, err
 		}
 		src := "secretary"
 		if by == "curia" {
@@ -169,10 +180,10 @@ func (m *Manager) deliverMessage(ctx context.Context, name string, w registry.Wo
 			WriteLegacyFile: true,
 			Zh:              cfg.IsZh(),
 		}); err != nil {
-			return "", err
+			return "", syncedAtts, warnings, err
 		}
 		_ = m.AppendLog(name, by+"→worker", trimmed)
-		return "queued", nil
+		return "queued", syncedAtts, warnings, nil
 	}
 
 	// 2. Opt-in Claude Code direct UDS peer messaging (`umb_claude_uds: true`).
@@ -180,7 +191,7 @@ func (m *Manager) deliverMessage(ctx context.Context, name string, w registry.Wo
 		if holder := m.liveHolder(w.String("session")); holder != nil && holder.MessagingSocketPath != "" {
 			if err := m.sendViaClaudeUDS(holder, fullText, by); err == nil {
 				_ = m.AppendLog(name, by+"→worker", trimmed)
-				return "uds", nil
+				return "uds", syncedAtts, warnings, nil
 			}
 		}
 	}
@@ -190,36 +201,36 @@ func (m *Manager) deliverMessage(ctx context.Context, name string, w registry.Wo
 		opCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		if err := m.remoteSendInput(opCtx, w, fullText, true, cfg); err != nil {
-			return "", err
+			return "", syncedAtts, warnings, err
 		}
 		_ = m.AppendLog(name, by+"→worker", trimmed)
-		return "remote_pasted", nil
+		return "remote_pasted", syncedAtts, warnings, nil
 	}
 
 	// 4. Local embedded PTYHost session (if alive).
 	if m.PTYHost != nil {
 		if sess := m.PTYHost.GetSession(name); sess != nil && sess.IsAlive() {
 			if err := sess.SendInput(fullText, true, true); err != nil {
-				return "", err
+				return "", syncedAtts, warnings, err
 			}
 			_ = m.AppendLog(name, by+"→worker", trimmed)
-			return "pty", nil
+			return "pty", syncedAtts, warnings, nil
 		}
 	}
 
 	// 5. Local tmux worker: bracketed paste + Enter.
 	sock, target := m.Tmux.WorkerTarget(w, cfg.TmuxSocket)
 	if target == "" {
-		return "", wrapErr(ErrPrecondition, "%s has no tmux pane target", name)
+		return "", syncedAtts, warnings, wrapErr(ErrPrecondition, "%s has no tmux pane target", name)
 	}
 	if submitDelay == 0 {
 		submitDelay = 500 * time.Millisecond
 	}
 	if err := m.Tmux.BracketedPaste(sock, target, fullText, true, submitDelay); err != nil {
-		return "", err
+		return "", syncedAtts, warnings, err
 	}
 	_ = m.AppendLog(name, by+"→worker", trimmed)
-	return "pasted", nil
+	return "pasted", syncedAtts, warnings, nil
 }
 
 func (m *Manager) markAnswered(name, text string) {

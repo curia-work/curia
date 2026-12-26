@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curia-work/curia/internal/remote"
 	"github.com/curia-work/curia/internal/util"
 )
 
@@ -501,6 +502,17 @@ func (d *Daemon) ReadSafeFile(rawPath string) (map[string]any, error) {
 // ReadSafeImage implements GET /api/files/image with os.OpenRoot confinement and magic-byte verification.
 func (d *Daemon) ReadSafeImage(rawPath string) ([]byte, string, error) {
 	_, data, _, err := d.readSafeFileViaRoot(rawPath, MaxSafeImageBytes)
+	if err != nil && d.Attachments != nil {
+		// If the UI requests a synced remote attachment path (`.../.curia-remote/attachments/YYYY-MM/<sha12>-<name>`),
+		// fall back safely to the local attachment copy with matching SHA-256 prefix (still read via os.OpenRoot).
+		if m := remote.RemoteAttachmentPathRe.FindStringSubmatch(strings.TrimSpace(rawPath)); len(m) == 2 {
+			if rec := d.Attachments.FindBySHA256Prefix(m[1]); rec != nil {
+				if localPath, _ := rec["path"].(string); localPath != "" {
+					_, data, _, err = d.readSafeFileViaRoot(localPath, MaxSafeImageBytes)
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}
