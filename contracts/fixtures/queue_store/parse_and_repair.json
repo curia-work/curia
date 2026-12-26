@@ -1,0 +1,320 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "queue_store",
+  "suite": "parse_and_repair",
+  "description": "queue.md and notices.md parsing (ZH/EN/legacy aliases, worker [x], archived suffixes) and damaged-file repair.",
+  "cases": [
+    {
+      "id": "parse_queue_line_legacy_checkbox_tolerated",
+      "op": "parse_queue_line",
+      "input": {
+        "line": "- [ ] #42 [bot] old checkbox item (med)",
+        "section": "todo"
+      },
+      "expected": {
+        "num": 42,
+        "archived_date": null,
+        "worker": "bot",
+        "text": "old checkbox item",
+        "priority": "medium",
+        "asked_at": null,
+        "raw_line": "- [ ] #42 [bot] old checkbox item (med)"
+      }
+    },
+    {
+      "id": "parse_queue_line_worker_named_x_not_checkbox",
+      "op": "parse_queue_line",
+      "input": {
+        "line": "- #105 [x] worker x question（高）",
+        "section": "todo"
+      },
+      "expected": {
+        "num": 105,
+        "archived_date": null,
+        "worker": "x",
+        "text": "worker x question",
+        "priority": "high",
+        "asked_at": null,
+        "raw_line": "- #105 [x] worker x question（高）"
+      }
+    },
+    {
+      "id": "parse_notice_line_done_date_and_archived",
+      "op": "parse_notice_line",
+      "input": {
+        "line": "- #7@2026-09-01 [older] 2026-09-01 重启服务",
+        "section": "done"
+      },
+      "expected": {
+        "num": 7,
+        "archived_date": "2026-09-01",
+        "worker": "older",
+        "text": "重启服务",
+        "done_date": "2026-09-01",
+        "raw_line": "- #7@2026-09-01 [older] 2026-09-01 重启服务"
+      }
+    },
+    {
+      "id": "repair_queue_lines_strips_line_numbers_and_merges_sections",
+      "op": "repair_queue_lines",
+      "input": {
+        "zh": true,
+        "lines": [
+          "  1\t## 待问（按优先级）",
+          "  2\t- #74 [runner] 问题一（低）",
+          "  3\t## 已处理",
+          "  4\t- #71 [old] 2026-10-20 用户答：A",
+          "## 待问",
+          "- #93 [feature] 问题二（高）",
+          "## 已处理",
+          "- #100 [new] 2026-10-24 用户答：B"
+        ]
+      },
+      "expected": {
+        "lines": [
+          "## 待问（按优先级）",
+          "",
+          "- #74 [runner] 问题一（低）",
+          "- #93 [feature] 问题二（高）",
+          "",
+          "## 已处理",
+          "",
+          "- #100 [new] 2026-10-24 用户答：B",
+          "",
+          "- #71 [old] 2026-10-20 用户答：A",
+          ""
+        ],
+        "problems": [
+          "4 行前面有行号",
+          "分区重复：待问、已处理"
+        ]
+      }
+    },
+    {
+      "id": "load_zh_and_en_legacy_headings",
+      "op": "queue_scenario",
+      "input": {
+        "language": "zh",
+        "files": {
+          "queue.md": "# 决策队列\n\n## 记录\n\n- #10 [idea-w] 以后可以加暗黑主题\n\n## 搁置\n\n- #20 [later-w] Telegram 机器人支持（低）\n\n## 待问（按优先级）\n\n- #104 [as-tmux-core] 是否启用 pause-after=5？（高）\n- #105 [x] 简短 worker 名 x 不应误判为复选框（中）\n- [unnumbered] 还没编号的问题\n\n## 待答\n\n- #83 [pricing] 2026-10-20 已问：余额不足怎么办？\n\n## 已处理\n\n- #104 [old-w] 2026-10-01 用户答：先不启用\n- #12@2026-10-15 [web] 用户答：选方案 B\n- #12@old [legacy] 旧格式无日期\n",
+          "notices.md": "# 待办事项\n\n## 待办\n\n- #52 [review] 去 review 窗口说 push\n- #54 装浏览器扩展\n\n## 已完成\n\n- #7 [old] 2026-10-02 重启服务\n- #7@2026-09-01 [older] 更早的同号待办\n"
+        },
+        "actions": [
+          {
+            "action": "load_queue"
+          },
+          {
+            "action": "load_notices"
+          }
+        ]
+      },
+      "expected": [
+        {
+          "todo": [
+            {
+              "num": 104,
+              "archived_date": null,
+              "worker": "as-tmux-core",
+              "text": "是否启用 pause-after=5？",
+              "priority": "high",
+              "asked_at": null,
+              "raw_line": "- #104 [as-tmux-core] 是否启用 pause-after=5？（高）"
+            },
+            {
+              "num": 105,
+              "archived_date": null,
+              "worker": "x",
+              "text": "简短 worker 名 x 不应误判为复选框",
+              "priority": "medium",
+              "asked_at": null,
+              "raw_line": "- #105 [x] 简短 worker 名 x 不应误判为复选框（中）"
+            },
+            {
+              "num": null,
+              "archived_date": null,
+              "worker": "unnumbered",
+              "text": "还没编号的问题",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- [unnumbered] 还没编号的问题"
+            }
+          ],
+          "doing": [
+            {
+              "num": 83,
+              "archived_date": null,
+              "worker": "pricing",
+              "text": "余额不足怎么办？",
+              "priority": null,
+              "asked_at": "2026-10-20",
+              "raw_line": "- #83 [pricing] 2026-10-20 已问：余额不足怎么办？"
+            }
+          ],
+          "later": [
+            {
+              "num": 20,
+              "archived_date": null,
+              "worker": "later-w",
+              "text": "Telegram 机器人支持",
+              "priority": "low",
+              "asked_at": null,
+              "raw_line": "- #20 [later-w] Telegram 机器人支持（低）"
+            }
+          ],
+          "ideas": [
+            {
+              "num": 10,
+              "archived_date": null,
+              "worker": "idea-w",
+              "text": "以后可以加暗黑主题",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #10 [idea-w] 以后可以加暗黑主题"
+            }
+          ],
+          "done": [
+            {
+              "num": 104,
+              "archived_date": null,
+              "worker": "old-w",
+              "text": "2026-10-01 用户答：先不启用",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #104 [old-w] 2026-10-01 用户答：先不启用"
+            },
+            {
+              "num": 12,
+              "archived_date": "2026-10-15",
+              "worker": "web",
+              "text": "用户答：选方案 B",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #12@2026-10-15 [web] 用户答：选方案 B"
+            },
+            {
+              "num": 12,
+              "archived_date": "old",
+              "worker": "legacy",
+              "text": "旧格式无日期",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #12@old [legacy] 旧格式无日期"
+            }
+          ]
+        },
+        {
+          "open": [
+            {
+              "num": 52,
+              "archived_date": null,
+              "worker": "review",
+              "text": "去 review 窗口说 push",
+              "done_date": null,
+              "raw_line": "- #52 [review] 去 review 窗口说 push"
+            },
+            {
+              "num": 54,
+              "archived_date": null,
+              "worker": null,
+              "text": "装浏览器扩展",
+              "done_date": null,
+              "raw_line": "- #54 装浏览器扩展"
+            }
+          ],
+          "done": [
+            {
+              "num": 7,
+              "archived_date": null,
+              "worker": "old",
+              "text": "重启服务",
+              "done_date": "2026-10-02",
+              "raw_line": "- #7 [old] 2026-10-02 重启服务"
+            },
+            {
+              "num": 7,
+              "archived_date": "2026-09-01",
+              "worker": "older",
+              "text": "更早的同号待办",
+              "done_date": null,
+              "raw_line": "- #7@2026-09-01 [older] 更早的同号待办"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "load_english_and_legacy_aliases",
+      "op": "queue_scenario",
+      "input": {
+        "language": "en",
+        "files": {
+          "queue.md": "# Decision queue\n\n## Ideas\n- #1 [w] note one\n\n## Backlog\n- #2 [w] later item (low)\n\n## To ask (by priority)\n- #3 [w] urgent question (high)\n\n## 已问未答\n- #4 [w] 2026-11-01 asked: waiting for answer\n\n## Done\n- #5@2026-10-30 [w] user answered: yes\n"
+        },
+        "actions": [
+          {
+            "action": "load_queue"
+          }
+        ]
+      },
+      "expected": [
+        {
+          "todo": [
+            {
+              "num": 3,
+              "archived_date": null,
+              "worker": "w",
+              "text": "urgent question",
+              "priority": "high",
+              "asked_at": null,
+              "raw_line": "- #3 [w] urgent question (high)"
+            }
+          ],
+          "doing": [
+            {
+              "num": 4,
+              "archived_date": null,
+              "worker": "w",
+              "text": "waiting for answer",
+              "priority": null,
+              "asked_at": "2026-11-01",
+              "raw_line": "- #4 [w] 2026-11-01 asked: waiting for answer"
+            }
+          ],
+          "later": [
+            {
+              "num": 2,
+              "archived_date": null,
+              "worker": "w",
+              "text": "later item",
+              "priority": "low",
+              "asked_at": null,
+              "raw_line": "- #2 [w] later item (low)"
+            }
+          ],
+          "ideas": [
+            {
+              "num": 1,
+              "archived_date": null,
+              "worker": "w",
+              "text": "note one",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #1 [w] note one"
+            }
+          ],
+          "done": [
+            {
+              "num": 5,
+              "archived_date": "2026-10-30",
+              "worker": "w",
+              "text": "user answered: yes",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #5@2026-10-30 [w] user answered: yes"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

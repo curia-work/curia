@@ -1,0 +1,193 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "memory_engine",
+  "suite": "doctor_and_rebuild",
+  "description": "Memory doctor health checks (orphans, all 4 broken-link kinds, bilingual near-duplicate detection) and idempotent rebuild_index.",
+  "cases": [
+    {
+      "id": "doctor_orphans_broken_links_duplicates_and_rebuild",
+      "op": "memory_scenario",
+      "input": {
+        "dup_threshold": 0.55,
+        "files": [
+          {
+            "path": "memory/INDEX.md",
+            "mtime": 1766397600,
+            "content": "# Memory Index\n\n- [Existing Rule](feedback_keep.md) — Keep me\n- [Ghost Entry](missing_from_index.md) — Broken index link\n"
+          },
+          {
+            "path": "memory/feedback_keep.md",
+            "mtime": 1766397605,
+            "content": "---\nname: feedback_keep\ntitle: 保持工作区干净\ndescription: 汇报前清理临时目录与后台进程\ntype: feedback\nrelated: [missing_frontmatter_ref]\n---\n\n汇报前必须清理自己启动的临时目录和后台进程。参考 [[missing_wiki|别名]] 与 [坏链接](missing_md.md)。\n"
+          },
+          {
+            "path": "memory/feedback_keep_dup.md",
+            "mtime": 1766397606,
+            "content": "---\nname: feedback_keep_dup\ntitle: 清理临时目录与后台进程\ndescription: 重复规则\ntype: feedback\n---\n\n汇报前必须清理自己启动的临时目录和后台进程，确保工作区干净。\n"
+          },
+          {
+            "path": "memory/arch_orphan.md",
+            "mtime": 1766397607,
+            "content": "---\nname: arch_orphan\ntitle: 孤儿架构笔记\ndescription: 尚未收录进索引\ntype: architecture\n---\n\n这是一个独立的架构文档，用于测试孤儿检测与自动补录。\n"
+          }
+        ],
+        "actions": [
+          {
+            "action": "inspect_health"
+          },
+          {
+            "action": "rebuild_index",
+            "params": {
+              "dry_run": true,
+              "backup": false
+            }
+          },
+          {
+            "action": "rebuild_index",
+            "params": {
+              "dry_run": false,
+              "backup": false
+            }
+          },
+          {
+            "action": "inspect_health"
+          },
+          {
+            "action": "rebuild_index",
+            "params": {
+              "dry_run": false,
+              "backup": false
+            }
+          },
+          {
+            "action": "read_file",
+            "params": {
+              "path": "memory/INDEX.md"
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "total": 3,
+          "indexed": 1,
+          "orphans": [
+            "arch_orphan.md",
+            "feedback_keep_dup.md"
+          ],
+          "broken_links": [
+            {
+              "source": "INDEX.md",
+              "target": "missing_from_index.md",
+              "kind": "index"
+            },
+            {
+              "source": "feedback_keep.md",
+              "target": "missing_frontmatter_ref",
+              "kind": "frontmatter"
+            },
+            {
+              "source": "feedback_keep.md",
+              "target": "missing_wiki",
+              "kind": "wikilink"
+            },
+            {
+              "source": "feedback_keep.md",
+              "target": "missing_md.md",
+              "kind": "markdown_link"
+            }
+          ],
+          "duplicates": [
+            {
+              "files": [
+                "feedback_keep.md",
+                "feedback_keep_dup.md"
+              ],
+              "titles": [
+                "保持工作区干净",
+                "清理临时目录与后台进程"
+              ],
+              "similarity": 0.5882
+            }
+          ]
+        },
+        {
+          "dry_run": true,
+          "changed": true,
+          "total_indexed": 3,
+          "added_orphans": [
+            "arch_orphan.md",
+            "feedback_keep_dup.md"
+          ],
+          "removed_broken": [
+            "missing_from_index.md"
+          ],
+          "backup_path": null,
+          "index_path": "<ROOT>/state/memory/INDEX.md",
+          "rendered": "# Memory Index\n\n## Feedback & Hard Rules\n\n- [保持工作区干净](feedback_keep.md) — 汇报前清理临时目录与后台进程\n- [清理临时目录与后台进程](feedback_keep_dup.md) — 重复规则\n\n## Architecture\n\n- [孤儿架构笔记](arch_orphan.md) — 尚未收录进索引\n"
+        },
+        {
+          "dry_run": false,
+          "changed": true,
+          "total_indexed": 3,
+          "added_orphans": [
+            "arch_orphan.md",
+            "feedback_keep_dup.md"
+          ],
+          "removed_broken": [
+            "missing_from_index.md"
+          ],
+          "backup_path": null,
+          "index_path": "<ROOT>/state/memory/INDEX.md",
+          "rendered": "# Memory Index\n\n## Feedback & Hard Rules\n\n- [保持工作区干净](feedback_keep.md) — 汇报前清理临时目录与后台进程\n- [清理临时目录与后台进程](feedback_keep_dup.md) — 重复规则\n\n## Architecture\n\n- [孤儿架构笔记](arch_orphan.md) — 尚未收录进索引\n"
+        },
+        {
+          "total": 3,
+          "indexed": 3,
+          "orphans": [],
+          "broken_links": [
+            {
+              "source": "feedback_keep.md",
+              "target": "missing_frontmatter_ref",
+              "kind": "frontmatter"
+            },
+            {
+              "source": "feedback_keep.md",
+              "target": "missing_wiki",
+              "kind": "wikilink"
+            },
+            {
+              "source": "feedback_keep.md",
+              "target": "missing_md.md",
+              "kind": "markdown_link"
+            }
+          ],
+          "duplicates": [
+            {
+              "files": [
+                "feedback_keep.md",
+                "feedback_keep_dup.md"
+              ],
+              "titles": [
+                "保持工作区干净",
+                "清理临时目录与后台进程"
+              ],
+              "similarity": 0.5882
+            }
+          ]
+        },
+        {
+          "dry_run": false,
+          "changed": false,
+          "total_indexed": 3,
+          "added_orphans": [],
+          "removed_broken": [],
+          "backup_path": null,
+          "index_path": "<ROOT>/state/memory/INDEX.md",
+          "rendered": "# Memory Index\n\n## Feedback & Hard Rules\n\n- [保持工作区干净](feedback_keep.md) — 汇报前清理临时目录与后台进程\n- [清理临时目录与后台进程](feedback_keep_dup.md) — 重复规则\n\n## Architecture\n\n- [孤儿架构笔记](arch_orphan.md) — 尚未收录进索引\n"
+        },
+        "# Memory Index\n\n## Feedback & Hard Rules\n\n- [保持工作区干净](feedback_keep.md) — 汇报前清理临时目录与后台进程\n- [清理临时目录与后台进程](feedback_keep_dup.md) — 重复规则\n\n## Architecture\n\n- [孤儿架构笔记](arch_orphan.md) — 尚未收录进索引\n"
+      ]
+    }
+  ]
+}

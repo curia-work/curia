@@ -1,0 +1,6 @@
+desktop/node_modules/
+desktop/dist/
+desktop/out/
+desktop/release/
+dist-go/
+build/

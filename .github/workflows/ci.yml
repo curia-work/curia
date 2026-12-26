@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  zero-python-gate:
+    name: Zero-Python Static Gate, Vet & Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Enforce zero .py files, Python manifests, and Python shebangs
+        run: make check-zero-python
+      - name: Verify no legacy FallbackExec references remain
+        run: |
+          if grep -rnE 'FallbackExec|CURIA_PYTHON_BIN|CURIA_FALLBACK_ACTIVE|CURIA_DAEMON_RUNTIME|CURIA_PYTHON_DAEMON' cmd/ internal/; then
+            echo "ERROR: found legacy Python fallback reference in Go source" >&2
+            exit 1
+          fi
+      - name: Go vet
+        run: go vet ./...
+      - name: Ensure tmux is available for race tests
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y tmux
+          fi
+      - name: Go unit tests (-race)
+        run: |
+          TMUX_TMPDIR=$(mktemp -d /tmp/ct-XXXXXX) env -u TMUX -u TMUX_PANE go test -race -count=1 ./internal/... ./cmd/...
+
+  go-test-alpine:
+    name: Zero-Python Alpine Static Build & Full E2E
+    runs-on: ubuntu-latest
+    container:
+      image: golang:1.27-alpine
+      options: --init
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime test deps (no Python)
+        run: |
+          apk add --no-cache tmux git ca-certificates bash make
+          if command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+            echo "ERROR: Python must not be installed in zero-Python Alpine container" >&2
+            exit 1
+          fi
+      - name: Static gate & CGO_ENABLED=0 build
+        run: |
+          make check-zero-python
+          make build-go
+          ./dist-go/curia --version
+      - name: Unit tests
+        run: |
+          TMUX_TMPDIR=$(mktemp -d /tmp/ct-XXXXXX) env -u TMUX -u TMUX_PANE go test -count=1 ./internal/... ./cmd/...
+      - name: Layer-1 9-suite & Layer-2 Mock-LLM E2E tests
+        run: |
+          TMUX_TMPDIR=$(mktemp -d /tmp/ct-XXXXXX) env -u TMUX -u TMUX_PANE go test -v -count=1 ./e2e/...
+
+  workbench-ui:
+    name: Workbench Web UI (Vite + React + Vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

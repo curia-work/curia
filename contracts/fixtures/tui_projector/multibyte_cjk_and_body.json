@@ -1,0 +1,119 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "tui_projector",
+  "suite": "multibyte_cjk_and_body",
+  "description": "Multibyte Chinese wrapping (CJK-to-CJK vs mixed), localized recommended badges, Chinese drafts, and clean body extraction.",
+  "cases": [
+    {
+      "id": "agy_cjk_wrapped_options_and_recommended_badge",
+      "op": "project",
+      "input": {
+        "engine": "agy",
+        "screen": "Question\n────────────────────────────────────────────────────────────\nQuestion 1/1: #119 定时任务自然语言解析：是否接入轻量模型兜底？\n\n> 1. (Recommended) 轻量模型兜底 + 底层补齐 cron\n循环（中英文复杂口语、工作日、每周一三五、每月底全覆盖）\n  2. 只做轻量模型兜底\n继续保持现有固定周期调度格式\n  3. （推荐）仅本地规则\n  4. Write-in...\n\n  ↑/↓ Navigate · enter Select · esc Skip · ctrl+r Review\nauto · Gemini 4 Neon (High) │ ctx 34%\n5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h\n"
+      },
+      "expected": {
+        "status": "waiting_permission",
+        "spinner_text": "",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": {
+          "kind": "question",
+          "title": "#119 定时任务自然语言解析：是否接入轻量模型兜底？",
+          "command_or_detail": "",
+          "options": [
+            {
+              "label": "(Recommended) 轻量模型兜底 + 底层补齐 cron 循环（中英文复杂口语、工作日、每周一三五、每月底全覆盖）",
+              "keys": "Enter",
+              "index": 0,
+              "selected": true,
+              "checked": false,
+              "recommended": true,
+              "is_write_in": false
+            },
+            {
+              "label": "只做轻量模型兜底继续保持现有固定周期调度格式",
+              "keys": "Down Enter",
+              "index": 1,
+              "selected": false,
+              "checked": false,
+              "recommended": false,
+              "is_write_in": false
+            },
+            {
+              "label": "（推荐）仅本地规则",
+              "keys": "Down Down Enter",
+              "index": 2,
+              "selected": false,
+              "checked": false,
+              "recommended": true,
+              "is_write_in": false
+            },
+            {
+              "label": "Write-in...",
+              "keys": "Down Down Down Enter",
+              "index": 3,
+              "selected": false,
+              "checked": false,
+              "recommended": false,
+              "is_write_in": true
+            }
+          ],
+          "selected_index": 0,
+          "is_multi_select": false,
+          "has_write_in": true,
+          "write_in_index": 3,
+          "write_in_active": false,
+          "write_in_draft": "",
+          "can_skip": true,
+          "can_back": false,
+          "can_next": false,
+          "can_review": true,
+          "question_index": 1,
+          "question_total": 1
+        }
+      }
+    },
+    {
+      "id": "claude_multibyte_chinese_user_draft",
+      "op": "project",
+      "input": {
+        "engine": "claude",
+        "screen": "● 已完成协议冻结。\n────────────────────────────────────────\n❯ 请顺便检查一下中文多字节截断 \u001b[2m和性能基准脚本\u001b[0m\n────────────────────────────────────────\n"
+      },
+      "expected": {
+        "status": "idle",
+        "spinner_text": "",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": true,
+        "user_draft_text": "请顺便检查一下中文多字节截断",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "extract_clean_body_blocks_multibyte_cjk",
+      "op": "extract_clean_body_blocks",
+      "input": {
+        "engine": "claude",
+        "screen": "❯ 帮我检查队列编号轮转逻辑\n● Read(core/queue_store.py)\n  ⎿  Read 120 lines\n● 已核对完成：编号轮转会跳过所有未关闭条目，并将已处理的旧同号归档为 @YYYY-MM-DD。\n────────────────────────────────────────\n❯ \u001b[2mTry asking a follow-up\u001b[0m\n────────────────────────────────────────\n"
+      },
+      "expected": [
+        {
+          "role": "user",
+          "text": "帮我检查队列编号轮转逻辑"
+        },
+        {
+          "role": "tool",
+          "text": "Read(core/queue_store.py)\nRead 120 lines",
+          "tool": "Read"
+        },
+        {
+          "role": "assistant",
+          "text": "已核对完成：编号轮转会跳过所有未关闭条目，并将已处理的旧同号归档为 @YYYY-MM-DD。"
+        }
+      ]
+    }
+  ]
+}

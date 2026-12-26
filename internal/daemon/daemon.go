@@ -1,0 +1,1084 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/curia-work/curia/internal/config"
+	"github.com/curia-work/curia/internal/fswatch"
+	"github.com/curia-work/curia/internal/lifecycle"
+	"github.com/curia-work/curia/internal/plugins"
+	"github.com/curia-work/curia/internal/ptyhost"
+	"github.com/curia-work/curia/internal/queue"
+	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/tmuxcc"
+	"github.com/curia-work/curia/internal/uds"
+	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/workbench"
+)
+
+const (
+	stateDoneLimit         = 20
+	stateRecentEventsLimit = 10
+	stateEventTextLimit    = 500
+)
+
+// Options configures a native Go Curia Daemon instance.
+type Options struct {
+	Home                   string
+	Host                   string
+	Port                   int // 0 picks an ephemeral port; <0 uses config default (17830)
+	ControlSock            string
+	DisableUDS             bool
+	DisableFSWatch         bool
+	DisableLifecycle       bool
+	EnableTmuxCC           bool
+	TmuxBridge             *tmuxcc.Client // optional pre-attached tmux -CC client (for tests / embedded mode)
+	Providers              EngineProviders
+	StateThrottle          time.Duration
+	LifecycleCheckInterval time.Duration
+	WindowLivenessCheck    lifecycle.WindowLivenessChecker
+	Clock                  lifecycle.Clock
+	CockpitHTMLPath        string
+	UIDistDir              string
+	WorkbenchStorageDir    string
+	DisableWorkbench       bool
+}
+
+// Daemon is the single authoritative Go Curia Daemon process:
+// HTTP + WebSocket v1 (127.0.0.1:17830) + UDS Control RPC (~/.curia/daemon.sock)
+// + fsnotify watcher + creack/pty host/shells + embedded lifecycle scheduler + tmux -CC.
+type Daemon struct {
+	Home      string
+	Host      string
+	Port      int
+	Token     string
+	TokenFile string
+	StartedAt time.Time
+
+	Providers   EngineProviders
+	Queue       *queue.Store
+	Registry    *registry.Store
+	UMB         *umb.Store
+	Events      *EventHub
+	PTYHost     *ptyhost.Host
+	Shells      *ptyhost.ShellManager
+	Attachments *AttachmentStore
+	Reviews     *ReviewStore
+	Locales     *LocaleStore
+	Lifecycle     *lifecycle.Scheduler
+	UDS           *uds.Server
+	FSWatch       *fswatch.Watcher
+	Workbench     *workbench.Service
+	PluginManager *plugins.Manager
+
+	opts            Options
+	controlSock     string
+	tmuxVersionOnce sync.Once
+	tmuxVersionVal  string
+
+	tmuxMu      sync.RWMutex
+	tmuxBridge  *tmuxcc.Client
+	tmuxOwned   bool
+	tmuxUnsub   func()
+	tmuxWatchCh chan struct{}
+	umbUnsub    func()
+	fswUnsub    func()
+
+	voiceMu    sync.Mutex
+	voiceState map[string]map[string]any
+
+	wsMu     sync.Mutex
+	activeWS map[*WSConn]struct{}
+	httpSrv  *http.Server
+	httpLn   net.Listener
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopped  atomic.Bool
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+}
+
+// New creates a new Daemon without starting its listeners yet.
+func New(opts Options) (*Daemon, error) {
+	home := strings.TrimSpace(opts.Home)
+	if home == "" {
+		home = config.DefaultHome()
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, err
+	}
+	cfg := config.Load(home)
+
+	host := strings.TrimSpace(opts.Host)
+	if host == "" {
+		host = cfg.DaemonHost
+	}
+	host, err := ValidateLoopbackHost(host)
+	if err != nil {
+		return nil, err
+	}
+	port := opts.Port
+	if port < 0 {
+		port = cfg.DaemonPort
+		if port <= 0 {
+			port = DefaultDaemonPort
+		}
+	}
+
+	token, err := LoadOrCreateToken(home)
+	if err != nil {
+		return nil, fmt.Errorf("init daemon.token: %w", err)
+	}
+
+	umbStore, err := umb.Open(home)
+	if err != nil {
+		return nil, fmt.Errorf("open umb.db: %w", err)
+	}
+
+	throttle := opts.StateThrottle
+	if throttle == 0 {
+		throttle = 2 * time.Second
+	}
+
+	events := NewEventHub(throttle)
+	qStore := queue.NewStore(home)
+	regStore := registry.New(home)
+	clk := opts.Clock
+	if clk == nil {
+		clk = lifecycle.RealClock()
+	}
+
+	d := &Daemon{
+		Home:        home,
+		Host:        host,
+		Port:        port,
+		Token:       token,
+		TokenFile:   filepath.Join(home, "daemon.token"),
+		Queue:       qStore,
+		Registry:    regStore,
+		UMB:         umbStore,
+		Events:      events,
+		Shells:      ptyhost.NewShellManager(ptyhost.DefaultMaxShells),
+		Attachments: NewAttachmentStore(home),
+		Reviews:     NewReviewStore(home),
+		Locales:     NewLocaleStore(home),
+		opts:        opts,
+		tmuxBridge:  opts.TmuxBridge,
+		voiceState:  map[string]map[string]any{},
+		activeWS:    map[*WSConn]struct{}{},
+	}
+
+	d.PTYHost = ptyhost.NewHost(func(eventType string, payload map[string]any) {
+		d.Events.Broadcast(eventType, payload, "")
+		d.broadcastStateAsync(false, eventType, true)
+	})
+
+	schedOpts := lifecycle.SchedulerOptions{
+		Home:                home,
+		Clock:               clk,
+		UMB:                 umbStore,
+		Registry:            regStore,
+		CheckInterval:       opts.LifecycleCheckInterval,
+		WindowLivenessCheck: opts.WindowLivenessCheck,
+		OnEvent: func(eventType string, payload map[string]any) {
+			d.Events.Broadcast(eventType, payload, "")
+			d.broadcastStateAsync(false, eventType, true)
+		},
+	}
+	if opts.WindowLivenessCheck == nil {
+		schedOpts.BatchWindowLivenessCheck = d.checkWorkersWindowLivenessBatch
+	}
+	d.Lifecycle = lifecycle.NewScheduler(schedOpts)
+
+	// Wire real Phase 2A engines (tui, transcript, memory, usage, plugins) with live daemon callbacks.
+	pluginHandlers := d.buildPluginHostHandlers()
+	opts.Providers.fillDefaults(home, regStore, d.captureSessionScreen, &pluginHandlers)
+	d.Providers = opts.Providers
+	if prp, ok := d.Providers.Plugins.(PluginRegistryProvider); ok {
+		d.PluginManager = prp.Manager()
+	}
+
+	// Mount Phase 3A Workbench (go:embed Web/PWA UI + /api/v1/workbench/*) unless explicitly disabled.
+	// Enforce Daemon Bearer AuthToken and StrictSameOrigin so neither cross-port browser pages
+	// nor unauthenticated local processes can read daemon.token or call workbench endpoints.
+	if !opts.DisableWorkbench {
+		d.Workbench = workbench.NewService(workbench.ServiceOptions{
+			CuriaHome:        home,
+			StorageDir:       opts.WorkbenchStorageDir,
+			DaemonURL:        d.URL(),
+			DistDir:          opts.UIDistDir,
+			Version:          DaemonAPIVersion,
+			AuthToken:        token,
+			StrictSameOrigin: true,
+		})
+	}
+
+	return d, nil
+}
+
+func (d *Daemon) captureSessionScreen(session string) string {
+	if sess := d.PTYHost.GetSession(session); sess != nil {
+		return sess.CaptureScreen(80)
+	}
+	if bridge, paneID, _, ok := d.resolveTmuxCCBridge(session); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		if out, err := bridge.CapturePane(ctx, paneID, true, true, nil); err == nil {
+			return out
+		}
+	}
+	return ""
+}
+
+func (d *Daemon) buildPluginHostHandlers() plugins.HostHandlers {
+	return plugins.HostHandlers{
+		ListReminders: func(_ context.Context) ([]map[string]any, error) {
+			rems, err := d.Lifecycle.Reminders().ListOpen()
+			if err != nil {
+				return nil, err
+			}
+			out := make([]map[string]any, 0, len(rems))
+			for _, r := range rems {
+				out = append(out, map[string]any{
+					"id":     r.ID,
+					"due":    r.Due,
+					"target": r.Target,
+					"text":   r.Text,
+					"every":  r.Every,
+					"cron":   r.Cron,
+					"status": r.Status,
+				})
+			}
+			return out, nil
+		},
+		LookupReminderTarget: func(_ context.Context, id string) (string, error) {
+			all, err := d.Lifecycle.Reminders().ListAll()
+			if err != nil {
+				return "", err
+			}
+			for _, r := range all {
+				if r.ID == id {
+					return r.Target, nil
+				}
+			}
+			return "", os.ErrNotExist
+		},
+		RaiseAlert: func(_ context.Context, message, key string) error {
+			_, _, err := d.UMB.Publish(message, umb.PublishOptions{
+				Source:     "plugin",
+				Target:     "secretary",
+				Kind:       "alert",
+				Subtype:    "plugin_alert",
+				Priority:   "high",
+				WakePolicy: "immediate",
+				Key:        key,
+				Ring:       true,
+			})
+			d.Events.Broadcast("plugin.alert", map[string]any{"message": message, "key": key}, "")
+			return err
+		},
+		MoveSecretaryRemind: func(_ context.Context, id, newDue, reason string) error {
+			_, err := d.Lifecycle.Reminders().Move(id, newDue)
+			if err == nil {
+				d.Lifecycle.Wake()
+				d.Events.Broadcast("reminder.moved", map[string]any{"id": id, "due": newDue, "reason": reason}, "")
+			}
+			return err
+		},
+		LogLifecycle: func(_ context.Context, line string) error {
+			f, err := os.OpenFile(filepath.Join(d.Home, "lifecycle.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(line))
+			return err
+		},
+		SendMuxKeys: func(_ context.Context, target string, keys []string) error {
+			_, err := d.sendKeysToSession(target, keys)
+			return err
+		},
+	}
+}
+
+// URL returns the daemon's HTTP base URL (e.g. "http://127.0.0.1:17830").
+func (d *Daemon) URL() string {
+	return formatDaemonURL(d.Host, d.Port)
+}
+
+// ControlSock returns the active UDS control socket path (or "" if disabled).
+func (d *Daemon) ControlSock() string {
+	return d.controlSock
+}
+
+// AttachTmuxBridge attaches (or replaces) the persistent tmux -CC client.
+func (d *Daemon) AttachTmuxBridge(client *tmuxcc.Client, owned bool) {
+	d.tmuxMu.Lock()
+	if d.tmuxUnsub != nil {
+		d.tmuxUnsub()
+		d.tmuxUnsub = nil
+	}
+	if d.tmuxWatchCh != nil {
+		close(d.tmuxWatchCh)
+		d.tmuxWatchCh = nil
+	}
+	d.tmuxBridge = client
+	d.tmuxOwned = owned
+	if client != nil {
+		d.tmuxUnsub = client.OnEvent("*", func(ev tmuxcc.Event) {
+			switch ev.Type {
+			case "window-add", "window-close", "unlinked-window-add", "unlinked-window-close",
+				"window-renamed", "unlinked-window-renamed", "layout-change":
+				d.broadcastStateAsync(false, "tmux."+ev.Type, true)
+			}
+			// Immediately wake lifecycle scheduler when a tmux window closes or server exits
+			// so STARTING/PROGRESS workers never sit silently with a vanished window.
+			if (ev.Type == "window-close" || ev.Type == "unlinked-window-close" || ev.Type == "exit") && d.Lifecycle != nil {
+				d.Lifecycle.Wake()
+			}
+		})
+		// Also wake lifecycle immediately on abrupt tmux server crash / EOF without leaking goroutines.
+		watchCh := make(chan struct{})
+		d.tmuxWatchCh = watchCh
+		go func(c *tmuxcc.Client, stopCh <-chan struct{}) {
+			select {
+			case <-c.Done():
+				if !d.isStopped() && d.Lifecycle != nil {
+					d.Lifecycle.Wake()
+				}
+			case <-stopCh:
+			}
+		}(client, watchCh)
+	}
+	d.tmuxMu.Unlock()
+}
+
+// checkWorkersWindowLivenessBatch performs zero-fork liveness verification for all active
+// workers in a single tick using ctx (derived from d.ctx so Stop() cancels immediately)
+// and reusing ONE `list-windows -a` tmux -CC query across all local tmux workers.
+func (d *Daemon) checkWorkersWindowLivenessBatch(ctx context.Context, workers map[string]registry.Worker) map[string]lifecycle.WindowCheckResult {
+	results := make(map[string]lifecycle.WindowCheckResult, len(workers))
+	needTmux := make([]string, 0, len(workers))
+
+	for name, w := range workers {
+		host := strings.TrimSpace(w.String("host"))
+		win := strings.TrimSpace(w.String("window"))
+		if sess := d.PTYHost.GetSession(name); sess != nil {
+			if sess.IsAlive() {
+				results[name] = lifecycle.WindowCheckResult{Status: lifecycle.WindowStatusAlive, Host: host, Window: win}
+			} else {
+				results[name] = lifecycle.WindowCheckResult{Status: lifecycle.WindowStatusGone, Host: host, Window: win, Detail: "pty session exited"}
+			}
+			continue
+		}
+		if host != "" || win == "" {
+			results[name] = lifecycle.WindowCheckResult{Status: lifecycle.WindowStatusUnknown, Host: host, Window: win}
+			continue
+		}
+		needTmux = append(needTmux, name)
+	}
+	if len(needTmux) == 0 {
+		return results
+	}
+
+	d.tmuxMu.RLock()
+	bridge := d.tmuxBridge
+	d.tmuxMu.RUnlock()
+	if bridge == nil {
+		for _, name := range needTmux {
+			w := workers[name]
+			results[name] = lifecycle.WindowCheckResult{
+				Status: lifecycle.WindowStatusUnknown,
+				Host:   strings.TrimSpace(w.String("host")),
+				Window: strings.TrimSpace(w.String("window")),
+			}
+		}
+		return results
+	}
+	if !bridge.Connected() {
+		for _, name := range needTmux {
+			w := workers[name]
+			results[name] = lifecycle.WindowCheckResult{
+				Status: lifecycle.WindowStatusServerDown,
+				Host:   strings.TrimSpace(w.String("host")),
+				Window: strings.TrimSpace(w.String("window")),
+				Detail: "tmux control stream disconnected",
+			}
+		}
+		return results
+	}
+
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = d.ctx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+	defer cancel()
+	out, err := bridge.SendCommand(cmdCtx, fmt.Sprintf("list-windows -a -F %s", tmuxcc.TmuxQuote("#{window_id}|#{window_name}")))
+	errText := ""
+	if err != nil {
+		if parentCtx.Err() != nil {
+			return results
+		}
+		errText = err.Error()
+	}
+	for _, name := range needTmux {
+		w := workers[name]
+		results[name] = lifecycle.ParseTmuxWindowCheckOutput(out, errText, w.String("window"), w.String("host"))
+	}
+	return results
+}
+
+// Start launches the HTTP/WS listener, embedded UDS Control Server, fsnotify watcher,
+// and in-process lifecycle scheduler, then writes <home>/daemon.json atomically.
+func (d *Daemon) Start(parentCtx context.Context) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	d.ctx, d.cancel = context.WithCancel(parentCtx)
+	d.StartedAt = time.Now().UTC()
+
+	// 1. Bind loopback HTTP listener first so ephemeral port 0 resolves immediately.
+	ln, err := net.Listen("tcp", formatHostPort(d.Host, d.Port))
+	if err != nil {
+		d.cleanupOnStartFailure()
+		return fmt.Errorf("listen %s: %w", formatHostPort(d.Host, d.Port), err)
+	}
+	d.httpLn = ln
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok {
+		d.Port = addr.Port
+	}
+	if d.Workbench != nil {
+		d.Workbench.Servers.SetDaemonURLOverride(d.URL())
+	}
+
+	// 2. Start embedded UDS Control Server in the same process (unless disabled).
+	if !d.opts.DisableUDS {
+		sockPath := d.opts.ControlSock
+		if sockPath == "" {
+			sockPath = config.ResolveControlSocketPath(d.Home)
+		}
+		d.UDS = uds.NewServer(d.Home, sockPath)
+		if err := d.UDS.Start(); err != nil {
+			d.cleanupOnStartFailure()
+			return fmt.Errorf("start UDS control server: %w", err)
+		}
+		d.controlSock = d.UDS.SocketPath
+	}
+
+	// 3. Subscribe to UMB 0ms in-memory Pub/Sub -> /ws/events.
+	d.umbUnsub = d.UMB.Subscribe("", func(ev umb.Event) {
+		var m map[string]any
+		if b, err := json.Marshal(ev); err == nil {
+			_ = json.Unmarshal(b, &m)
+		}
+		if m == nil {
+			m = map[string]any{"id": ev.ID, "text": ev.Text}
+		}
+		d.Events.Broadcast("umb_event", m, "")
+		d.broadcastStateAsync(false, "umb_event", true)
+	})
+
+	// 4. Start fsnotify event-driven watcher (0.00% CPU idle, zero polling).
+	if !d.opts.DisableFSWatch {
+		fsw, err := fswatch.New(fswatch.Options{Debounce: 50 * time.Millisecond})
+		if err == nil {
+			_ = fsw.WatchCuriaHome(d.Home)
+			d.FSWatch = fsw
+			d.fswUnsub = fsw.Subscribe(func(batch fswatch.BatchEvent) {
+				if batch.Has(fswatch.CategoryQueue) || batch.Has(fswatch.CategoryNotices) {
+					d.broadcastQueueUpdated(map[string]any{"source": "fswatch"})
+				}
+				d.broadcastStateAsync(false, "fswatch", true)
+			})
+		}
+	}
+
+	// 5. Optional tmux -CC attachment (if provided or explicitly requested).
+	if d.tmuxBridge != nil {
+		d.AttachTmuxBridge(d.tmuxBridge, d.tmuxOwned)
+	} else if d.opts.EnableTmuxCC {
+		cfg := config.Load(d.Home)
+		if client, err := tmuxcc.StartLocal(tmuxcc.LocalOptions{
+			Session:         cfg.TmuxSession,
+			SocketName:      cfg.TmuxSocket,
+			CreateIfMissing: false,
+		}); err == nil {
+			client.EnableAutoMute(d.ctx, 5)
+			d.AttachTmuxBridge(client, true)
+		}
+	}
+
+	// 6. Start embedded lifecycle scheduler goroutine (replaces standalone Python lifecycle process).
+	if !d.opts.DisableLifecycle {
+		d.Lifecycle.Start(d.ctx)
+	}
+
+	// 7. Start HTTP/WS server.
+	d.httpSrv = &http.Server{
+		Handler:           http.HandlerFunc(d.serveHTTP),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		_ = d.httpSrv.Serve(d.httpLn)
+	}()
+
+	// 8. Atomically write daemon.json (0600).
+	if err := d.writeDaemonInfo(); err != nil {
+		_ = d.Stop()
+		return err
+	}
+	return nil
+}
+
+func (d *Daemon) cleanupOnStartFailure() {
+	if d.httpLn != nil {
+		_ = d.httpLn.Close()
+		d.httpLn = nil
+	}
+	if d.UDS != nil {
+		_ = d.UDS.Close()
+		d.UDS = nil
+	}
+	if d.FSWatch != nil {
+		_ = d.FSWatch.Close()
+		d.FSWatch = nil
+	}
+	if d.UMB != nil {
+		_ = d.UMB.Close()
+	}
+	if d.Workbench != nil {
+		d.Workbench.Close()
+	}
+}
+
+// Stop gracefully shuts down all listeners, WebSocket clients, PTYs, shells,
+// fswatch, lifecycle scheduler, UDS server, and removes daemon.json if owned by this PID.
+// Safe to call concurrently; guarantees zero goroutine leaks.
+func (d *Daemon) Stop() error {
+	d.stopOnce.Do(func() {
+		d.stopped.Store(true)
+		if d.cancel != nil {
+			d.cancel()
+		}
+		if d.umbUnsub != nil {
+			d.umbUnsub()
+			d.umbUnsub = nil
+		}
+		if d.fswUnsub != nil {
+			d.fswUnsub()
+			d.fswUnsub = nil
+		}
+		d.tmuxMu.Lock()
+		if d.tmuxUnsub != nil {
+			d.tmuxUnsub()
+			d.tmuxUnsub = nil
+		}
+		if d.tmuxWatchCh != nil {
+			close(d.tmuxWatchCh)
+			d.tmuxWatchCh = nil
+		}
+		bridge := d.tmuxBridge
+		owned := d.tmuxOwned
+		d.tmuxBridge = nil
+		d.tmuxMu.Unlock()
+		if owned && bridge != nil {
+			_ = bridge.Close()
+		}
+
+		if d.FSWatch != nil {
+			_ = d.FSWatch.Close()
+		}
+		if d.Lifecycle != nil {
+			d.Lifecycle.Stop()
+		}
+
+		// Close all active WebSockets immediately so HTTP handlers unwind promptly.
+		d.Events.CloseAll()
+		d.wsMu.Lock()
+		for ws := range d.activeWS {
+			ws.Abort()
+		}
+		d.wsMu.Unlock()
+
+		// Terminate all managed PTYs & standalone shells cleanly.
+		d.PTYHost.ShutdownAll()
+		d.Shells.ShutdownAll()
+
+		if d.httpSrv != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = d.httpSrv.Shutdown(shutCtx)
+			cancel()
+		}
+		if d.httpLn != nil {
+			_ = d.httpLn.Close()
+		}
+		d.wg.Wait()
+
+		if d.UDS != nil {
+			_ = d.UDS.Close()
+		}
+		if d.UMB != nil {
+			_ = d.UMB.Close()
+		}
+		if d.Workbench != nil {
+			d.Workbench.Close()
+		}
+		d.removeDaemonInfo()
+	})
+	return nil
+}
+
+func (d *Daemon) isStopped() bool {
+	return d.stopped.Load()
+}
+
+func (d *Daemon) trackWS(ws *WSConn) {
+	d.wsMu.Lock()
+	d.activeWS[ws] = struct{}{}
+	d.wsMu.Unlock()
+}
+
+func (d *Daemon) untrackWS(ws *WSConn) {
+	d.wsMu.Lock()
+	delete(d.activeWS, ws)
+	d.wsMu.Unlock()
+}
+
+func (d *Daemon) writeDaemonInfo() error {
+	info := DaemonInfo{
+		PID:         os.Getpid(),
+		Host:        d.Host,
+		Port:        d.Port,
+		URL:         d.URL(),
+		TokenFile:   d.TokenFile,
+		ControlSock: d.controlSock,
+		StartedAt:   d.StartedAt.Format(time.RFC3339),
+		Version:     DaemonAPIVersion,
+		Runtime:     "go",
+	}
+	b, err := json.MarshalIndent(info, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(d.Home, "daemon.json"), append(b, '\n'), 0o600)
+}
+
+func (d *Daemon) removeDaemonInfo() {
+	p := filepath.Join(d.Home, "daemon.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var info DaemonInfo
+	if json.Unmarshal(b, &info) == nil && info.PID == os.Getpid() {
+		_ = os.Remove(p)
+	}
+}
+
+func (d *Daemon) detectTmuxVersion() string {
+	d.tmuxVersionOnce.Do(func() {
+		// Detect once on demand — NEVER fork tmux on idle ticks!
+		// Only run if tmux binary exists in PATH.
+		if _, err := exec.LookPath("tmux"); err != nil {
+			d.tmuxVersionVal = ""
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "tmux", "-V").Output()
+		if err == nil {
+			d.tmuxVersionVal = strings.TrimSpace(string(out))
+		}
+	})
+	return d.tmuxVersionVal
+}
+
+func (d *Daemon) broadcastStateAsync(urgent bool, reason string, dedup bool) {
+	if d.isStopped() || d.Events.ClientCount() == 0 {
+		return
+	}
+	snap := d.StateSnapshot(false)
+	d.Events.BroadcastStateUpdated(snap, urgent, reason, dedup)
+}
+
+func (d *Daemon) broadcastQueueUpdated(extra map[string]any) {
+	qSnap, _ := d.Queue.LoadQueue()
+	nSnap, _ := d.Queue.LoadNotices()
+	payload := map[string]any{
+		"queue":     slimQueuePayload(qSnap, false),
+		"notices":   slimNoticesPayload(nSnap, false),
+		"decisions": buildDecisions(qSnap),
+		"todos":     buildTodos(nSnap),
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	d.Events.Broadcast("queue.updated", payload, "")
+}
+
+// ---------- State & Server Info Builders ----------
+
+// ServerInfo builds the GET /api/server/info payload (uptime_sec is strictly int).
+func (d *Daemon) ServerInfo() map[string]any {
+	cfg := config.Load(d.Home)
+	reg, _ := d.Registry.Read()
+	hostname, _ := os.Hostname()
+	serverID := hostname
+	if v, ok := cfg.Raw["server_id"].(string); ok && strings.TrimSpace(v) != "" {
+		serverID = strings.TrimSpace(v)
+	}
+	if serverID == "" {
+		serverID = "local"
+	}
+	uptime := int(time.Since(d.StartedAt).Seconds())
+	if uptime < 0 {
+		uptime = 0
+	}
+	return map[string]any{
+		"server_id":    serverID,
+		"hostname":     hostname,
+		"platform":     runtime.GOOS,
+		"version":      DaemonAPIVersion,
+		"tmux_version": d.detectTmuxVersion(),
+		"session_name": cfg.TmuxSession,
+		"home":         d.Home,
+		"daemon_url":   d.URL(),
+		"capabilities": append([]string(nil), DaemonCapabilities...),
+		"remote_hosts": collectRemoteHosts(reg),
+		"uptime_sec":   uptime,
+	}
+}
+
+func collectRemoteHosts(reg *registry.Registry) []map[string]any {
+	if reg == nil {
+		return []map[string]any{}
+	}
+	byHost := map[string]map[string]any{}
+	for name, w := range reg.Workers {
+		h := w.String("host")
+		if h == "" {
+			continue
+		}
+		entry, ok := byHost[h]
+		if !ok {
+			alias := w.String("host_alias")
+			if alias == "" {
+				alias = h
+			}
+			entry = map[string]any{
+				"host":    h,
+				"alias":   alias,
+				"workers": []string{},
+			}
+			byHost[h] = entry
+		}
+		entry["workers"] = append(entry["workers"].([]string), name)
+	}
+	keys := make([]string, 0, len(byHost))
+	for k := range byHost {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		sort.Strings(byHost[k]["workers"].([]string))
+		out = append(out, byHost[k])
+	}
+	return out
+}
+
+func slimQueuePayload(q queue.QueueSnapshot, full bool) map[string]any {
+	doneTotal := len(q.Done)
+	done := q.Done
+	if !full && len(done) > stateDoneLimit {
+		done = done[:stateDoneLimit]
+	}
+	return map[string]any{
+		"todo":       nonNilQueueItems(q.Todo),
+		"doing":      nonNilQueueItems(q.Doing),
+		"later":      nonNilQueueItems(q.Later),
+		"ideas":      nonNilQueueItems(q.Ideas),
+		"done":       nonNilQueueItems(done),
+		"done_total": doneTotal,
+	}
+}
+
+func nonNilQueueItems(in []queue.QueueItem) []queue.QueueItem {
+	if in == nil {
+		return []queue.QueueItem{}
+	}
+	return in
+}
+
+func slimNoticesPayload(n queue.NoticeSnapshot, full bool) map[string]any {
+	doneTotal := len(n.Done)
+	done := n.Done
+	if !full && len(done) > stateDoneLimit {
+		done = done[:stateDoneLimit]
+	}
+	open := n.Open
+	if open == nil {
+		open = []queue.NoticeItem{}
+	}
+	if done == nil {
+		done = []queue.NoticeItem{}
+	}
+	return map[string]any{
+		"open":       open,
+		"done":       done,
+		"done_total": doneTotal,
+	}
+}
+
+func buildDecisions(q queue.QueueSnapshot) []map[string]any {
+	out := []map[string]any{}
+	add := func(sec string, items []queue.QueueItem) {
+		for _, it := range items {
+			id := ""
+			if it.Num != nil {
+				id = fmt.Sprintf("q-%d", *it.Num)
+			}
+			out = append(out, map[string]any{
+				"id":       id,
+				"num":      it.Num,
+				"number":   it.Num,
+				"section":  sec,
+				"worker":   it.Worker,
+				"text":     it.Text,
+				"priority": it.Priority,
+				"asked_at": it.AskedAt,
+				"status":   "open",
+			})
+		}
+	}
+	add("doing", q.Doing)
+	add("todo", q.Todo)
+	return out
+}
+
+func buildTodos(n queue.NoticeSnapshot) []map[string]any {
+	out := make([]map[string]any, 0, len(n.Open))
+	for _, it := range n.Open {
+		out = append(out, map[string]any{
+			"num":    it.Num,
+			"number": it.Num,
+			"worker": it.Worker,
+			"text":   it.Text,
+			"status": "open",
+		})
+	}
+	return out
+}
+
+func (d *Daemon) listWorkers(reg *registry.Registry) []map[string]any {
+	if reg == nil {
+		reg, _ = d.Registry.Read()
+	}
+	if reg == nil {
+		return []map[string]any{}
+	}
+	names := make([]string, 0, len(reg.Workers))
+	for n := range reg.Workers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		w := reg.Workers[n]
+		m := map[string]any{"name": n}
+		for k, v := range w {
+			m[k] = v
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[string]any {
+	out := []map[string]any{
+		{
+			"id":     "secretary",
+			"name":   "secretary",
+			"role":   "secretary",
+			"engine": cfg.SecretaryAgent,
+			"status": "IDLE",
+		},
+	}
+	if reg != nil {
+		names := make([]string, 0, len(reg.Workers))
+		for n := range reg.Workers {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			w := reg.Workers[n]
+			eng := w.String("agent")
+			if eng == "" {
+				eng = "claude"
+			}
+			item := map[string]any{
+				"id":           n,
+				"name":         n,
+				"role":         "worker",
+				"engine":       eng,
+				"model":        w.String("model"),
+				"dir":          w.String("dir"),
+				"task":         w.String("task"),
+				"status":       w.String("status"),
+				"mode":         w.String("mode"),
+				"window":       w.String("window"),
+				"host":         w.String("host"),
+				"host_alias":   w.String("host_alias"),
+				"last_summary": w.String("last_summary"),
+			}
+			if smp, ok := d.Providers.Usage.(SessionMetricsProvider); ok {
+				sid := w.String("session_id")
+				if sid == "" {
+					sid = w.String("session")
+				}
+				if m := smp.SessionMetrics(d.Home, eng, sid, w.String("model"), w.String("transcript_path")); m != nil {
+					item["metrics"] = m
+				}
+			}
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// StateSnapshot builds the unified GET /api/state payload matching daemon-http-ws-v1 §2.1.
+func (d *Daemon) StateSnapshot(full bool) map[string]any {
+	_, _ = d.UMB.SyncFromLegacyEvents(d.Home, "secretary")
+	srv := d.ServerInfo()
+	qSnap, _ := d.Queue.LoadQueue()
+	nSnap, _ := d.Queue.LoadNotices()
+	rems, _ := d.Lifecycle.Reminders().ListOpen()
+	if rems == nil {
+		rems = []lifecycle.Reminder{}
+	}
+	cfg := config.Load(d.Home)
+	reg, _ := d.Registry.Read()
+	cost := d.Providers.Usage.CostAndQuota(d.Home, cfg.Raw, reg)
+	evLimit := stateRecentEventsLimit
+	if full {
+		evLimit = 40
+	}
+	rawEvs, _ := d.UMB.ListEvents("", nil, 0, evLimit)
+	recentEvs := make([]map[string]any, 0, len(rawEvs))
+	for _, ev := range rawEvs {
+		txt := ev.Text
+		if !full && len([]rune(txt)) > stateEventTextLimit {
+			txt = string([]rune(txt)[:stateEventTextLimit])
+		}
+		recentEvs = append(recentEvs, map[string]any{
+			"id":         ev.ID,
+			"at":         ev.At,
+			"kind":       ev.Kind,
+			"status":     ev.Status,
+			"from":       ev.From,
+			"to":         ev.To,
+			"subtype":    ev.Subtype,
+			"priority":   ev.Priority,
+			"summary":    ev.Summary,
+			"text":       txt,
+			"created_at": ev.CreatedAt,
+		})
+	}
+
+	return map[string]any{
+		"server":       srv,
+		"sessions":     d.listSessions(cfg, reg),
+		"queue":        slimQueuePayload(qSnap, full),
+		"notices":      slimNoticesPayload(nSnap, full),
+		"decisions":    buildDecisions(qSnap),
+		"todos":        buildTodos(nSnap),
+		"reminders":    rems,
+		"cost":         cost,
+		"cost_today":   cost,
+		"remote_hosts": srv["remote_hosts"],
+		"updated_at":   time.Now().UTC().Format(time.RFC3339),
+		"daemon": map[string]any{
+			"host":       d.Host,
+			"port":       d.Port,
+			"url":        d.URL(),
+			"pid":        os.Getpid(),
+			"started_at": d.StartedAt.Format(time.RFC3339),
+			"home":       d.Home,
+		},
+		"workers":      d.listWorkers(reg),
+		"pty_sessions": d.PTYHost.ListSessions(),
+		"focused_id":   d.PTYHost.FocusedID(),
+		"secretary": map[string]any{
+			"runtime":           "external",
+			"provider":          "",
+			"model":             "",
+			"busy":              false,
+			"messages":          []any{},
+			"pending_decisions": []any{},
+		},
+		"recent_events": recentEvs,
+	}
+}
+
+func (d *Daemon) resolveTmuxCCBridge(sessionRef string) (*tmuxcc.Client, string, string, bool) {
+	d.tmuxMu.RLock()
+	bridge := d.tmuxBridge
+	d.tmuxMu.RUnlock()
+	if bridge == nil || !bridge.Connected() {
+		return nil, "", "", false
+	}
+	if strings.HasPrefix(sessionRef, "%") {
+		return bridge, sessionRef, "", true
+	}
+	// Resolve worker window / pane from registry or tmuxcc control command (zero subprocess forks!).
+	var targetWin string
+	if w, err := d.Registry.Lookup(sessionRef, true); err == nil && w != nil {
+		targetWin = w.String("window")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if targetWin != "" {
+		out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -t %s -F %s", tmuxcc.TmuxQuote(targetWin), tmuxcc.TmuxQuote("#{pane_id}|#{window_id}")))
+		if err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				parts := strings.Split(strings.TrimSpace(line), "|")
+				if len(parts) >= 2 && strings.HasPrefix(parts[0], "%") {
+					return bridge, parts[0], parts[1], true
+				}
+			}
+		}
+	}
+	// Match by window name or @curia-worker option over the persistent control stream.
+	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{window_name}|#{@curia-worker}")))
+	if err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			parts := strings.Split(strings.TrimSpace(line), "|")
+			if len(parts) < 4 {
+				continue
+			}
+			if parts[3] == sessionRef || parts[2] == sessionRef || (sessionRef == "secretary" && (parts[2] == "secretary" || parts[3] == "secretary")) {
+				return bridge, parts[0], parts[1], true
+			}
+		}
+	}
+	return nil, "", "", false
+}

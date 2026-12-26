@@ -1,0 +1,264 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "memory_engine",
+  "suite": "index_and_search_ranking",
+  "description": "Frontmatter parsing, bilingual tokenization, GEMINI.md exclusion, INDEX.md/MEMORY.md precedence, and weighted BM25+ with 1-hop graph diffusion.",
+  "cases": [
+    {
+      "id": "parse_frontmatter_lists_and_folded_scalar",
+      "op": "parse_frontmatter",
+      "input": {
+        "text": "---\nname: \"demo_rule\"\ntype: feedback\ntags: [alpha, beta]\nrelated:\n  - arch_index\n  - proj_curia\ndescription: >\n  multiline\n  summary\n---\nBody text here.\n"
+      },
+      "expected": {
+        "frontmatter": {
+          "name": "demo_rule",
+          "type": "feedback",
+          "tags": [
+            "alpha",
+            "beta"
+          ],
+          "related": [
+            "arch_index",
+            "proj_curia"
+          ],
+          "description": "multiline summary"
+        },
+        "body": "Body text here."
+      }
+    },
+    {
+      "id": "tokenize_bilingual_cjk_and_camelcase",
+      "op": "tokenize_bilingual",
+      "input": {
+        "text": "AgentLodge 前缀缓存 retrying workers"
+      },
+      "expected": [
+        "agentlodge",
+        "agent",
+        "lodge",
+        "retry",
+        "worker",
+        "前",
+        "缀",
+        "缓",
+        "存",
+        "前缀",
+        "缀缓",
+        "缓存"
+      ]
+    },
+    {
+      "id": "sanitize_slug_rejects_gemini",
+      "op": "sanitize_slug",
+      "input": {
+        "slug": "GEMINI.md"
+      },
+      "expected": {
+        "ok": false,
+        "error_type": "ValueError"
+      }
+    },
+    {
+      "id": "sanitize_slug_rejects_traversal",
+      "op": "sanitize_slug",
+      "input": {
+        "slug": "../secret"
+      },
+      "expected": {
+        "ok": false,
+        "error_type": "ValueError"
+      }
+    },
+    {
+      "id": "index_precedence_gemini_exclusion_and_bilingual_search_ranking",
+      "op": "memory_scenario",
+      "input": {
+        "files": [
+          {
+            "path": "GEMINI.md",
+            "mtime": 1766397600,
+            "content": "SECRET_SENTINEL_NEVER_READ"
+          },
+          {
+            "path": "memory/GEMINI.md",
+            "mtime": 1766397600,
+            "content": "SECRET_SENTINEL_NEVER_READ_MEM"
+          },
+          {
+            "path": "memory/MEMORY.md",
+            "mtime": 1766397600,
+            "content": "# Legacy Index\n\n- [Old Title](feedback_prefix_cache.md) — Legacy desc\n- [Legacy Ref](ref_cache_notes.md) — From MEMORY.md\n"
+          },
+          {
+            "path": "memory/INDEX.md",
+            "mtime": 1766397610,
+            "content": "# Memory Index\n\n- [Gemini](GEMINI.md) — must be ignored\n- [保护前缀缓存](feedback_prefix_cache.md) — 严禁中途修改 GEMINI 文件\n"
+          },
+          {
+            "path": "memory/feedback_prefix_cache.md",
+            "mtime": 1766397620,
+            "content": "---\nname: feedback_prefix_cache\ntitle: 保护前缀缓存\ndescription: 严禁中途修改 GEMINI 文件，避免破坏前缀缓存\ntype: feedback\ntags: [cache, agy, memory]\nscope: global\n---\n\n为了维持高速响应，绝对不要修改系统前缀缓存文件。关联策略见 [[arch_memory_index]]。\n"
+          },
+          {
+            "path": "memory/ref_cache_notes.md",
+            "mtime": 1766397615,
+            "content": "---\nname: ref_cache_notes\ntitle: 缓存杂记\ndescription: 普通参考记录\ntype: reference\ntags: [notes]\n---\n\n这是一篇提到前缀缓存背景知识的普通参考文章。\n"
+          },
+          {
+            "path": "memory/arch_memory_index.md",
+            "mtime": 1766397612,
+            "content": "---\nname: arch_memory_index\ntitle: 记忆索引架构\ndescription: 按需读取单行目录结构\ntype: architecture\ntags: [index, design]\n---\n\n索引文件按类别组织，所有条目一行一条。\n"
+          }
+        ],
+        "actions": [
+          {
+            "action": "search",
+            "params": {
+              "query": "SECRET_SENTINEL"
+            }
+          },
+          {
+            "action": "search",
+            "params": {
+              "query": "前缀缓存",
+              "limit": 5
+            }
+          },
+          {
+            "action": "search",
+            "params": {
+              "query": "nonexistent_term_xyz",
+              "project": "curia"
+            }
+          },
+          {
+            "action": "query_catalog"
+          }
+        ]
+      },
+      "expected": [
+        [],
+        [
+          {
+            "name": "feedback_prefix_cache",
+            "file": "feedback_prefix_cache.md",
+            "title": "保护前缀缓存",
+            "description": "严禁中途修改 GEMINI 文件，避免破坏前缀缓存",
+            "type": "feedback",
+            "tags": [
+              "cache",
+              "agy",
+              "memory"
+            ],
+            "related": [
+              "arch_memory_index"
+            ],
+            "updated_at": "2025-12-22T10:00:20Z",
+            "score": 25.7735,
+            "excerpt": "为了维持高速响应，绝对不要修改系统前缀缓存文件。关联策略见 [[arch_memory_index]]。"
+          },
+          {
+            "name": "ref_cache_notes",
+            "file": "ref_cache_notes.md",
+            "title": "缓存杂记",
+            "description": "普通参考记录",
+            "type": "reference",
+            "tags": [
+              "notes"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:15Z",
+            "score": 7.7748,
+            "excerpt": "这是一篇提到前缀缓存背景知识的普通参考文章。"
+          },
+          {
+            "name": "arch_memory_index",
+            "file": "arch_memory_index.md",
+            "title": "记忆索引架构",
+            "description": "按需读取单行目录结构",
+            "type": "architecture",
+            "tags": [
+              "index",
+              "design"
+            ],
+            "related": [
+              "feedback_prefix_cache"
+            ],
+            "updated_at": "2025-12-22T10:00:12Z",
+            "score": 6.4434,
+            "excerpt": "按需读取单行目录结构"
+          }
+        ],
+        [],
+        {
+          "items": [
+            {
+              "name": "feedback_prefix_cache",
+              "file": "feedback_prefix_cache.md",
+              "title": "保护前缀缓存",
+              "description": "严禁中途修改 GEMINI 文件，避免破坏前缀缓存",
+              "type": "feedback",
+              "tags": [
+                "cache",
+                "agy",
+                "memory"
+              ],
+              "related": [
+                "arch_memory_index"
+              ],
+              "updated_at": "2025-12-22T10:00:20Z",
+              "score": 0.0,
+              "excerpt": "严禁中途修改 GEMINI 文件，避免破坏前缀缓存"
+            },
+            {
+              "name": "ref_cache_notes",
+              "file": "ref_cache_notes.md",
+              "title": "缓存杂记",
+              "description": "普通参考记录",
+              "type": "reference",
+              "tags": [
+                "notes"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:15Z",
+              "score": 0.0,
+              "excerpt": "普通参考记录"
+            },
+            {
+              "name": "arch_memory_index",
+              "file": "arch_memory_index.md",
+              "title": "记忆索引架构",
+              "description": "按需读取单行目录结构",
+              "type": "architecture",
+              "tags": [
+                "index",
+                "design"
+              ],
+              "related": [
+                "feedback_prefix_cache"
+              ],
+              "updated_at": "2025-12-22T10:00:12Z",
+              "score": 0.0,
+              "excerpt": "按需读取单行目录结构"
+            }
+          ],
+          "health": {
+            "total": 3,
+            "indexed": 2,
+            "orphans": [
+              "arch_memory_index.md"
+            ],
+            "broken_links": [],
+            "duplicates": []
+          },
+          "categories": {
+            "architecture": 1,
+            "feedback": 1,
+            "reference": 1
+          }
+        }
+      ]
+    }
+  ]
+}

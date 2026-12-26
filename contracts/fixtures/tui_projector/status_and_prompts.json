@@ -1,0 +1,246 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "tui_projector",
+  "suite": "status_and_prompts",
+  "description": "Status bars, live engine states, ANSI SGR ghost-vs-draft detection, token extraction, and stall hash determinism.",
+  "cases": [
+    {
+      "id": "dim_runs_extended_sgr38_not_dim",
+      "op": "dim_runs",
+      "input": {
+        "line": "❯ \u001b[38;5;2mnormal-green\u001b[0m \u001b[2mghost suggestion\u001b[22m typed"
+      },
+      "expected": [
+        [
+          "❯ ",
+          false
+        ],
+        [
+          "normal-green",
+          false
+        ],
+        [
+          " ",
+          false
+        ],
+        [
+          "ghost suggestion",
+          true
+        ],
+        [
+          " typed",
+          false
+        ]
+      ]
+    },
+    {
+      "id": "extract_pane_tokens_agy_statusbar",
+      "op": "extract_pane_tokens",
+      "input": {
+        "active_lines": [
+          "⣯ Generating..."
+        ],
+        "footer_lines": [
+          "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓18.4k ⛁677.3k │ $0.71"
+        ]
+      },
+      "expected": {
+        "counts": [
+          121600,
+          18400,
+          677300
+        ],
+        "label": "↑121.6k ↓18.4k ⛁677.3k"
+      }
+    },
+    {
+      "id": "claude_thinking_with_dim_placeholder",
+      "op": "project",
+      "input": {
+        "engine": "claude",
+        "screen": "● Read(core/queue_store.py)\n  ⎿  Read 210 lines\n✻ Cerebrating… (4m 12s · ↓ 18.4k tokens)\n  └ Tip: Use /compact to free context\n────────────────────────────────────────\n❯ \u001b[2mTry \"run the unit tests\"\u001b[0m\n────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+      },
+      "expected": {
+        "status": "thinking",
+        "spinner_text": "✻ Cerebrating… (4m 12s · ↓ 18.4k tokens)",
+        "active_tool": "",
+        "stream_tokens": "18.4k",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "claude_tool_running_bash_enriched",
+      "op": "project",
+      "input": {
+        "engine": "claude",
+        "screen": "● Bash(python3 -m unittest discover -s tests)\n  ⎿  Running… (2m 10s)\n  ctrl+b to run in background\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  esc to interrupt\n"
+      },
+      "expected": {
+        "status": "tool_running",
+        "spinner_text": "Bash(python3 -m unittest discover -s tests)",
+        "active_tool": "Bash(python3 -m unittest discover -s tests)",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "claude_idle_partial_dim_autocomplete_and_truecolor_draft",
+      "op": "project",
+      "input": {
+        "engine": "claude",
+        "screen": "● Ready.\n────────────────────────────────────────\n\u001b[90m❯ \u001b[38;2;255;255;255mfix bug \u001b[38;2;136;136;136min auth.py\u001b[0m\n────────────────────────────────────────\n"
+      },
+      "expected": {
+        "status": "idle",
+        "spinner_text": "",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": true,
+        "user_draft_text": "fix bug",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "claude_idle_colon_sgr_gray_ghost_ignored",
+      "op": "project",
+      "input": {
+        "engine": "claude",
+        "screen": "● Ready.\n────────────────────────────────────────\n❯ \u001b[38:5:244mcolon 256 gray placeholder\u001b[0m\n────────────────────────────────────────\n"
+      },
+      "expected": {
+        "status": "idle",
+        "spinner_text": "",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "claude_api_retry_429",
+      "op": "project",
+      "input": {
+        "engine": "claude",
+        "screen": "● Edit(core/tmux_control.py)\n  ⎿  Updated 12 lines\n✻ API Error: 429 rate_limit_error · retrying… · attempt 3/10 (in 14s)\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  esc to interrupt\n"
+      },
+      "expected": {
+        "status": "api_retry",
+        "spinner_text": "✻ API Error: 429 rate_limit_error · retrying… · attempt 3/10 (in 14s)",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "agy_thinking_2line_statusbar",
+      "op": "project",
+      "input": {
+        "engine": "agy",
+        "screen": "● Read(src/app.py)\n└ 180 lines\n⣯  Generating...\n└ Tip: You can switch conversations with /resume.\n────────────────────────────────────────\n> \u001b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\u001b[0m\n────────────────────────────────────────\nauto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h │ ↑121.6k ↓18.4k ⛁677.3k │ $0.71\n"
+      },
+      "expected": {
+        "status": "thinking",
+        "spinner_text": "⣯  Generating...",
+        "active_tool": "",
+        "stream_tokens": "18.4k",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "agy_bg_watch_strip_is_idle",
+      "op": "project",
+      "input": {
+        "engine": "agy",
+        "screen": "● Finished all checks.\n────────────────────────────────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────────────────────────────────\n  ● [22:56:16] curia watch running\n────────────────────────────────────────\n? for shortcuts\n"
+      },
+      "expected": {
+        "status": "idle",
+        "spinner_text": "",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "agy_interrupted",
+      "op": "project",
+      "input": {
+        "engine": "agy",
+        "screen": "● Working on tests\nInterrupted · What should Antigravity CLI do instead?\n────────────────────────────────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────────────────────────────────\n? for shortcuts\n"
+      },
+      "expected": {
+        "status": "interrupted",
+        "spinner_text": "",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "codex_working_with_dim_prompt",
+      "op": "project",
+      "input": {
+        "engine": "codex",
+        "screen": "• Working (1m 20s • esc to interrupt)\n› \u001b[2mAsk Codex to do anything\u001b[0m\n  gpt-6.1-sol default · ~/proj\n"
+      },
+      "expected": {
+        "status": "thinking",
+        "spinner_text": "• Working (1m 20s • esc to interrupt)",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "cursor_api_retry_524",
+      "op": "project",
+      "input": {
+        "engine": "cursor",
+        "screen": "  Read src/app.ts\n  API Error: 524 A Timeout Occurred · retrying in 12s (attempt 2/5)\n  → \u001b[2mAdd a follow-up\u001b[0m                                  ctrl+c to stop\n  Gemini 4 Neon 1M High · MAX · 42.0%\n"
+      },
+      "expected": {
+        "status": "api_retry",
+        "spinner_text": "API Error: 524 A Timeout Occurred · retrying in 12s (attempt 2/5)",
+        "active_tool": "",
+        "stream_tokens": "",
+        "has_user_draft": false,
+        "user_draft_text": "",
+        "prompt_dialog": null
+      }
+    },
+    {
+      "id": "analyze_stall_screen_deterministic_hash",
+      "op": "analyze_stall_screen",
+      "input": {
+        "screen": "● Bash(go test ./...)\n✻ Cerebrating… (4m 12s · ↓ 18.4k tokens)\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n"
+      },
+      "expected": {
+        "body_hash": "0734a1cb96ee9659b4616aecaf062dff",
+        "pane_tokens": [
+          18400
+        ],
+        "pane_tokens_label": "↓ 18.4k tokens",
+        "retry_line": "",
+        "screen_tool": "",
+        "llm_spinner": true,
+        "peek_tail": "● Bash(go test ./...)\n✻ Cerebrating… (4m 12s · ↓ 18.4k tokens)",
+        "has_user_draft": false
+      }
+    }
+  ]
+}

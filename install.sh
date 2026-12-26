@@ -1,0 +1,78 @@
+#!/bin/sh
+# Build (unless --no-build) and install the single static Go `curia` binary into ~/.local/bin.
+# Zero Python runtime dependencies; hooks are passed per session via --settings / agent hook files.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+BIN_DIR="${CURIA_INSTALL_DIR:-$HOME/.local/bin}"
+DIST_DIR="${DIST_DIR:-$here/dist-go}"
+BUILD=1
+WITH_UI=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --no-build) BUILD=0 ;;
+    --with-ui)  WITH_UI=1 ;;
+    -h|--help)
+      echo "Usage: ./install.sh [--with-ui] [--no-build]"
+      echo "  --with-ui   embed built desktop/dist Workbench Web UI into the Go binary"
+      echo "  --no-build  skip 'go build' and install existing \$DIST_DIR/curia"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$BUILD" -eq 1 ]; then
+  if ! command -v go >/dev/null 2>&1; then
+    echo "ERROR: Go toolchain ('go') is required to build curia from source." >&2
+    exit 1
+  fi
+  if ! command -v make >/dev/null 2>&1; then
+    echo "ERROR: 'make' is required to build curia from source (install make or pass --no-build with a prebuilt binary)." >&2
+    exit 1
+  fi
+  if [ "$WITH_UI" -eq 1 ]; then
+    make -C "$here" build-go-ui DIST_DIR="$DIST_DIR"
+  else
+    make -C "$here" build-go DIST_DIR="$DIST_DIR"
+  fi
+fi
+
+if [ ! -x "$DIST_DIR/curia" ]; then
+  echo "ERROR: built binary not found at $DIST_DIR/curia" >&2
+  exit 1
+fi
+
+mkdir -p "$BIN_DIR"
+install -m 0755 "$DIST_DIR/curia" "$BIN_DIR/curia"
+ln -sf curia "$BIN_DIR/curia-agy-statusline"
+
+# Safely clean up retired legacy symlinks ONLY if they still point into this repo's removed bin/
+# directory or are dangling symlinks (never touch standalone binaries/plugins installed by the user).
+remove_legacy_link() {
+  target="$BIN_DIR/$1"
+  [ -L "$target" ] || return 0
+  link_dest=$(readlink "$target" 2>/dev/null || true)
+  case "$link_dest" in
+    "$here/bin/"*) rm -f "$target" ;;
+    *)
+      if [ ! -e "$target" ]; then
+        rm -f "$target"
+      fi
+      ;;
+  esac
+}
+for legacy in cmux aidecamp claude-ark-deepseek claude-ferry ttadk-pool; do
+  remove_legacy_link "$legacy"
+done
+
+echo "installed $BIN_DIR/curia"
+echo "linked    $BIN_DIR/curia-agy-statusline -> curia"
+case ":${PATH:-}:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo "note: add $BIN_DIR to your PATH (e.g. export PATH=\"$BIN_DIR:\$PATH\")" ;;
+esac

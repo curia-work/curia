@@ -1,0 +1,395 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "memory_engine",
+  "suite": "aliases_and_project_brief",
+  "description": "Symmetric alias mapping (claudesec/agentsec <-> curia), worktree suffix stripping, unrelated project exclusion, and project brief slot reservation.",
+  "cases": [
+    {
+      "id": "claudesec_agentsec_curia_alias_mapping_and_worktree_brief",
+      "op": "memory_scenario",
+      "input": {
+        "files": [
+          {
+            "path": "memory/feedback_global_rule.md",
+            "mtime": 1766397630,
+            "content": "---\nname: feedback_global_rule\ntitle: 全局硬规则\ndescription: 绝不用 git stash 搬改动\ntype: feedback\ntags: [git, rule]\nscope: global\n---\n\n所有 worktree 共用 stash，严禁使用 git stash。\n"
+          },
+          {
+            "path": "memory/proj_curia_arch.md",
+            "mtime": 1766397625,
+            "content": "---\nname: proj_curia_arch\ntitle: Curia Go 重构架构\ndescription: Curia 单二进制架构约定\ntype: project\ntags: [curia, go, daemon]\nscope: curia\n---\n\nCuria 使用 UDS 控制面与主机级 SSH 多路复用。\n"
+          },
+          {
+            "path": "memory/proj_legacy_agentsec.md",
+            "mtime": 1766397620,
+            "content": "---\nname: proj_legacy_agentsec\ntitle: Agentsec 历史约定\ndescription: 历史 agentsec 仓库目录规范\ntype: project\ntags: [agentsec, conventions]\nscope: agentsec\n---\n\n历史命名 agentsec 现已迁入 curia。\n"
+          },
+          {
+            "path": "memory/proj_legacy_claudesec.md",
+            "mtime": 1766397618,
+            "content": "---\nname: proj_legacy_claudesec\ntitle: Claudesec 早期笔记\ndescription: 早期 claudesec 队列约定\ntype: project\ntags: [claudesec, queue]\nscope: claudesec\n---\n\n队列编号跨文件共享。\n"
+          },
+          {
+            "path": "memory/proj_xixitv_unrelated.md",
+            "mtime": 1766397640,
+            "content": "---\nname: proj_xixitv_unrelated\ntitle: XixiTV 播放端\ndescription: 独立的流媒体播放项目\ntype: project\ntags: [xixitv, video]\nscope: xixitv\n---\n\n视频流缓存配置。\n"
+          }
+        ],
+        "actions": [
+          {
+            "action": "search",
+            "params": {
+              "query": "",
+              "project": "claudesec",
+              "limit": 10
+            }
+          },
+          {
+            "action": "search",
+            "params": {
+              "query": "",
+              "project": "agentsec",
+              "limit": 10
+            }
+          },
+          {
+            "action": "search",
+            "params": {
+              "query": "",
+              "project": "curia",
+              "limit": 10
+            }
+          },
+          {
+            "action": "build_project_brief",
+            "params": {
+              "project_dir": "/home/dev/github/claudesec-wt-mem-insights",
+              "prompt": "daemon UDS 队列",
+              "top_k": 4
+            }
+          },
+          {
+            "action": "build_project_brief",
+            "params": {
+              "project_dir": "/home/dev/github/agentsec.worktree-phase0",
+              "prompt": "curia 架构",
+              "top_k": 4
+            }
+          }
+        ]
+      },
+      "expected": [
+        [
+          {
+            "name": "proj_curia_arch",
+            "file": "proj_curia_arch.md",
+            "title": "Curia Go 重构架构",
+            "description": "Curia 单二进制架构约定",
+            "type": "project",
+            "tags": [
+              "curia",
+              "go",
+              "daemon"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:25Z",
+            "score": 3.0,
+            "excerpt": "Curia 单二进制架构约定"
+          },
+          {
+            "name": "proj_legacy_agentsec",
+            "file": "proj_legacy_agentsec.md",
+            "title": "Agentsec 历史约定",
+            "description": "历史 agentsec 仓库目录规范",
+            "type": "project",
+            "tags": [
+              "agentsec",
+              "conventions"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:20Z",
+            "score": 3.0,
+            "excerpt": "历史 agentsec 仓库目录规范"
+          },
+          {
+            "name": "proj_legacy_claudesec",
+            "file": "proj_legacy_claudesec.md",
+            "title": "Claudesec 早期笔记",
+            "description": "早期 claudesec 队列约定",
+            "type": "project",
+            "tags": [
+              "claudesec",
+              "queue"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:18Z",
+            "score": 3.0,
+            "excerpt": "早期 claudesec 队列约定"
+          }
+        ],
+        [
+          {
+            "name": "proj_curia_arch",
+            "file": "proj_curia_arch.md",
+            "title": "Curia Go 重构架构",
+            "description": "Curia 单二进制架构约定",
+            "type": "project",
+            "tags": [
+              "curia",
+              "go",
+              "daemon"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:25Z",
+            "score": 3.0,
+            "excerpt": "Curia 单二进制架构约定"
+          },
+          {
+            "name": "proj_legacy_agentsec",
+            "file": "proj_legacy_agentsec.md",
+            "title": "Agentsec 历史约定",
+            "description": "历史 agentsec 仓库目录规范",
+            "type": "project",
+            "tags": [
+              "agentsec",
+              "conventions"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:20Z",
+            "score": 3.0,
+            "excerpt": "历史 agentsec 仓库目录规范"
+          },
+          {
+            "name": "proj_legacy_claudesec",
+            "file": "proj_legacy_claudesec.md",
+            "title": "Claudesec 早期笔记",
+            "description": "早期 claudesec 队列约定",
+            "type": "project",
+            "tags": [
+              "claudesec",
+              "queue"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:18Z",
+            "score": 3.0,
+            "excerpt": "早期 claudesec 队列约定"
+          }
+        ],
+        [
+          {
+            "name": "proj_curia_arch",
+            "file": "proj_curia_arch.md",
+            "title": "Curia Go 重构架构",
+            "description": "Curia 单二进制架构约定",
+            "type": "project",
+            "tags": [
+              "curia",
+              "go",
+              "daemon"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:25Z",
+            "score": 3.0,
+            "excerpt": "Curia 单二进制架构约定"
+          },
+          {
+            "name": "proj_legacy_agentsec",
+            "file": "proj_legacy_agentsec.md",
+            "title": "Agentsec 历史约定",
+            "description": "历史 agentsec 仓库目录规范",
+            "type": "project",
+            "tags": [
+              "agentsec",
+              "conventions"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:20Z",
+            "score": 3.0,
+            "excerpt": "历史 agentsec 仓库目录规范"
+          },
+          {
+            "name": "proj_legacy_claudesec",
+            "file": "proj_legacy_claudesec.md",
+            "title": "Claudesec 早期笔记",
+            "description": "早期 claudesec 队列约定",
+            "type": "project",
+            "tags": [
+              "claudesec",
+              "queue"
+            ],
+            "related": [],
+            "updated_at": "2025-12-22T10:00:18Z",
+            "score": 3.0,
+            "excerpt": "早期 claudesec 队列约定"
+          }
+        ],
+        {
+          "project_dir": "/home/dev/github/claudesec-wt-mem-insights",
+          "items": [
+            {
+              "name": "feedback_global_rule",
+              "file": "feedback_global_rule.md",
+              "title": "全局硬规则",
+              "description": "绝不用 git stash 搬改动",
+              "type": "feedback",
+              "tags": [
+                "git",
+                "rule"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:30Z",
+              "score": 2.8,
+              "excerpt": "绝不用 git stash 搬改动",
+              "scope": [
+                "global"
+              ],
+              "reason": "global_rule"
+            },
+            {
+              "name": "proj_legacy_claudesec",
+              "file": "proj_legacy_claudesec.md",
+              "title": "Claudesec 早期笔记",
+              "description": "早期 claudesec 队列约定",
+              "type": "project",
+              "tags": [
+                "claudesec",
+                "queue"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:18Z",
+              "score": 28.1197,
+              "excerpt": "队列编号跨文件共享。",
+              "scope": [
+                "claudesec"
+              ],
+              "reason": "project_match"
+            },
+            {
+              "name": "proj_curia_arch",
+              "file": "proj_curia_arch.md",
+              "title": "Curia Go 重构架构",
+              "description": "Curia 单二进制架构约定",
+              "type": "project",
+              "tags": [
+                "curia",
+                "go",
+                "daemon"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:25Z",
+              "score": 14.5965,
+              "excerpt": "Curia 使用 UDS 控制面与主机级 SSH 多路复用。",
+              "scope": [
+                "curia"
+              ],
+              "reason": "project_match"
+            },
+            {
+              "name": "proj_legacy_agentsec",
+              "file": "proj_legacy_agentsec.md",
+              "title": "Agentsec 历史约定",
+              "description": "历史 agentsec 仓库目录规范",
+              "type": "project",
+              "tags": [
+                "agentsec",
+                "conventions"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:20Z",
+              "score": 6.0,
+              "excerpt": "历史 agentsec 仓库目录规范",
+              "scope": [
+                "agentsec"
+              ],
+              "reason": "project_match"
+            }
+          ],
+          "markdown_brief": "## Memory Brief (claudesec)\n\n### Global Hard Rules\n- **[feedback] 全局硬规则** (`feedback_global_rule.md`): 绝不用 git stash 搬改动\n\n### Project & Task Context\n- **[project] Claudesec 早期笔记** (`proj_legacy_claudesec.md`): 早期 claudesec 队列约定\n- **[project] Curia Go 重构架构** (`proj_curia_arch.md`): Curia 单二进制架构约定\n- **[project] Agentsec 历史约定** (`proj_legacy_agentsec.md`): 历史 agentsec 仓库目录规范"
+        },
+        {
+          "project_dir": "/home/dev/github/agentsec.worktree-phase0",
+          "items": [
+            {
+              "name": "feedback_global_rule",
+              "file": "feedback_global_rule.md",
+              "title": "全局硬规则",
+              "description": "绝不用 git stash 搬改动",
+              "type": "feedback",
+              "tags": [
+                "git",
+                "rule"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:30Z",
+              "score": 2.8,
+              "excerpt": "绝不用 git stash 搬改动",
+              "scope": [
+                "global"
+              ],
+              "reason": "global_rule"
+            },
+            {
+              "name": "proj_curia_arch",
+              "file": "proj_curia_arch.md",
+              "title": "Curia Go 重构架构",
+              "description": "Curia 单二进制架构约定",
+              "type": "project",
+              "tags": [
+                "curia",
+                "go",
+                "daemon"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:25Z",
+              "score": 42.6526,
+              "excerpt": "Curia 使用 UDS 控制面与主机级 SSH 多路复用。",
+              "scope": [
+                "curia"
+              ],
+              "reason": "project_match"
+            },
+            {
+              "name": "proj_legacy_agentsec",
+              "file": "proj_legacy_agentsec.md",
+              "title": "Agentsec 历史约定",
+              "description": "历史 agentsec 仓库目录规范",
+              "type": "project",
+              "tags": [
+                "agentsec",
+                "conventions"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:20Z",
+              "score": 9.8041,
+              "excerpt": "历史命名 agentsec 现已迁入 curia。",
+              "scope": [
+                "agentsec"
+              ],
+              "reason": "project_match"
+            },
+            {
+              "name": "proj_legacy_claudesec",
+              "file": "proj_legacy_claudesec.md",
+              "title": "Claudesec 早期笔记",
+              "description": "早期 claudesec 队列约定",
+              "type": "project",
+              "tags": [
+                "claudesec",
+                "queue"
+              ],
+              "related": [],
+              "updated_at": "2025-12-22T10:00:18Z",
+              "score": 6.0,
+              "excerpt": "早期 claudesec 队列约定",
+              "scope": [
+                "claudesec"
+              ],
+              "reason": "project_match"
+            }
+          ],
+          "markdown_brief": "## Memory Brief (agentsec)\n\n### Global Hard Rules\n- **[feedback] 全局硬规则** (`feedback_global_rule.md`): 绝不用 git stash 搬改动\n\n### Project & Task Context\n- **[project] Curia Go 重构架构** (`proj_curia_arch.md`): Curia 单二进制架构约定\n- **[project] Agentsec 历史约定** (`proj_legacy_agentsec.md`): 历史 agentsec 仓库目录规范\n- **[project] Claudesec 早期笔记** (`proj_legacy_claudesec.md`): 早期 claudesec 队列约定"
+        }
+      ]
+    }
+  ]
+}

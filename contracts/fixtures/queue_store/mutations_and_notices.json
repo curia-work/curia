@@ -1,0 +1,319 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "queue_store",
+  "suite": "mutations_and_notices",
+  "description": "Queue and notice add, move, update, decide, complete, deduplication, and cross-file error guard semantics.",
+  "cases": [
+    {
+      "id": "add_move_decide_and_notice_lifecycle",
+      "op": "queue_scenario",
+      "input": {
+        "language": "zh",
+        "files": {
+          "queue.md": "# 决策队列\n\n## 记录\n\n- #10 [idea-w] 以后可以加暗黑主题\n\n## 搁置\n\n- #20 [later-w] Telegram 机器人支持（低）\n\n## 待问（按优先级）\n\n- #104 [as-tmux-core] 是否启用 pause-after=5？（高）\n- #105 [x] 简短 worker 名 x 不应误判为复选框（中）\n- [unnumbered] 还没编号的问题\n\n## 待答\n\n- #83 [pricing] 2026-10-20 已问：余额不足怎么办？\n\n## 已处理\n\n- #104 [old-w] 2026-10-01 用户答：先不启用\n- #12@2026-10-15 [web] 用户答：选方案 B\n- #12@old [legacy] 旧格式无日期\n",
+          "notices.md": "# 待办事项\n\n## 待办\n\n- #52 [review] 去 review 窗口说 push\n- #54 装浏览器扩展\n\n## 已完成\n\n- #7 [old] 2026-10-02 重启服务\n- #7@2026-09-01 [older] 更早的同号待办\n"
+        },
+        "actions": [
+          {
+            "action": "add_queue_item",
+            "params": {
+              "text": "是否切 Go 路线？",
+              "worker": "arch",
+              "section": "todo",
+              "priority": "high",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "add_queue_item",
+            "params": {
+              "text": "[arch] 顺便记录想法",
+              "worker": "arch",
+              "section": "ideas",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "decide_item",
+            "params": {
+              "num": 105,
+              "answer": "",
+              "move_to": "doing",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "decide_item",
+            "params": {
+              "num": 105,
+              "answer": "下周再看",
+              "move_to": "backlog",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "decide_item",
+            "params": {
+              "num": 104,
+              "answer": "启用 pause-after=5",
+              "move_to": "done",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "decide_item",
+            "params": {
+              "num": 52,
+              "answer": "误判",
+              "move_to": "done",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "complete_notice",
+            "params": {
+              "num": 52,
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "decide_item",
+            "params": {
+              "num": 9999,
+              "answer": "x",
+              "move_to": "done",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "load_queue"
+          },
+          {
+            "action": "load_notices"
+          }
+        ]
+      },
+      "expected": [
+        {
+          "num": 106,
+          "archived_date": null,
+          "worker": "arch",
+          "text": "是否切 Go 路线？",
+          "priority": "high",
+          "asked_at": null,
+          "raw_line": "- #106 [arch] 是否切 Go 路线？（高）",
+          "section": "todo"
+        },
+        {
+          "num": 107,
+          "archived_date": null,
+          "worker": "arch",
+          "text": "顺便记录想法",
+          "priority": null,
+          "asked_at": null,
+          "raw_line": "- #107 [arch] 顺便记录想法",
+          "section": "ideas"
+        },
+        {
+          "num": 105,
+          "archived_date": null,
+          "worker": "x",
+          "text": "简短 worker 名 x 不应误判为复选框（中）",
+          "priority": null,
+          "asked_at": "2026-12-22",
+          "raw_line": "- #105 [x] 2026-12-22 已问：简短 worker 名 x 不应误判为复选框（中）",
+          "section": "doing",
+          "previous_section": "todo"
+        },
+        {
+          "num": 105,
+          "archived_date": null,
+          "worker": "x",
+          "text": "简短 worker 名 x 不应误判为复选框（中） 下周再看",
+          "priority": null,
+          "asked_at": null,
+          "raw_line": "- #105 [x] 简短 worker 名 x 不应误判为复选框（中） 下周再看",
+          "section": "later",
+          "previous_section": "doing"
+        },
+        {
+          "num": 104,
+          "archived_date": null,
+          "worker": "as-tmux-core",
+          "text": "2026-12-22 用户答：启用 pause-after=5",
+          "priority": null,
+          "asked_at": null,
+          "raw_line": "- #104 [as-tmux-core] 2026-12-22 用户答：启用 pause-after=5",
+          "section": "done",
+          "previous_section": "todo"
+        },
+        {
+          "error_type": "ValueError",
+          "error_message": "#52 is an open notice in <ROOT>/notices.md, not a queue decision; use complete_notice(52)"
+        },
+        {
+          "num": 52,
+          "archived_date": null,
+          "worker": "review",
+          "text": "去 review 窗口说 push",
+          "done_date": "2026-12-22",
+          "raw_line": "- #52 [review] 2026-12-22 去 review 窗口说 push",
+          "section": "done"
+        },
+        {
+          "error_type": "KeyError",
+          "error_message": "'queue item #9999 not found in <ROOT>/queue.md'"
+        },
+        {
+          "todo": [
+            {
+              "num": null,
+              "archived_date": null,
+              "worker": "unnumbered",
+              "text": "还没编号的问题",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- [unnumbered] 还没编号的问题"
+            },
+            {
+              "num": 106,
+              "archived_date": null,
+              "worker": "arch",
+              "text": "是否切 Go 路线？",
+              "priority": "high",
+              "asked_at": null,
+              "raw_line": "- #106 [arch] 是否切 Go 路线？（高）"
+            }
+          ],
+          "doing": [
+            {
+              "num": 83,
+              "archived_date": null,
+              "worker": "pricing",
+              "text": "余额不足怎么办？",
+              "priority": null,
+              "asked_at": "2026-10-20",
+              "raw_line": "- #83 [pricing] 2026-10-20 已问：余额不足怎么办？"
+            }
+          ],
+          "later": [
+            {
+              "num": 20,
+              "archived_date": null,
+              "worker": "later-w",
+              "text": "Telegram 机器人支持",
+              "priority": "low",
+              "asked_at": null,
+              "raw_line": "- #20 [later-w] Telegram 机器人支持（低）"
+            },
+            {
+              "num": 105,
+              "archived_date": null,
+              "worker": "x",
+              "text": "简短 worker 名 x 不应误判为复选框（中） 下周再看",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #105 [x] 简短 worker 名 x 不应误判为复选框（中） 下周再看"
+            }
+          ],
+          "ideas": [
+            {
+              "num": 10,
+              "archived_date": null,
+              "worker": "idea-w",
+              "text": "以后可以加暗黑主题",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #10 [idea-w] 以后可以加暗黑主题"
+            },
+            {
+              "num": 107,
+              "archived_date": null,
+              "worker": "arch",
+              "text": "顺便记录想法",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #107 [arch] 顺便记录想法"
+            }
+          ],
+          "done": [
+            {
+              "num": 104,
+              "archived_date": null,
+              "worker": "as-tmux-core",
+              "text": "2026-12-22 用户答：启用 pause-after=5",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #104 [as-tmux-core] 2026-12-22 用户答：启用 pause-after=5"
+            },
+            {
+              "num": 104,
+              "archived_date": "2026-10-01",
+              "worker": "old-w",
+              "text": "用户答：先不启用",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #104@2026-10-01 [old-w] 用户答：先不启用"
+            },
+            {
+              "num": 12,
+              "archived_date": "2026-10-15",
+              "worker": "web",
+              "text": "用户答：选方案 B",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #12@2026-10-15 [web] 用户答：选方案 B"
+            },
+            {
+              "num": 12,
+              "archived_date": "old",
+              "worker": "legacy",
+              "text": "旧格式无日期",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #12@old [legacy] 旧格式无日期"
+            }
+          ]
+        },
+        {
+          "open": [
+            {
+              "num": 54,
+              "archived_date": null,
+              "worker": null,
+              "text": "装浏览器扩展",
+              "done_date": null,
+              "raw_line": "- #54 装浏览器扩展"
+            }
+          ],
+          "done": [
+            {
+              "num": 52,
+              "archived_date": null,
+              "worker": "review",
+              "text": "去 review 窗口说 push",
+              "done_date": "2026-12-22",
+              "raw_line": "- #52 [review] 2026-12-22 去 review 窗口说 push"
+            },
+            {
+              "num": 7,
+              "archived_date": null,
+              "worker": "old",
+              "text": "重启服务",
+              "done_date": "2026-10-02",
+              "raw_line": "- #7 [old] 2026-10-02 重启服务"
+            },
+            {
+              "num": 7,
+              "archived_date": "2026-09-01",
+              "worker": "older",
+              "text": "更早的同号待办",
+              "done_date": null,
+              "raw_line": "- #7@2026-09-01 [older] 更早的同号待办"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

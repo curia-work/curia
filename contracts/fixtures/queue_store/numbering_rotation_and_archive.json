@@ -1,0 +1,254 @@
+{
+  "schema_version": "curia.golden.v1",
+  "module": "queue_store",
+  "suite": "numbering_rotation_and_archive",
+  "description": "Shared queue.last sequence, wrap-around rotation, cross-file @YYYY-MM-DD and @old retirement, overflow, and unbounded allocation.",
+  "cases": [
+    {
+      "id": "wrap_around_cross_file_retirement_and_overflow",
+      "op": "queue_scenario",
+      "input": {
+        "language": "zh",
+        "queue_max_number": 4,
+        "files": {
+          "queue.last": "4\n",
+          "queue-meta.json": "{\"3\": {\"added\": \"2026-10-11\"}}",
+          "queue.md": "# 决策队列\n\n## 记录\n\n- #1 [w1] 想法一\n\n## 搁置\n\n\n## 待问（按优先级）\n\n- #2 [w2] 待问二\n\n## 待答\n\n\n## 已处理\n\n- #3 [oldq] 2026-10-12 用户答：旧决策\n- #4 [oldq2] 用户答：无日期决策\n",
+          "notices.md": "# 待办事项\n\n## 待办\n\n- #4 [wn] 未完成待办占着 4 号\n\n## 已完成\n\n- #3 [oldn] 旧待办无日期\n"
+        },
+        "actions": [
+          {
+            "action": "add_queue_item",
+            "params": {
+              "text": "轮转复用 3 号",
+              "worker": "rot",
+              "section": "todo",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "add_notice",
+            "params": {
+              "text": "满额溢出分配 5 号",
+              "worker": "ovf"
+            }
+          },
+          {
+            "action": "load_queue"
+          },
+          {
+            "action": "load_notices"
+          },
+          {
+            "action": "read_file",
+            "params": {
+              "name": "queue.last"
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "num": 3,
+          "archived_date": null,
+          "worker": "rot",
+          "text": "轮转复用 3 号",
+          "priority": null,
+          "asked_at": null,
+          "raw_line": "- #3 [rot] 轮转复用 3 号",
+          "section": "todo"
+        },
+        {
+          "num": 5,
+          "archived_date": null,
+          "worker": "ovf",
+          "text": "满额溢出分配 5 号",
+          "done_date": null,
+          "raw_line": "- #5 [ovf] 满额溢出分配 5 号",
+          "section": "open"
+        },
+        {
+          "todo": [
+            {
+              "num": 2,
+              "archived_date": null,
+              "worker": "w2",
+              "text": "待问二",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #2 [w2] 待问二"
+            },
+            {
+              "num": 3,
+              "archived_date": null,
+              "worker": "rot",
+              "text": "轮转复用 3 号",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #3 [rot] 轮转复用 3 号"
+            }
+          ],
+          "doing": [],
+          "later": [],
+          "ideas": [
+            {
+              "num": 1,
+              "archived_date": null,
+              "worker": "w1",
+              "text": "想法一",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #1 [w1] 想法一"
+            }
+          ],
+          "done": [
+            {
+              "num": 3,
+              "archived_date": "2026-10-12",
+              "worker": "oldq",
+              "text": "用户答：旧决策",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #3@2026-10-12 [oldq] 用户答：旧决策"
+            },
+            {
+              "num": 4,
+              "archived_date": null,
+              "worker": "oldq2",
+              "text": "用户答：无日期决策",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #4 [oldq2] 用户答：无日期决策"
+            }
+          ]
+        },
+        {
+          "open": [
+            {
+              "num": 4,
+              "archived_date": null,
+              "worker": "wn",
+              "text": "未完成待办占着 4 号",
+              "done_date": null,
+              "raw_line": "- #4 [wn] 未完成待办占着 4 号"
+            },
+            {
+              "num": 5,
+              "archived_date": null,
+              "worker": "ovf",
+              "text": "满额溢出分配 5 号",
+              "done_date": null,
+              "raw_line": "- #5 [ovf] 满额溢出分配 5 号"
+            }
+          ],
+          "done": [
+            {
+              "num": 3,
+              "archived_date": "2026-10-11",
+              "worker": "oldn",
+              "text": "旧待办无日期",
+              "done_date": null,
+              "raw_line": "- #3@2026-10-11 [oldn] 旧待办无日期"
+            }
+          ]
+        },
+        "5\n"
+      ]
+    },
+    {
+      "id": "dateless_retirement_falls_back_to_old_and_unbounded_mode",
+      "op": "queue_scenario",
+      "input": {
+        "language": "en",
+        "queue_max_number": 0,
+        "files": {
+          "queue.last": "3\n",
+          "queue.md": "# Decision queue\n\n## Ideas\n\n## Backlog\n\n## To ask (by priority)\n\n- #2 [w] Active two\n\n## Waiting\n\n## Done\n\n- #2 [legacy] user answered: dateless earlier two\n"
+        },
+        "actions": [
+          {
+            "action": "add_queue_item",
+            "params": {
+              "text": "Monotonic four",
+              "worker": "w",
+              "section": "todo",
+              "priority": "low",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "decide_item",
+            "params": {
+              "num": 2,
+              "answer": "ship it",
+              "move_to": "done",
+              "today": "2026-12-22"
+            }
+          },
+          {
+            "action": "load_queue"
+          }
+        ]
+      },
+      "expected": [
+        {
+          "num": 4,
+          "archived_date": null,
+          "worker": "w",
+          "text": "Monotonic four",
+          "priority": "low",
+          "asked_at": null,
+          "raw_line": "- #4 [w] Monotonic four (low)",
+          "section": "todo"
+        },
+        {
+          "num": 2,
+          "archived_date": null,
+          "worker": "w",
+          "text": "2026-12-22 user answered: ship it",
+          "priority": null,
+          "asked_at": null,
+          "raw_line": "- #2 [w] 2026-12-22 user answered: ship it",
+          "section": "done",
+          "previous_section": "todo"
+        },
+        {
+          "todo": [
+            {
+              "num": 4,
+              "archived_date": null,
+              "worker": "w",
+              "text": "Monotonic four",
+              "priority": "low",
+              "asked_at": null,
+              "raw_line": "- #4 [w] Monotonic four (low)"
+            }
+          ],
+          "doing": [],
+          "later": [],
+          "ideas": [],
+          "done": [
+            {
+              "num": 2,
+              "archived_date": null,
+              "worker": "w",
+              "text": "2026-12-22 user answered: ship it",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #2 [w] 2026-12-22 user answered: ship it"
+            },
+            {
+              "num": 2,
+              "archived_date": "old",
+              "worker": "legacy",
+              "text": "user answered: dateless earlier two",
+              "priority": null,
+              "asked_at": null,
+              "raw_line": "- #2@old [legacy] user answered: dateless earlier two"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

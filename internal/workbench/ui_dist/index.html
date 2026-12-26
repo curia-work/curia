@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>Curia Workbench</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #0d1117;
+        color: #e6edf3;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      }
+      main {
+        max-width: 560px;
+        padding: 28px 32px;
+        border-radius: 12px;
+        border: 1px solid #30363d;
+        background: #161b22;
+      }
+      code {
+        background: #0d1117;
+        padding: 2px 6px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Curia Workbench</h1>
+      <p>
+        This binary was built without embedded frontend assets. Run
+        <code>make build-go-ui</code> to embed <code>desktop/dist</code> into
+        <code>curia</code>, or launch with
+        <code>curia ui --dist-dir desktop/dist</code>.
+      </p>
+    </main>
+  </body>
+</html>
