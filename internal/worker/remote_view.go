@@ -170,7 +170,7 @@ func workerSidebarEnabled(cfg *config.Config) bool {
 }
 
 func (m *Manager) arrangeLocalWorkerSidebar(cfg *config.Config) {
-	if !workerSidebarEnabled(cfg) || m.CuriaBin == "" {
+	if !workerSidebarEnabled(cfg) || m.CuriaBin == "" || strings.HasSuffix(m.CuriaBin, ".test") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

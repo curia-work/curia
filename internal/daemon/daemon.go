@@ -1718,6 +1718,9 @@ func (d *Daemon) defaultStartSecretary(ctx context.Context, home string) error {
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return fmt.Errorf("resolve curia executable: %w", err)
 	}
+	if strings.HasSuffix(exe, ".test") {
+		return fmt.Errorf("refusing to autostart secretary via go test binary %q", exe)
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, exe, "start", "-d")
