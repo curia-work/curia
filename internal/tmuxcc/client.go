@@ -191,12 +191,16 @@ func StartLocal(opts LocalOptions) (*Client, error) {
 		return waitErr
 	}
 
-	return Attach(Stream{
+	client := Attach(Stream{
 		Stdin:  stdin,
 		Stdout: stdout,
 		Stderr: stderr,
 		Close:  closeFn,
-	}), nil
+	})
+	initCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = client.SetIgnoreSize(initCtx, true)
+	cancel()
+	return client, nil
 }
 
 type pendingCmd struct {
@@ -826,6 +830,71 @@ func (c *Client) SetPanesOutput(ctx context.Context, paneStates map[string]bool,
 	var firstErr error
 	for pid, en := range paneStates {
 		if err := c.SetPaneOutput(ctx, pid, en, pauseAfter); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// SetIgnoreSize sets or clears the tmux control-mode `ignore-size` client flag so
+// the control client does not constrain or shrink windows viewed by interactive terminals.
+func (c *Client) SetIgnoreSize(ctx context.Context, ignore bool) error {
+	flag := "ignore-size"
+	if !ignore {
+		flag = "!ignore-size"
+	}
+	_, err := c.SendCommand(ctx, fmt.Sprintf("refresh-client -f %s", flag))
+	return err
+}
+
+// HasInteractiveClient reports whether at least one real interactive (non-control-mode)
+// tmux client (client_control_mode == 0) is attached to sessionOrWindow (or the server
+// when sessionOrWindow is empty).
+func (c *Client) HasInteractiveClient(ctx context.Context, sessionOrWindow string) (bool, error) {
+	target := strings.TrimSpace(sessionOrWindow)
+	sessionTarget := target
+	if strings.HasPrefix(target, "@") || strings.HasPrefix(target, "%") {
+		out, err := c.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", TmuxQuote(target), TmuxQuote("#{session_id}")))
+		if err == nil {
+			sessionTarget = strings.TrimSpace(out)
+		} else {
+			sessionTarget = ""
+		}
+	}
+
+	cmd := fmt.Sprintf("list-clients -F %s", TmuxQuote("#{client_control_mode}"))
+	if sessionTarget != "" {
+		cmd = fmt.Sprintf("list-clients -t %s -F %s", TmuxQuote(sessionTarget), TmuxQuote("#{client_control_mode}"))
+	}
+	out, err := c.SendCommand(ctx, cmd)
+	if err != nil && sessionTarget != "" {
+		// Fall back to server-wide list-clients if target session lookup failed.
+		out, err = c.SendCommand(ctx, fmt.Sprintf("list-clients -F %s", TmuxQuote("#{client_control_mode}")))
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "0" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ReleaseWindowSize restores ignore-size on the control client and releases any manual
+// window-size override on windowID so tmux immediately auto-sizes the window for real terminals.
+func (c *Client) ReleaseWindowSize(ctx context.Context, windowID string) error {
+	var firstErr error
+	if err := c.SetIgnoreSize(ctx, true); err != nil {
+		firstErr = err
+	}
+	wid := strings.TrimSpace(windowID)
+	if wid != "" {
+		if _, err := c.SendCommand(ctx, fmt.Sprintf("set-window-option -u -t %s window-size", TmuxQuote(wid))); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if _, err := c.SendCommand(ctx, fmt.Sprintf("resize-window -A -t %s", TmuxQuote(wid))); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

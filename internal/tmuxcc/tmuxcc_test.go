@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 )
 
 func TestDecodeTmuxOctal(t *testing.T) {
@@ -529,5 +531,151 @@ func TestTmuxCCAutoMuteWindowAddNoTOCTOU(t *testing.T) {
 	}
 	if unsub != nil {
 		unsub()
+	}
+}
+
+func TestTmuxCCIgnoreSizeHasInteractiveClientAndReleaseWindowSize(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	tmpDir, err := os.MkdirTemp("", "curia-sz-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Setenv("TMUX_TMPDIR", tmpDir)
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+
+	var rb [4]byte
+	_, _ = rand.Read(rb[:])
+	sockName := "curia-sz-" + hex.EncodeToString(rb[:])
+	sessionName := "sz-test"
+
+	t.Cleanup(func() {
+		_ = KillIsolatedServer(tmpDir, sockName, sessionName)
+		_ = os.RemoveAll(tmpDir)
+	})
+
+	client, err := StartLocal(LocalOptions{
+		Session:         sessionName,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmpDir,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal tmux -C: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Control client starts with ignore-size enabled by default.
+	flagsOut, err := client.SendCommand(ctx, `list-clients -F "#{client_control_mode}|#{client_flags}"`)
+	if err != nil {
+		t.Fatalf("list-clients flags: %v", err)
+	}
+	if !strings.Contains(flagsOut, "1|") || !strings.Contains(flagsOut, "ignore-size") {
+		t.Fatalf("expected control client to have ignore-size on startup, got %q", flagsOut)
+	}
+
+	winID, err := client.SendCommand(ctx, `display-message -p "#{window_id}"`)
+	if err != nil || strings.TrimSpace(winID) == "" {
+		t.Fatalf("resolve window_id: %q err=%v", winID, err)
+	}
+	winID = strings.TrimSpace(winID)
+
+	// 2. With only control client attached, HasInteractiveClient MUST be false.
+	hasInteractive, err := client.HasInteractiveClient(ctx, winID)
+	if err != nil {
+		t.Fatalf("HasInteractiveClient (none): %v", err)
+	}
+	if hasInteractive {
+		t.Fatalf("expected HasInteractiveClient=false with only -C client attached")
+	}
+
+	// 3. Attach a real interactive tmux client (190x48) on a PTY.
+	attachCmd := exec.Command("tmux", "-L", sockName, "attach-session", "-t", sessionName)
+	attachCmd.Env = append(IsolatedEnv(tmpDir), "TERM=xterm-256color")
+	ptmx, err := pty.StartWithSize(attachCmd, &pty.Winsize{Cols: 190, Rows: 48})
+	if err != nil {
+		t.Fatalf("pty.StartWithSize interactive tmux: %v", err)
+	}
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		_, _ = io.Copy(io.Discard, ptmx)
+	}()
+	defer func() {
+		_ = ptmx.Close()
+		if attachCmd.Process != nil {
+			_ = attachCmd.Process.Kill()
+		}
+		_ = attachCmd.Wait()
+		<-drainDone
+	}()
+
+	getWinSize := func() string {
+		out, gerr := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", TmuxQuote(winID), TmuxQuote("#{window_width}x#{window_height}")))
+		if gerr != nil {
+			return ""
+		}
+		return strings.TrimSpace(out)
+	}
+
+	// Wait for interactive client to attach and size window to 190 cols (height = 48 minus tmux status lines).
+	var fullSize string
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		ok, herr := client.HasInteractiveClient(ctx, winID)
+		sz := getWinSize()
+		if herr == nil && ok && strings.HasPrefix(sz, "190x") {
+			fullSize = sz
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if ok, herr := client.HasInteractiveClient(ctx, winID); herr != nil || !ok {
+		t.Fatalf("expected HasInteractiveClient=true after real PTY attach, got (%v, %v)", ok, herr)
+	}
+	if !strings.HasPrefix(fullSize, "190x") {
+		t.Fatalf("expected interactive window width 190, got %q", getWinSize())
+	}
+
+	// 4. Simulate manual small-drawer override and verify ReleaseWindowSize restores fullSize + ignore-size.
+	if err := client.SetIgnoreSize(ctx, false); err != nil {
+		t.Fatalf("SetIgnoreSize(false): %v", err)
+	}
+	if err := client.SetWindowSize(ctx, winID, 95, 14); err != nil {
+		t.Fatalf("SetWindowSize(95x14): %v", err)
+	}
+	if got := getWinSize(); got != "95x14" {
+		t.Fatalf("expected window to shrink to 95x14 during simulated override, got %q", got)
+	}
+
+	if err := client.ReleaseWindowSize(ctx, winID); err != nil {
+		t.Fatalf("ReleaseWindowSize: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && getWinSize() != fullSize {
+		time.Sleep(30 * time.Millisecond)
+	}
+	if got := getWinSize(); got != fullSize {
+		t.Fatalf("expected ReleaseWindowSize to restore %s, got %q", fullSize, got)
+	}
+	flagsAfter, err := client.SendCommand(ctx, `list-clients -F "#{client_control_mode}|#{client_flags}"`)
+	if err != nil {
+		t.Fatalf("list-clients after release: %v", err)
+	}
+	foundControlIgnore := false
+	for _, line := range strings.Split(flagsAfter, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "1|") && strings.Contains(line, "ignore-size") {
+			foundControlIgnore = true
+			break
+		}
+	}
+	if !foundControlIgnore {
+		t.Fatalf("expected control client ignore-size restored after ReleaseWindowSize, got %q", flagsAfter)
 	}
 }

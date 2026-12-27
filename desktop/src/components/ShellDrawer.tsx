@@ -7,6 +7,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Terminal as TerminalIcon,
   TerminalSquare,
   X,
 } from 'lucide-react';
@@ -18,6 +19,11 @@ import {
   useWorkbenchStore,
   type ShellTabItem,
 } from '../store/workbenchStore';
+import {
+  SessionPtyPane,
+  type PtyConnState,
+  type PtyRendererKind,
+} from './TerminalDrawer';
 
 const SHELL_HEIGHT_STORAGE_KEY = 'curia.desktop.shell_height';
 const DEFAULT_SHELL_HEIGHT = 280;
@@ -81,6 +87,7 @@ export function isShellToggleShortcut(e: {
   ctrlKey: boolean;
   altKey: boolean;
   metaKey: boolean;
+  shiftKey?: boolean;
   code?: string;
   key?: string;
 }): boolean {
@@ -88,7 +95,25 @@ export function isShellToggleShortcut(e: {
     e.ctrlKey &&
     !e.altKey &&
     !e.metaKey &&
+    !e.shiftKey &&
     (e.code === 'Backquote' || e.key === '`')
+  );
+}
+
+export function isTerminalToggleShortcut(e: {
+  ctrlKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+  shiftKey?: boolean;
+  code?: string;
+  key?: string;
+}): boolean {
+  if (isShellToggleShortcut(e)) return true;
+  return (
+    (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.key?.toLowerCase() === 'j' || e.code === 'KeyJ')
   );
 }
 
@@ -199,8 +224,8 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
 
       if (typeof term.attachCustomKeyEventHandler === 'function') {
         term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
-          // Let global Ctrl+` toggle shortcut pass through without sending NUL to shell
-          if (isShellToggleShortcut(ev)) {
+          // Let global Ctrl+` / Cmd+J toggle shortcuts pass through without sending control chars to shell
+          if (isTerminalToggleShortcut(ev)) {
             return false;
           }
           if (
@@ -434,6 +459,8 @@ ShellTabPane.displayName = 'ShellTabPane';
 export const ShellDrawer: React.FC = () => {
   const { t } = useI18n();
   const {
+    selectedServerId,
+    activeSessionName,
     shellDrawerOpen,
     shellDrawerMaximized,
     shellTabs,
@@ -446,6 +473,8 @@ export const ShellDrawer: React.FC = () => {
     closeShellTab,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      selectedServerId: s.selectedServerId,
+      activeSessionName: s.activeSessionName,
       shellDrawerOpen: s.shellDrawerOpen,
       shellDrawerMaximized: s.shellDrawerMaximized,
       shellTabs: s.shellTabs,
@@ -460,7 +489,15 @@ export const ShellDrawer: React.FC = () => {
   );
 
   const [drawerHeight, setDrawerHeight] = useState<number>(readInitialShellHeight);
+  const [preferWebgl, setPreferWebgl] = useState(false);
+  const [ptyRendererKind, setPtyRendererKind] = useState<PtyRendererKind>('canvas');
+  const [ptyConnState, setPtyConnState] = useState<PtyConnState>('connecting');
+  const [ptyReconnectNonce, setPtyReconnectNonce] = useState(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const handleWebglFallback = useCallback(() => {
+    setPreferWebgl(false);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -506,21 +543,32 @@ export const ShellDrawer: React.FC = () => {
     [drawerHeight, shellDrawerMaximized],
   );
 
-  // Stay mounted whenever there are open tabs OR drawer is open so hiding preserves live PTY + xterm.
+  // Stay mounted whenever there are open standalone shell tabs OR drawer is open so hiding
+  // preserves live system shell PTYs + scrollback while Tab 0 unmounts its /ws/pty stream.
   if (!shellDrawerOpen && shellTabs.length === 0) {
     return null;
   }
 
-  const resolvedActiveId =
+  const resolvedActiveShellId =
     activeShellTabId && shellTabs.some((tab) => tab.id === activeShellTabId)
       ? activeShellTabId
-      : (shellTabs[0]?.id ?? null);
+      : null;
+  const isSessionTabActive = resolvedActiveShellId === null;
+  const displaySessionName = activeSessionName || 'secretary';
+
+  const sessionDotClass = !shellDrawerOpen || !isSessionTabActive
+    ? 'idle'
+    : ptyConnState === 'connected'
+      ? 'alive'
+      : ptyConnState === 'disconnected'
+        ? 'exited'
+        : 'connecting';
 
   return (
     <section
-      className={`shell-drawer ${shellDrawerMaximized ? 'maximized' : ''} ${
-        shellDrawerOpen ? '' : 'is-hidden'
-      }`}
+      className={`shell-drawer unified-terminal-drawer ${
+        shellDrawerMaximized ? 'maximized' : 'bottom'
+      } ${shellDrawerOpen ? '' : 'is-hidden'}`}
       data-testid="shell-drawer"
       aria-label={t('shell.ariaLabel')}
       aria-hidden={!shellDrawerOpen}
@@ -549,8 +597,34 @@ export const ShellDrawer: React.FC = () => {
           role="tablist"
           aria-label={t('shell.tabsAria')}
         >
+          {/* Tab 0: Pinned non-closable current session Agent PTY */}
+          <div
+            role="tab"
+            tabIndex={isSessionTabActive ? 0 : -1}
+            aria-selected={isSessionTabActive}
+            className={`shell-tab session-tab ${isSessionTabActive ? 'active' : ''}`}
+            data-testid="terminal-session-tab"
+            title={t('terminal.sessionTabTitle', { session: displaySessionName })}
+            onClick={() => selectShellTab(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectShellTab(null);
+              }
+            }}
+          >
+            <span
+              className={`shell-tab-dot ${sessionDotClass}`}
+              aria-hidden="true"
+            />
+            <TerminalIcon size={12} className="shell-tab-icon session" aria-hidden="true" />
+            <span className="shell-tab-label mono">
+              {t('terminal.sessionTabLabel', { session: displaySessionName })}
+            </span>
+          </div>
+
           {shellTabs.map((tab) => {
-            const isActive = tab.id === resolvedActiveId;
+            const isActive = !isSessionTabActive && tab.id === resolvedActiveShellId;
             const tabTooltip = tab.remote
               ? `${tab.host}${tab.cwd ? ` · ${tab.cwd}` : ''}`
               : tab.cwd || tab.title;
@@ -614,6 +688,48 @@ export const ShellDrawer: React.FC = () => {
         </div>
 
         <div className="shell-header-actions">
+          {shellDrawerOpen && isSessionTabActive && (
+            <>
+              <button
+                type="button"
+                className="tag mono shell-renderer-btn"
+                title={t('terminal.rendererToggleTitle')}
+                onClick={() => setPreferWebgl((v) => !v)}
+              >
+                {ptyRendererKind.toUpperCase()}
+              </button>
+              <span
+                className="mono shell-pty-status"
+                data-testid="pty-conn-status"
+                style={{
+                  color:
+                    ptyConnState === 'connected'
+                      ? '#22c55e'
+                      : ptyConnState === 'disconnected'
+                        ? '#f59e0b'
+                        : '#9aa5ba',
+                }}
+              >
+                {ptyConnState === 'connected'
+                  ? t('terminal.connected')
+                  : ptyConnState === 'disconnected'
+                    ? t('terminal.disconnected')
+                    : t('terminal.connecting')}
+              </span>
+              {ptyConnState === 'disconnected' && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm shell-action-btn"
+                  title={t('terminal.reconnectTitle')}
+                  onClick={() => setPtyReconnectNonce((n) => n + 1)}
+                >
+                  <RefreshCw size={12} />
+                  <span>{t('terminal.reconnect')}</span>
+                </button>
+              )}
+            </>
+          )}
+
           <button
             type="button"
             className="btn btn-ghost btn-sm shell-action-btn"
@@ -643,33 +759,35 @@ export const ShellDrawer: React.FC = () => {
       </div>
 
       <div className="shell-body">
-        {shellTabs.length === 0 ? (
-          <div className="shell-empty-state" data-testid="shell-empty-state">
-            {creatingShell ? (
-              <span className="mono">{t('shell.starting')}</span>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => void createShellTab()}
-              >
-                <Plus size={13} />
-                <span>{t('shell.createFirst')}</span>
-              </button>
-            )}
-          </div>
-        ) : (
-          shellTabs.map((tab) => (
-            <ShellTabPane
-              key={tab.id}
-              tab={tab}
-              isActive={tab.id === resolvedActiveId}
-              drawerVisible={shellDrawerOpen}
-              drawerHeight={drawerHeight}
-              maximized={shellDrawerMaximized}
+        {shellDrawerOpen && isSessionTabActive && selectedServerId && activeSessionName && (
+          <div
+            className="shell-pane active session-pty-pane"
+            data-testid="terminal-session-pane"
+            style={{ display: 'flex' }}
+          >
+            <SessionPtyPane
+              serverId={selectedServerId}
+              sessionName={activeSessionName}
+              preferWebgl={preferWebgl}
+              reconnectNonce={ptyReconnectNonce}
+              layoutKey={`${drawerHeight}:${shellDrawerMaximized ? 'max' : 'norm'}`}
+              onConnStateChange={setPtyConnState}
+              onRendererKindChange={setPtyRendererKind}
+              onWebglFallback={handleWebglFallback}
             />
-          ))
+          </div>
         )}
+
+        {shellTabs.map((tab) => (
+          <ShellTabPane
+            key={tab.id}
+            tab={tab}
+            isActive={!isSessionTabActive && tab.id === resolvedActiveShellId}
+            drawerVisible={shellDrawerOpen}
+            drawerHeight={drawerHeight}
+            maximized={shellDrawerMaximized}
+          />
+        ))}
       </div>
     </section>
   );

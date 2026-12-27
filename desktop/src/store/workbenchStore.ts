@@ -1667,7 +1667,7 @@ interface WorkbenchState {
     cols?: number;
     rows?: number;
   }) => Promise<ShellTabItem | null>;
-  selectShellTab: (tabId: string) => void;
+  selectShellTab: (tabId: string | null) => void;
   closeShellTab: (tabId: string) => Promise<void>;
   markShellTabExited: (tabId: string, exitCode: number | null) => void;
   toggleTheme: () => void;
@@ -3158,7 +3158,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setTerminalMode(mode) {
-    set({ terminalMode: mode });
+    if (mode === 'closed') {
+      set({ terminalMode: 'closed', shellDrawerOpen: false });
+      return;
+    }
+    set({
+      terminalMode: mode,
+      shellDrawerOpen: true,
+      activeShellTabId: null,
+    });
   },
 
   setPreferredTerminalMode(mode) {
@@ -3175,14 +3183,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   toggleTerminalDrawer() {
-    set((state) => ({
-      terminalMode:
-        state.terminalMode === 'closed' ? state.preferredTerminalMode : 'closed',
-    }));
+    void get().toggleShellDrawer();
   },
 
   setShellDrawerOpen(open) {
-    set({ shellDrawerOpen: open });
+    if (!open) {
+      set({ shellDrawerOpen: false, terminalMode: 'closed' });
+      return;
+    }
+    set((state) => ({
+      shellDrawerOpen: true,
+      terminalMode: 'bottom',
+      activeShellTabId:
+        state.activeShellTabId &&
+        state.shellTabs.some((tab) => tab.id === state.activeShellTabId)
+          ? state.activeShellTabId
+          : null,
+    }));
   },
 
   setShellDrawerMaximized(maximized) {
@@ -3196,13 +3213,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async toggleShellDrawer() {
     const state = get();
     if (state.shellDrawerOpen) {
-      set({ shellDrawerOpen: false });
+      set({ shellDrawerOpen: false, terminalMode: 'closed' });
       return;
     }
-    set({ shellDrawerOpen: true });
-    if (state.shellTabs.length === 0 && !state.creatingShell) {
-      await get().createShellTab();
-    }
+    const validActive =
+      state.activeShellTabId &&
+      state.shellTabs.some((tab) => tab.id === state.activeShellTabId)
+        ? state.activeShellTabId
+        : null;
+    set({
+      shellDrawerOpen: true,
+      terminalMode: 'bottom',
+      activeShellTabId: validActive,
+    });
   },
 
   async createShellTab(opts) {
@@ -3273,6 +3296,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         shellTabs: [...cur.shellTabs, tab],
         activeShellTabId: tab.id,
         shellDrawerOpen: true,
+        terminalMode: 'bottom',
         creatingShell: false,
       }));
       return tab;
@@ -3290,10 +3314,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   selectShellTab(tabId) {
     set((state) => {
+      if (tabId === null) {
+        return {
+          activeShellTabId: null,
+          shellDrawerOpen: true,
+          terminalMode: 'bottom',
+        };
+      }
       if (!state.shellTabs.some((tab) => tab.id === tabId)) return state;
       return {
         activeShellTabId: tabId,
         shellDrawerOpen: true,
+        terminalMode: 'bottom',
       };
     });
   },
@@ -3313,9 +3345,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({
       shellTabs: nextTabs,
       activeShellTabId: nextActive,
-      ...(nextTabs.length === 0
-        ? { shellDrawerOpen: false, shellDrawerMaximized: false }
-        : {}),
     });
 
     const client = getDaemonClient(target.serverId);

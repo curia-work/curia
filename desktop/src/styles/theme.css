@@ -3223,6 +3223,10 @@ button {
   max-height: min(32vh, 260px);
 }
 
+.content-column:has(.shell-drawer:not(.is-hidden)) .ask-question-dialog {
+  max-height: min(32vh, 260px);
+}
+
 .ask-q-header {
   display: flex;
   align-items: center;
@@ -4392,9 +4396,25 @@ button {
   background: #f59e0b;
 }
 
+.shell-tab-dot.connecting {
+  background: #60a5fa;
+}
+
+.shell-tab-dot.idle {
+  background: #64748b;
+}
+
+.shell-tab.session-tab {
+  padding-right: 9px;
+}
+
 .shell-tab-icon {
   color: #60a5fa;
   flex-shrink: 0;
+}
+
+.shell-tab-icon.session {
+  color: #4f8cff;
 }
 
 .shell-tab-icon.remote {
@@ -4457,8 +4477,27 @@ button {
 .shell-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.shell-renderer-btn {
+  background: #1a2030;
+  border-color: #2d364a;
+  color: #9aa5ba;
+  cursor: pointer;
+  font-size: 10px;
+  padding: 1px 5px;
+}
+
+.shell-renderer-btn:hover {
+  border-color: #42506d;
+  color: #dbe3f3;
+}
+
+.shell-pty-status {
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .shell-action-btn {

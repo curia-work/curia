@@ -116,13 +116,15 @@ type Daemon struct {
 	tmuxVersionOnce   sync.Once
 	tmuxVersionVal  string
 
-	tmuxMu      sync.RWMutex
-	tmuxBridge  *tmuxcc.Client
-	tmuxOwned   bool
-	tmuxUnsub   func()
-	tmuxWatchCh chan struct{}
-	umbUnsub    func()
-	fswUnsub    func()
+	tmuxMu         sync.RWMutex
+	tmuxBridge     *tmuxcc.Client
+	tmuxOwned      bool
+	tmuxUnsub      func()
+	tmuxWatchCh    chan struct{}
+	tmuxPTYWinMu   sync.Mutex
+	tmuxPTYWinRefs map[string]int
+	umbUnsub       func()
+	fswUnsub       func()
 
 	voiceMu    sync.Mutex
 	voiceState map[string]map[string]any

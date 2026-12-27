@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/curia-work/curia/internal/ptyhost"
 	"github.com/curia-work/curia/internal/queue"
 	"github.com/curia-work/curia/internal/registry"
@@ -636,6 +637,196 @@ func TestWSPtyRealIsolatedTmuxCCLowLatency(t *testing.T) {
 	t.Logf("tmux -CC /ws/pty %d-round stress latency: avg=%v max=%v", rounds, avgLat, maxLat)
 	if avgLat > 250*time.Millisecond {
 		t.Fatalf("tmux -CC /ws/pty avg latency too high: %v", avgLat)
+	}
+}
+
+func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmuxTmp, err := os.MkdirTemp("", "curia-wsz-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Setenv("TMUX_TMPDIR", tmuxTmp)
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+
+	sockName := fmt.Sprintf("curia-wsz-%d", time.Now().UnixNano()%1000000)
+	sessName := fmt.Sprintf("curia-wsz-cc-%d", time.Now().UnixNano()%100000)
+
+	t.Cleanup(func() {
+		_ = tmuxcc.KillIsolatedServer(tmuxTmp, sockName, sessName)
+		_ = os.RemoveAll(tmuxTmp)
+	})
+
+	client, err := tmuxcc.StartLocal(tmuxcc.LocalOptions{
+		Session:         sessName,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmuxTmp,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal tmux -C: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		_ = tmuxcc.KillIsolatedServer(tmuxTmp, sockName, sessName)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client.EnableAutoMute(ctx, 5)
+	panes, err := client.ListPanes(ctx)
+	if err != nil || len(panes) == 0 {
+		t.Fatalf("ListPanes: %v panes=%v", err, panes)
+	}
+	paneID := panes[0]
+	winIDOut, err := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", tmuxcc.TmuxQuote(paneID), tmuxcc.TmuxQuote("#{window_id}")))
+	if err != nil || strings.TrimSpace(winIDOut) == "" {
+		t.Fatalf("resolve window_id: %q err=%v", winIDOut, err)
+	}
+	winID := strings.TrimSpace(winIDOut)
+
+	getWinSize := func() string {
+		out, gerr := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", tmuxcc.TmuxQuote(winID), tmuxcc.TmuxQuote("#{window_width}x#{window_height}")))
+		if gerr != nil {
+			return ""
+		}
+		return strings.TrimSpace(out)
+	}
+
+	startInteractiveClient := func(cols, rows uint16) func() {
+		cmd := exec.Command("tmux", "-L", sockName, "attach-session", "-t", sessName)
+		cmd.Env = append(tmuxcc.IsolatedEnv(tmuxTmp), "TERM=xterm-256color")
+		ptmx, perr := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+		if perr != nil {
+			t.Fatalf("pty.StartWithSize(%dx%d): %v", cols, rows, perr)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = io.Copy(io.Discard, ptmx)
+		}()
+		return func() {
+			_ = ptmx.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			<-done
+		}
+	}
+
+	d := startTestDaemon(t, Options{TmuxBridge: client})
+
+	// Phase A: Real interactive client (180x45) is attached -> opening & resizing drawer MUST NOT shrink tmux!
+	stopInteractive1 := startInteractiveClient(180, 45)
+	var fullSizeA string
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		ok, _ := client.HasInteractiveClient(ctx, winID)
+		sz := getWinSize()
+		if ok && strings.HasPrefix(sz, "180x") {
+			fullSizeA = sz
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !strings.HasPrefix(fullSizeA, "180x") {
+		stopInteractive1()
+		t.Fatalf("Phase A setup: expected 180-col window, got %q", getWinSize())
+	}
+
+	wsA := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=88&rows=14", nil)
+	snapA := wsA.recvJSON(t, 4*time.Second)
+	if snapA["type"] != "snapshot" {
+		wsA.Close()
+		stopInteractive1()
+		t.Fatalf("Phase A: expected snapshot, got %+v", snapA)
+	}
+	if err := wsA.sendJSON(map[string]any{"type": "resize", "cols": 82, "rows": 12}); err != nil {
+		wsA.Close()
+		stopInteractive1()
+		t.Fatalf("Phase A send resize: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := getWinSize(); got != fullSizeA {
+		wsA.Close()
+		stopInteractive1()
+		t.Fatalf("Phase A BUG: interactive tmux window was shrunk to %q (expected %s)", got, fullSizeA)
+	}
+	wsA.Close()
+	time.Sleep(150 * time.Millisecond)
+	if got := getWinSize(); got != fullSizeA {
+		stopInteractive1()
+		t.Fatalf("Phase A after close: expected %s, got %q", fullSizeA, got)
+	}
+
+	// Detach interactive client before Phase B.
+	stopInteractive1()
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		ok, herr := client.HasInteractiveClient(ctx, winID)
+		if herr == nil && !ok {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Phase B: Pure desktop (no interactive client) -> drawer resizes to 100x20, ref-counted across 2 WS subscribers,
+	// and closing the LAST WS subscriber releases window-size so a newly attached 185x46 terminal gets full size!
+	wsB1 := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=100&rows=20", nil)
+	if snap := wsB1.recvJSON(t, 4*time.Second); snap["type"] != "snapshot" {
+		wsB1.Close()
+		t.Fatalf("Phase B wsB1 expected snapshot, got %+v", snap)
+	}
+	wsB2 := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=100&rows=20", nil)
+	if snap := wsB2.recvJSON(t, 4*time.Second); snap["type"] != "snapshot" {
+		wsB1.Close()
+		wsB2.Close()
+		t.Fatalf("Phase B wsB2 expected snapshot, got %+v", snap)
+	}
+	if got := getWinSize(); got != "100x20" {
+		wsB1.Close()
+		wsB2.Close()
+		t.Fatalf("Phase B: expected pure-desktop resize to 100x20, got %q", got)
+	}
+
+	// Close first WS -> second WS still active, so size stays 100x20.
+	wsB1.Close()
+	time.Sleep(150 * time.Millisecond)
+	if got := getWinSize(); got != "100x20" {
+		wsB2.Close()
+		t.Fatalf("Phase B after wsB1 close: expected size to remain 100x20 while wsB2 active, got %q", got)
+	}
+
+	// Close last WS -> ReleaseWindowSize runs and restores ignore-size + automatic sizing.
+	wsB2.Close()
+	deadline = time.Now().Add(3 * time.Second)
+	restoredIgnore := false
+	for time.Now().Before(deadline) {
+		flagsOut, ferr := client.SendCommand(ctx, `list-clients -F "#{client_control_mode}|#{client_flags}"`)
+		if ferr == nil && strings.Contains(flagsOut, "1|") && strings.Contains(flagsOut, "ignore-size") {
+			restoredIgnore = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !restoredIgnore {
+		t.Fatalf("Phase B: expected control client ignore-size to be restored after last /ws/pty closed")
+	}
+
+	// Attaching a new interactive 185x46 client must immediately expand to 185 cols (never stuck at 100x20!).
+	stopInteractive2 := startInteractiveClient(185, 46)
+	defer stopInteractive2()
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && !strings.HasPrefix(getWinSize(), "185x") {
+		time.Sleep(30 * time.Millisecond)
+	}
+	if got := getWinSize(); !strings.HasPrefix(got, "185x") {
+		t.Fatalf("Phase B BUG: newly attached interactive client stuck at %q instead of 185-col auto size", got)
 	}
 }
 

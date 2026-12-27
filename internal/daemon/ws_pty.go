@@ -272,6 +272,58 @@ func (d *Daemon) serveWSLocalPTY(ws *WSConn, r *http.Request, sess *ptyhost.Sess
 	}
 }
 
+func (d *Daemon) acquireTmuxPTYWindow(windowID string) func() int {
+	key := strings.TrimSpace(windowID)
+	d.tmuxPTYWinMu.Lock()
+	if d.tmuxPTYWinRefs == nil {
+		d.tmuxPTYWinRefs = map[string]int{}
+	}
+	d.tmuxPTYWinRefs[key]++
+	d.tmuxPTYWinMu.Unlock()
+
+	var once sync.Once
+	remaining := -1
+	return func() int {
+		once.Do(func() {
+			d.tmuxPTYWinMu.Lock()
+			if d.tmuxPTYWinRefs != nil {
+				d.tmuxPTYWinRefs[key]--
+				if d.tmuxPTYWinRefs[key] <= 0 {
+					delete(d.tmuxPTYWinRefs, key)
+					remaining = 0
+				} else {
+					remaining = d.tmuxPTYWinRefs[key]
+				}
+			} else {
+				remaining = 0
+			}
+			d.tmuxPTYWinMu.Unlock()
+		})
+		return remaining
+	}
+}
+
+func (d *Daemon) applyTmuxCCWindowSize(ctx context.Context, bridge *tmuxcc.Client, windowID string, cols, rows int, resizedByDrawer *bool) {
+	if cols <= 0 || rows <= 0 {
+		return
+	}
+	hasInteractive, err := bridge.HasInteractiveClient(ctx, windowID)
+	if err != nil {
+		return
+	}
+	if hasInteractive {
+		if resizedByDrawer != nil && *resizedByDrawer {
+			_ = bridge.ReleaseWindowSize(ctx, windowID)
+			*resizedByDrawer = false
+		}
+		return
+	}
+	_ = bridge.SetIgnoreSize(ctx, false)
+	if err := bridge.SetWindowSize(ctx, windowID, cols, rows); err == nil && resizedByDrawer != nil {
+		*resizedByDrawer = true
+	}
+}
+
 func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Client, sessionRef, paneID, windowID string) {
 	pump := ptyhost.NewUTF8Pump(func(chunk string) error {
 		return ws.WriteJSON(map[string]any{
@@ -304,11 +356,21 @@ func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Clien
 	}
 	defer unsubPane()
 
+	releaseWinRef := d.acquireTmuxPTYWindow(windowID)
+	defer func() {
+		if releaseWinRef() == 0 && bridge.Connected() {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = bridge.ReleaseWindowSize(relCtx, windowID)
+			relCancel()
+		}
+	}()
+
+	resizedByDrawer := false
 	cols := queryInt(r, "cols", 0)
 	rows := queryInt(r, "rows", 0)
 	if cols > 0 && rows > 0 {
 		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = bridge.SetWindowSize(rCtx, windowID, cols, rows)
+		d.applyTmuxCCWindowSize(rCtx, bridge, windowID, cols, rows, &resizedByDrawer)
 		rCancel()
 	}
 
@@ -378,7 +440,7 @@ func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Clien
 			rr := intVal(cmd, "rows", 0)
 			if c > 0 && rr > 0 {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = bridge.SetWindowSize(ctx, windowID, c, rr)
+				d.applyTmuxCCWindowSize(ctx, bridge, windowID, c, rr, &resizedByDrawer)
 				cancel()
 			}
 		}

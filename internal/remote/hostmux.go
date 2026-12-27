@@ -682,6 +682,9 @@ func (m *HostMux) openChannel2(client *ssh.Client) (*ssh.Session, *tmuxcc.Client
 			return sess.Close()
 		},
 	})
+	initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = tmClient.SetIgnoreSize(initCtx, true)
+	initCancel()
 	return sess, tmClient, nil
 }
 

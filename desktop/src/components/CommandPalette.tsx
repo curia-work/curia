@@ -41,8 +41,8 @@ export const CommandPalette: React.FC = () => {
     serverOrder,
     activeServerId,
     selectSession,
-    toggleTerminalDrawer,
     toggleShellDrawer,
+    createShellTab,
     toggleFocusOnly,
     closeDoneWorkers,
     openMemoryInsights,
@@ -60,8 +60,8 @@ export const CommandPalette: React.FC = () => {
       serverOrder: s.commandPaletteOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
       activeServerId: s.activeServerId,
       selectSession: s.selectSession,
-      toggleTerminalDrawer: s.toggleTerminalDrawer,
       toggleShellDrawer: s.toggleShellDrawer,
+      createShellTab: s.createShellTab,
       toggleFocusOnly: s.toggleFocusOnly,
       closeDoneWorkers: s.closeDoneWorkers,
       openMemoryInsights: s.openMemoryInsights,
@@ -156,9 +156,9 @@ export const CommandPalette: React.FC = () => {
         },
       },
       {
-        id: 'cmd-shell',
-        label: t('palette.cmdShellLabel'),
-        sublabel: t('palette.cmdShellSub'),
+        id: 'cmd-terminal',
+        label: t('palette.cmdTerminalLabel'),
+        sublabel: t('palette.cmdTerminalSub'),
         kind: 'command',
         run: () => {
           void toggleShellDrawer();
@@ -166,12 +166,12 @@ export const CommandPalette: React.FC = () => {
         },
       },
       {
-        id: 'cmd-terminal',
-        label: t('palette.cmdTerminalLabel'),
-        sublabel: t('palette.cmdTerminalSub'),
+        id: 'cmd-shell',
+        label: t('palette.cmdShellLabel'),
+        sublabel: t('palette.cmdShellSub'),
         kind: 'command',
         run: () => {
-          toggleTerminalDrawer();
+          void createShellTab();
           setCommandPaletteOpen(false);
         },
       },
@@ -248,8 +248,8 @@ export const CommandPalette: React.FC = () => {
     t,
     selectSession,
     setCommandPaletteOpen,
-    toggleTerminalDrawer,
     toggleShellDrawer,
+    createShellTab,
     toggleFocusOnly,
     closeDoneWorkers,
     openMemoryInsights,
