@@ -92,11 +92,26 @@ func NewAgentClient(sockPath, worker, token string) *AgentClient {
 	}
 }
 
+// DialError wraps a pre-send Unix socket dial failure to `~/.curia-remote/agent.sock`.
+// Callers may safely retry operations on DialError because no request bytes were written.
+type DialError struct {
+	Err error
+}
+
+func (e *DialError) Error() string { return e.Err.Error() }
+func (e *DialError) Unwrap() error { return e.Err }
+
+// IsDialError reports whether err is a pre-send dial failure (safe to retry).
+func IsDialError(err error) bool {
+	var de *DialError
+	return errors.As(err, &de)
+}
+
 // Call executes a single unary RPC over `curia remote-agent` -> SSH Channel 1 -> local daemon.
 func (c *AgentClient) Call(method string, params map[string]any) (*MuxFrame, error) {
 	conn, err := net.DialTimeout("unix", c.SocketPath, 500*time.Millisecond)
 	if err != nil {
-		return nil, err
+		return nil, &DialError{Err: err}
 	}
 	defer conn.Close()
 

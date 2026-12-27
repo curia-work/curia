@@ -422,7 +422,7 @@ func tryRemoteReport(name, body, convID string) (int, bool) {
 	)
 	for attempt := 0; attempt <= len(retryDelays); attempt++ {
 		resp, err = client.Call("report", params)
-		if err == nil {
+		if err == nil || !remote.IsDialError(err) {
 			break
 		}
 		if attempt < len(retryDelays) {
@@ -583,6 +583,64 @@ func remoteOfflineStopFallback(env *remote.RemoteEnv, event, protoArg, worker st
 	return 0, true
 }
 
+func clearRemoteTurnMarkers(socketPath, worker string) {
+	if wDir := remoteWorkerStateDir(socketPath, worker); wDir != "" {
+		_ = os.Remove(filepath.Join(wDir, "reported"))
+		_ = os.Remove(filepath.Join(wDir, "offline-stop-nags"))
+	}
+}
+
+func stopResponseAllowedTurnEnd(resp *remote.MuxFrame) bool {
+	if resp == nil || !resp.OK {
+		return false
+	}
+	trimmed := strings.TrimSpace(resp.Stdout)
+	if trimmed == "" || trimmed == "{}" {
+		return true
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil || parsed == nil {
+		return false
+	}
+	if d, _ := parsed["decision"].(string); d == "block" || d == "continue" {
+		return false
+	}
+	if fm, _ := parsed["followup_message"].(string); strings.TrimSpace(fm) != "" {
+		return false
+	}
+	return true
+}
+
+func shouldClearRemoteMarkersOnHook(event, protoArg string, rawStdin []byte, resp *remote.MuxFrame) bool {
+	switch event {
+	case "agent-start", "worker-session-start", "cursor-session-start", "cursor-prompt":
+		return true
+	case "agent-prompt":
+		p := strings.ToLower(strings.TrimSpace(protoArg))
+		if p == "codex" || p == "cursor" {
+			return true
+		}
+		// For agy PreInvocation, only clear on invocationNum == 0 (start of a fresh turn),
+		// never mid-turn (invocationNum >= 1) right after calling `curia report`.
+		var payload map[string]any
+		if len(strings.TrimSpace(string(rawStdin))) > 0 && json.Unmarshal(rawStdin, &payload) == nil && payload != nil {
+			if rawInv, exists := payload["invocationNum"]; exists {
+				switch v := rawInv.(type) {
+				case float64:
+					return int(v) == 0
+				case int:
+					return v == 0
+				}
+			}
+		}
+		return false
+	case "agent-stop", "worker-stop", "cursor-stop":
+		return stopResponseAllowedTurnEnd(resp)
+	default:
+		return false
+	}
+}
+
 func tryRemoteHook(event, name string, rawStdin []byte) (int, bool) {
 	env, ok := remote.DetectRemoteEnv()
 	if !ok {
@@ -619,11 +677,8 @@ func tryRemoteHook(event, name string, rawStdin []byte) (int, bool) {
 		fmt.Fprintf(os.Stderr, "hook (remote-agent): %v\n", err)
 		return 1, true
 	}
-	if event == "agent-start" || event == "worker-session-start" {
-		if wDir := remoteWorkerStateDir(env.SocketPath, worker); wDir != "" {
-			_ = os.Remove(filepath.Join(wDir, "reported"))
-			_ = os.Remove(filepath.Join(wDir, "offline-stop-nags"))
-		}
+	if shouldClearRemoteMarkersOnHook(event, name, rawStdin, resp) {
+		clearRemoteTurnMarkers(env.SocketPath, worker)
 	}
 	return emitMuxFrame(resp), true
 }
@@ -642,6 +697,7 @@ func tryRemoteWatch(timeoutSec int, once, batch bool, coalesceMs int, convID str
 		"coalesce_ms": coalesceMs,
 		"conv_id":     convID,
 	}, func(formatted string) error {
+		clearRemoteTurnMarkers(env.SocketPath, env.Worker)
 		_, werr := os.Stdout.WriteString(formatted)
 		return werr
 	})

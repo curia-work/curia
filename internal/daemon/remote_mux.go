@@ -416,7 +416,7 @@ func (d *Daemon) acquireRemoteSSHClient(ctx context.Context, hostSpec, tmuxSess 
 	return bundle.Client, bundle.Close, nil
 }
 
-func runRemoteCapturePaneSSH(ctx context.Context, cli *ssh.Client, target string, lines int) (string, error) {
+func runRemoteCapturePaneSSH(ctx context.Context, cli *ssh.Client, tmuxSock, target string, lines int) (string, error) {
 	if cli == nil || strings.TrimSpace(target) == "" {
 		return "", fmt.Errorf("ssh client or target empty")
 	}
@@ -434,7 +434,12 @@ func runRemoteCapturePaneSSH(ctx context.Context, cli *ssh.Client, target string
 	defer stopCancel()
 
 	qTarget := "'" + strings.ReplaceAll(strings.TrimSpace(target), "'", `'\''`) + "'"
-	out, err := sess.Output(fmt.Sprintf("tmux capture-pane -p -J -S -%d -t %s", lines, qTarget))
+	sockArg := ""
+	if s := strings.TrimSpace(tmuxSock); s != "" {
+		sockArg = " -L '" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	cmd := fmt.Sprintf(`PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH" tmux%s capture-pane -p -J -S -%d -t %s`, sockArg, lines, qTarget)
+	out, err := sess.Output(cmd)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()

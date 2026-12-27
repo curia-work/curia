@@ -364,7 +364,7 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 	rt := m.runtimeCtxFor(cfg)
 
 	if isRemote {
-		opCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		opCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
 		bridgeTok, err := m.ensureBridgeToken(name, true)
 		if err != nil {

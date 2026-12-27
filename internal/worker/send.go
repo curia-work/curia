@@ -90,6 +90,7 @@ func (m *Manager) Send(ctx context.Context, opts SendOptions) (*SendResult, erro
 			reg.Focus = name
 		}
 		if rw := reg.Workers[name]; rw != nil {
+			rw["last_sent_at"] = m.nowISO()
 			if rw.String("status") == "NEED_DECISION" || rw.String("status") == "WAITING_PERMISSION" {
 				rw["status"] = "PROGRESS"
 				rw["pending_ask"] = nil

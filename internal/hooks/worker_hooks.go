@@ -5,17 +5,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/util"
 )
 
 func (e *Engine) hookWorkerSessionStart(name string, data map[string]any) Result {
 	if name == "" {
 		return Result{Known: true}
 	}
+	e.clearStopNagCount(name)
 	sid := firstNonEmpty(asStr(data["session_id"]), asStr(data["conversation_id"]), asStr(data["conversationId"]))
 	_ = e.Registry.Update(func(reg *registry.Registry) error {
 		if staged := e.Registry.ReadSpawning(name); staged != nil {
@@ -274,8 +277,15 @@ func (e *Engine) clearStopNagCount(name string) {
 	_ = os.Remove(filepath.Join(e.workerDir(name), StopNagCountFile))
 }
 
+var sensitiveTokenRE = regexp.MustCompile(`(?i)\b(?:CURIA_BRIDGE_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|Authorization)\s*[:=]\s*\S+|\bBearer\s+[A-Za-z0-9._\-+/=]{12,}|\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})`)
+
+func redactSummarySecrets(s string) string {
+	return sensitiveTokenRE.ReplaceAllString(s, "[REDACTED]")
+}
+
 func extractTailSummary(raw string, maxLines, maxRunes int) string {
-	if strings.TrimSpace(raw) == "" {
+	clean := util.StripANSI(raw)
+	if strings.TrimSpace(clean) == "" {
 		return ""
 	}
 	if maxLines <= 0 {
@@ -285,8 +295,8 @@ func extractTailSummary(raw string, maxLines, maxRunes int) string {
 		maxRunes = 600
 	}
 	var lines []string
-	for _, l := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		t := strings.TrimSpace(l)
+	for _, l := range strings.Split(strings.ReplaceAll(clean, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(redactSummarySecrets(l))
 		if t == "" {
 			continue
 		}
@@ -400,6 +410,7 @@ func (e *Engine) hookWorkerStop(name string, data map[string]any) Result {
 	})
 
 	if bg, ok := data["background_tasks"].([]any); ok && len(bg) > 0 {
+		e.clearStopNagCount(name)
 		return Result{Known: true}
 	}
 	w, _ := e.Registry.Lookup(name, true)
@@ -511,6 +522,7 @@ func (e *Engine) hookWorkerStopFailure(name string, data map[string]any) Result 
 	if !found {
 		return Result{Known: true}
 	}
+	e.clearStopNagCount(name)
 	_ = os.WriteFile(filepath.Join(e.workerDir(name), "ended-error"), []byte(e.nowISO()), 0o644)
 	e.appendLog(name, "api-error", errText)
 	unread := e.deliveredUnread(name)

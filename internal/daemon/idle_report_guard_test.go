@@ -62,11 +62,11 @@ func TestDaemonLifecycleWiresIdleUnreportedAndEscalation(t *testing.T) {
 	defer d.Stop()
 
 	if err := d.Registry.Update(func(reg *registry.Registry) error {
-		reg.Workers["al-cn-p0"] = registry.Worker{
+		reg.Workers["rem-worker-1"] = registry.Worker{
 			"status":     "STARTING",
 			"agent":      "agy",
-			"host":       "dev@gce-dev",
-			"host_alias": "gce-dev",
+			"host":       "user@remote-host",
+			"host_alias": "remote-host",
 			"started_at": start.Format(time.RFC3339),
 			"window":     "@0",
 		}
@@ -91,7 +91,7 @@ func TestDaemonLifecycleWiresIdleUnreportedAndEscalation(t *testing.T) {
 
 	// T+25m: worker finishes PR and becomes idle at prompt without calling curia report.
 	paneState = lifecycle.PaneStateIdle
-	paneTail = "Opened PR #826\nAll tests passed.\n> "
+	paneTail = "Opened PR #42\nAll tests passed.\n> "
 	clk.Advance(7 * time.Minute)
 	s3 := d.Lifecycle.Tick()
 	if len(s3.IdleUnreportedWorkers) != 0 {
@@ -101,7 +101,7 @@ func TestDaemonLifecycleWiresIdleUnreportedAndEscalation(t *testing.T) {
 	// T+26m (+60s): 2nd consecutive idle -> IMMEDIATE urgent idle_unreported alert!
 	clk.Advance(60 * time.Second)
 	s4 := d.Lifecycle.Tick()
-	if len(s4.IdleUnreportedWorkers) != 1 || s4.IdleUnreportedWorkers[0] != "al-cn-p0" {
+	if len(s4.IdleUnreportedWorkers) != 1 || s4.IdleUnreportedWorkers[0] != "rem-worker-1" {
 		t.Fatalf("2nd consecutive idle must emit idle_unreported, got %+v", s4)
 	}
 
@@ -113,7 +113,47 @@ func TestDaemonLifecycleWiresIdleUnreportedAndEscalation(t *testing.T) {
 		t.Fatalf("expected 3 UMB alerts (3m stall, 18m escalation, 26m idle_unreported), got %d", len(evs))
 	}
 	last := evs[len(evs)-1]
-	if last.Subtype != "idle_unreported" || last.Priority != "urgent" || !strings.Contains(last.Text, "[gce-dev]") || !strings.Contains(last.Text, "Opened PR #826") {
+	if last.Subtype != "idle_unreported" || last.Priority != "urgent" || !strings.Contains(last.Text, "[remote-host]") || !strings.Contains(last.Text, "Opened PR #42") {
 		t.Fatalf("unexpected idle_unreported event: %+v", last)
+	}
+}
+
+func TestDaemonRemotePaneFallbackNegativeCacheBackoff(t *testing.T) {
+	home := t.TempDir()
+	d, err := New(Options{
+		Home:             home,
+		Port:             0,
+		DisableUDS:       true,
+		DisableFSWatch:   true,
+		DisableLifecycle: true,
+		DisableRemoteMux: false,
+		DisableWorkbench: true,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Stop()
+
+	// Seed an active negative-cache backoff entry and verify checkWorkersPaneStateBatch
+	// returns immediately (zero SSH dial delay!) with PaneStateUnknown.
+	d.remotePaneBackoffMu.Lock()
+	d.remotePaneBackoff["offline-host"] = time.Now().Add(60 * time.Second)
+	d.remotePaneBackoffMu.Unlock()
+
+	t0 := time.Now()
+	res := d.checkWorkersPaneStateBatch(context.Background(), map[string]registry.Worker{
+		"w-off": {
+			"status":     "STARTING",
+			"agent":      "agy",
+			"host":       "user@offline-host",
+			"host_alias": "offline-host",
+			"window":     "@1",
+		},
+	})
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("backed-off offline host should skip SSH dial immediately, took %v", elapsed)
+	}
+	if res["w-off"].State != lifecycle.PaneStateUnknown || res["w-off"].Host != "offline-host" {
+		t.Fatalf("unexpected result for backed-off host: %+v", res["w-off"])
 	}
 }

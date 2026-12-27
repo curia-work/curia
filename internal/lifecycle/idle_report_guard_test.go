@@ -12,7 +12,7 @@ import (
 
 func TestClassifyPaneScreenIdleWorkingWaitingAndEmpty(t *testing.T) {
 	agyIdle := strings.Join([]string{
-		"● PR created: https://github.com/org/repo/pull/826",
+		"● PR created: https://github.com/example/repo/pull/42",
 		"All unit tests passed.",
 		"────────────────────────────────────────",
 		"> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
@@ -23,7 +23,7 @@ func TestClassifyPaneScreenIdleWorkingWaitingAndEmpty(t *testing.T) {
 	if snap.State != PaneStateIdle {
 		t.Fatalf("expected agy idle screen -> idle, got %q (tail=%q)", snap.State, snap.Tail)
 	}
-	if !strings.Contains(snap.Tail, "pull/826") {
+	if !strings.Contains(snap.Tail, "pull/42") {
 		t.Fatalf("expected tail to include recent output, got %q", snap.Tail)
 	}
 
@@ -39,7 +39,7 @@ func TestClassifyPaneScreenIdleWorkingWaitingAndEmpty(t *testing.T) {
 	}
 
 	agyDialog := strings.Join([]string{
-		"Accessing workspace: /home/dev/project",
+		"Accessing workspace: /workspace/demo-project",
 		"Do you trust the contents of this folder?",
 		"> 1. Yes, I trust this folder",
 		"  2. No, exit",
@@ -73,11 +73,11 @@ func TestWatchdogIdleUnreportedConsecutiveDetectionLocalAndRemote(t *testing.T) 
 
 	regStore := registry.New(home)
 	if err := regStore.Update(func(reg *registry.Registry) error {
-		reg.Workers["al-cn-p0"] = registry.Worker{
+		reg.Workers["rem-worker-1"] = registry.Worker{
 			"status":     "STARTING",
 			"agent":      "agy",
-			"host":       "dev@gce-dev",
-			"host_alias": "gce-dev",
+			"host":       "user@remote-host",
+			"host_alias": "remote-host",
 			"started_at": start.Format(time.RFC3339),
 			"window":     "@0",
 		}
@@ -95,10 +95,10 @@ func TestWatchdogIdleUnreportedConsecutiveDetectionLocalAndRemote(t *testing.T) 
 
 	probeCalls := 0
 	paneStates := map[string]PaneSnapshot{
-		"al-cn-p0": {
+		"rem-worker-1": {
 			State: PaneStateIdle,
-			Host:  "gce-dev",
-			Tail:  "Opened PR #826\nAll tests pass.\n> ",
+			Host:  "remote-host",
+			Tail:  "Opened PR #42\nAll tests pass.\n> ",
 		},
 		"local-prog": {
 			State: PaneStateIdle,
@@ -164,17 +164,17 @@ func TestWatchdogIdleUnreportedConsecutiveDetectionLocalAndRemote(t *testing.T) 
 		if ev.Kind != "error" || ev.Priority != "urgent" || ev.Subtype != "idle_unreported" {
 			t.Fatalf("unexpected UMB event metadata: kind=%q prio=%q subtype=%q", ev.Kind, ev.Priority, ev.Subtype)
 		}
-		if strings.Contains(ev.Text, "al-cn-p0") {
-			byText["al-cn-p0"] = ev
+		if strings.Contains(ev.Text, "rem-worker-1") {
+			byText["rem-worker-1"] = ev
 		} else if strings.Contains(ev.Text, "local-prog") {
 			byText["local-prog"] = ev
 		}
 	}
-	remEv, ok := byText["al-cn-p0"]
+	remEv, ok := byText["rem-worker-1"]
 	if !ok {
-		t.Fatalf("missing remote al-cn-p0 alert: %+v", evs)
+		t.Fatalf("missing remote rem-worker-1 alert: %+v", evs)
 	}
-	for _, want := range []string{"[curia 异常]", "al-cn-p0", "[gce-dev]", "STARTING", "curia report", "Opened PR #826"} {
+	for _, want := range []string{"[curia 异常]", "rem-worker-1", "[remote-host]", "STARTING", "curia report", "Opened PR #42"} {
 		if !strings.Contains(remEv.Text, want) {
 			t.Fatalf("remote idle alert missing %q: %q", want, remEv.Text)
 		}
@@ -275,9 +275,9 @@ func TestWatchdogStartingStall3mAnd15mRepeatEscalation(t *testing.T) {
 
 	regStore := registry.New(home)
 	_ = regStore.Update(func(reg *registry.Registry) error {
-		reg.Workers["al-cn-p0"] = registry.Worker{
+		reg.Workers["rem-worker-1"] = registry.Worker{
 			"status":     "STARTING",
-			"host":       "gce-dev",
+			"host":       "remote-host",
 			"started_at": start.Format(time.RFC3339),
 			"window":     "@0",
 		}
@@ -295,7 +295,7 @@ func TestWatchdogStartingStall3mAnd15mRepeatEscalation(t *testing.T) {
 		PaneStateCheck: func(_ context.Context, _ string, _ registry.Worker) PaneSnapshot {
 			return PaneSnapshot{
 				State: PaneStateWorking,
-				Host:  "gce-dev",
+				Host:  "remote-host",
 				Tail:  "Running go test ./...\n⣯ Working...",
 			}
 		},
@@ -350,7 +350,7 @@ func TestWatchdogStartingStall3mAnd15mRepeatEscalation(t *testing.T) {
 	}
 }
 
-func TestWatchdogNormalReportResetsTimersNoFalseAlarm(t *testing.T) {
+func TestWatchdogNormalReportAndSendResetTimersNoFalseAlarm(t *testing.T) {
 	home := t.TempDir()
 	start := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
 	clk := &fakeClock{now: start}
@@ -367,6 +367,20 @@ func TestWatchdogNormalReportResetsTimersNoFalseAlarm(t *testing.T) {
 			"status":     "STARTING",
 			"started_at": start.Format(time.RFC3339),
 			"window":     "@2",
+		}
+		reg.Workers["w-sent"] = registry.Worker{
+			"status":         "PROGRESS",
+			"started_at":     start.Add(-25 * time.Minute).Format(time.RFC3339),
+			"last_report_at": start.Add(-25 * time.Minute).Format(time.RFC3339),
+			"last_sent_at":   start.Format(time.RFC3339),
+			"window":         "@3",
+		}
+		reg.Workers["w-resumed"] = registry.Worker{
+			"status":         "PROGRESS",
+			"started_at":     start.Add(-30 * time.Minute).Format(time.RFC3339),
+			"last_report_at": start.Add(-30 * time.Minute).Format(time.RFC3339),
+			"resumed_at":     start.Format(time.RFC3339),
+			"window":         "@4",
 		}
 		return nil
 	})
@@ -386,26 +400,34 @@ func TestWatchdogNormalReportResetsTimersNoFalseAlarm(t *testing.T) {
 		},
 	})
 
-	// T+2m: 1st idle observation recorded (count=1), still under 3m stall.
-	clk.Advance(2 * time.Minute)
+	// T+10s: w-sent (just sent message) and w-resumed (just resumed via BackAtWork) must NOT
+	// false-alarm stall or idle based on old 25m/30m last_report_at!
+	clk.Advance(10 * time.Second)
+	if s := sched.Tick(); len(s.StalledWorkers) != 0 || len(s.IdleUnreportedWorkers) != 0 {
+		t.Fatalf("unexpected false alarm after send/resume: stalled=%v idle=%v", s.StalledWorkers, s.IdleUnreportedWorkers)
+	}
+
+	// T+2m: w-good gets 1st idle observation (count=1), still under 3m stall.
+	clk.Advance(1*time.Minute + 50*time.Second)
 	if s := sched.Tick(); len(s.IdleUnreportedWorkers) != 0 || len(s.StalledWorkers) != 0 {
 		t.Fatalf("unexpected early alert: %+v", s)
 	}
 
-	// T+2m30s: worker calls normal `curia report` with PROGRESS -> last_report_at & status updated!
+	// T+2m30s: w-good reports PROGRESS and w-sent receives another `curia send` -> both reset!
 	clk.Advance(30 * time.Second)
 	_ = regStore.Update(func(reg *registry.Registry) error {
 		reg.Workers["w-good"]["status"] = "PROGRESS"
 		reg.Workers["w-good"]["last_report_at"] = clk.Now().Format(time.RFC3339)
+		reg.Workers["w-sent"]["last_sent_at"] = clk.Now().Format(time.RFC3339)
+		reg.Workers["w-resumed"]["resumed_at"] = clk.Now().Format(time.RFC3339)
 		return nil
 	})
 
-	// T+3m30s (60s after report, 3m30s after start):
-	// STARTING stall MUST NOT fire; idle counter MUST have been reset so this is only idle #1!
+	// T+3m30s (60s after report/send): zero stalls, zero idle alerts (counters reset!).
 	clk.Advance(60 * time.Second)
 	s := sched.Tick()
 	if len(s.StalledWorkers) != 0 || len(s.IdleUnreportedWorkers) != 0 {
-		t.Fatalf("expected timers reset after normal report, got stalled=%v idle=%v", s.StalledWorkers, s.IdleUnreportedWorkers)
+		t.Fatalf("expected timers reset after report/send/resume, got stalled=%v idle=%v", s.StalledWorkers, s.IdleUnreportedWorkers)
 	}
 }
 

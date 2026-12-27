@@ -1572,7 +1572,7 @@ func latestWorkerActivityTime(w registry.Worker) (string, time.Time, bool) {
 	var bestRaw string
 	var bestTime time.Time
 	var ok bool
-	for _, field := range []string{"last_report_at", "woken_at", "started_at"} {
+	for _, field := range []string{"last_report_at", "last_sent_at", "resumed_at", "woken_at", "started_at"} {
 		raw := strings.TrimSpace(w.String(field))
 		if raw == "" {
 			continue

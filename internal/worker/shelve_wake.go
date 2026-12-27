@@ -679,7 +679,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 	mode := firstNonEmpty(w.String("mode"), "task")
 
 	if isRemote {
-		opCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		opCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
 		bridgeTok, err := m.ensureBridgeToken(name, true)
 		if err != nil {

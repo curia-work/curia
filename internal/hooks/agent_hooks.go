@@ -438,6 +438,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 	if fi, err := os.Stat(interrupted); err == nil {
 		if status != "completed" && e.now().Sub(fi.ModTime()).Seconds() < 30 {
 			idle()
+			e.clearStopNagCount(name)
 			_ = os.WriteFile(filepath.Join(d, "ended-unreported"), []byte(e.nowISO()), 0o644)
 			return jsonReply(proto.stopReply(""))
 		}
@@ -447,6 +448,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 	marker := filepath.Join(d, "reported")
 	if status == "error" && fileExists(marker) {
 		_ = os.Remove(marker)
+		e.clearStopNagCount(name)
 		idle()
 		e.appendLog(name, "api-error", fmt.Sprintf("%s: turn ended with status error after its final report; taken as the end", label))
 		if fileExists(filepath.Join(d, "finish")) {
@@ -457,6 +459,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 
 	if status == "error" {
 		idle()
+		e.clearStopNagCount(name)
 		_ = os.WriteFile(filepath.Join(d, "ended-error"), []byte(e.nowISO()), 0o644)
 		said := ""
 		if proto.name == "cursor" {

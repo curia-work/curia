@@ -652,9 +652,9 @@ sock="$HOME/.curia-remote/agent.sock"
 if [ -S "$sock" ]; then
   sock_exists=1
   sock_live=0
-  if command -v pgrep >/dev/null 2>&1 && pgrep -f 'remote-agent' >/dev/null 2>&1; then
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f '(^|/)curia[[:space:]]+remote-agent([[:space:]]|$)' >/dev/null 2>&1; then
     sock_live=1
-  elif command -v ps >/dev/null 2>&1 && command -v grep >/dev/null 2>&1 && ps -ef 2>/dev/null | grep -F 'remote-agent' | grep -v grep >/dev/null 2>&1; then
+  elif command -v ps >/dev/null 2>&1 && command -v grep >/dev/null 2>&1 && ps -eo args 2>/dev/null | grep -E '(^|/)curia[[:space:]]+remote-agent([[:space:]]|$)' | grep -v grep >/dev/null 2>&1; then
     sock_live=1
   fi
 else

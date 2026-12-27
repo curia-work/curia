@@ -645,6 +645,7 @@ func (e *Engine) BackAtWork(name string, newTurn bool) {
 			summary = cfg.Tr(fmt.Sprintf("在做新的一轮（上次 %s：%s）", was, old), fmt.Sprintf("on a new turn (last %s: %s)", was, old))
 		}
 		w["status"] = "PROGRESS"
+		w["resumed_at"] = e.nowISO()
 		w["pending_ask"] = nil
 		w["last_summary"] = truncateRunes(summary, 200)
 		if staged != nil {

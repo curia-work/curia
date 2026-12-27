@@ -17,6 +17,7 @@ import (
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/daemon"
 	"github.com/curia-work/curia/internal/tuiui"
+	"golang.org/x/sys/unix"
 )
 
 const daemonUsageText = `usage: curia daemon {start|stop|status|run|restart} [options]
@@ -292,6 +293,18 @@ func sanitizeDaemonEnv(environ []string, home string) []string {
 }
 
 func startGoDaemonDetached(cmdName, home, host string, port int, sock, distDir string, noUDS, tmuxCC, jsonOut bool) int {
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", home, err)
+		return 1
+	}
+	lockPath := filepath.Join(home, ".daemon-start.lock")
+	if fd, lerr := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600); lerr == nil {
+		_ = unix.Flock(fd, unix.LOCK_EX)
+		defer func() {
+			_ = unix.Flock(fd, unix.LOCK_UN)
+			_ = syscall.Close(fd)
+		}()
+	}
 	if info, err := daemon.ReadDaemonInfo(home); err == nil {
 		if checkDaemonHealth(info.URL) {
 			if jsonOut {
@@ -301,10 +314,6 @@ func startGoDaemonDetached(cmdName, home, host string, port int, sock, distDir s
 			}
 			return 0
 		}
-	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", home, err)
-		return 1
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -353,13 +362,15 @@ func startGoDaemonDetached(cmdName, home, host string, port int, sock, distDir s
 	// Wait up to 5s for daemon.json + /api/health
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if info, err := daemon.ReadDaemonInfo(home); err == nil && info.PID == cmd.Process.Pid && checkDaemonHealth(info.URL) {
-			if jsonOut {
-				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": true, "info": info})
-			} else {
-				fmt.Printf("started curia %s on %s (pid=%d, uds=%s, runtime=go)\n", cmdName, info.URL, info.PID, info.ControlSock)
+		if info, err := daemon.ReadDaemonInfo(home); err == nil && info.PID > 0 && checkDaemonHealth(info.URL) {
+			if info.PID == cmd.Process.Pid || !daemon.PIDAlive(cmd.Process.Pid) {
+				if jsonOut {
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": true, "info": info})
+				} else {
+					fmt.Printf("started curia %s on %s (pid=%d, uds=%s, runtime=go)\n", cmdName, info.URL, info.PID, info.ControlSock)
+				}
+				return 0
 			}
-			return 0
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

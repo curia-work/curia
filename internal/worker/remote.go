@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -27,6 +28,7 @@ import (
 	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 const defaultRemoteTmuxSession = "curia-remote"
@@ -445,54 +447,136 @@ func (m *Manager) daemonUDSAlive(ctx context.Context, sock string) bool {
 	return err == nil && resp != nil && resp.Error == nil
 }
 
+func (m *Manager) withDaemonStartLock(fn func() error) error {
+	if err := os.MkdirAll(m.Home, 0o700); err != nil {
+		return err
+	}
+	// Distinct from daemon_cmd.go's `.daemon-start.lock` so invoking `curia daemon start`
+	// as a child process while holding this lock can never self-deadlock.
+	lockPath := filepath.Join(m.Home, ".daemon-autostart.lock")
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open daemon start lock: %w", err)
+	}
+	defer syscall.Close(fd)
+	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+		return fmt.Errorf("flock daemon start lock: %w", err)
+	}
+	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
+	return fn()
+}
+
+func tcpPortAvailable(host string, port int) bool {
+	if port <= 0 {
+		return true
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
 func (m *Manager) ensureLocalDaemonRunning(ctx context.Context, cfg *config.Config) (string, error) {
 	sock := config.ControlSocketPath(m.Home)
 	if m.daemonUDSAlive(ctx, sock) {
 		return sock, nil
 	}
 
-	if m.StartDaemonFn != nil {
-		if err := m.StartDaemonFn(ctx); err != nil {
-			return "", fmt.Errorf("auto-start local curia daemon failed: %w", err)
-		}
-	} else {
-		host := "127.0.0.1"
-		port := 17830
-		if cfg != nil {
-			if strings.TrimSpace(cfg.DaemonHost) != "" {
-				host = strings.TrimSpace(cfg.DaemonHost)
-			}
-			if cfg.DaemonPort > 0 {
-				port = cfg.DaemonPort
-			}
-		}
-		startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		cmd := exec.CommandContext(startCtx, m.CuriaBin, "daemon", "start",
-			"--home", m.Home,
-			"--host", host,
-			"--port", strconv.Itoa(port),
-		)
-		out, err := cmd.CombinedOutput()
-		cancel()
-		if err != nil {
-			return "", fmt.Errorf("auto-start local curia daemon failed: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-	}
-
-	deadline := m.Now().Add(8 * time.Second)
-	for {
+	var readySock string
+	err := m.withDaemonStartLock(func() error {
+		// Double-check after acquiring the per-home lock in case a concurrent spawn/wake started it.
 		sock = config.ControlSocketPath(m.Home)
 		if m.daemonUDSAlive(ctx, sock) {
-			return sock, nil
+			readySock = sock
+			return nil
 		}
-		if err := ctx.Err(); err != nil {
-			return "", fmt.Errorf("waiting for local curia daemon UDS socket %s: %w", sock, err)
+
+		if m.StartDaemonFn != nil {
+			if err := m.StartDaemonFn(ctx); err != nil {
+				// Re-check UDS in case another process started the daemon concurrently.
+				sock = config.ControlSocketPath(m.Home)
+				if m.daemonUDSAlive(ctx, sock) {
+					readySock = sock
+					return nil
+				}
+				return fmt.Errorf("auto-start local curia daemon failed: %w", err)
+			}
+		} else {
+			host := "127.0.0.1"
+			port := 17830
+			if cfg != nil {
+				if strings.TrimSpace(cfg.DaemonHost) != "" {
+					host = strings.TrimSpace(cfg.DaemonHost)
+				}
+				if cfg.DaemonPort > 0 {
+					port = cfg.DaemonPort
+				}
+			}
+			// If the default/configured port is already bound (e.g. another CURIA_HOME or service),
+			// fall back to an ephemeral free port (--port 0) instead of failing on bind conflict.
+			if port > 0 && !tcpPortAvailable(host, port) {
+				port = 0
+			}
+			runStart := func(p int) (string, error) {
+				startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(startCtx, m.CuriaBin, "daemon", "start",
+					"--home", m.Home,
+					"--host", host,
+					"--port", strconv.Itoa(p),
+				)
+				out, err := cmd.CombinedOutput()
+				return strings.TrimSpace(string(out)), err
+			}
+			outStr, err := runStart(port)
+			if err != nil {
+				sock = config.ControlSocketPath(m.Home)
+				if m.daemonUDSAlive(ctx, sock) {
+					readySock = sock
+					return nil
+				}
+				// Retry once with ephemeral port 0 if a racing process grabbed the port.
+				if port > 0 {
+					if out2, err2 := runStart(0); err2 == nil {
+						err = nil
+					} else {
+						outStr = out2
+						err = err2
+					}
+				}
+				if err != nil {
+					sock = config.ControlSocketPath(m.Home)
+					if m.daemonUDSAlive(ctx, sock) {
+						readySock = sock
+						return nil
+					}
+					return fmt.Errorf("auto-start local curia daemon failed: %v (%s)", err, outStr)
+				}
+			}
 		}
-		if !m.Now().Before(deadline) {
-			return "", fmt.Errorf("local curia daemon did not become ready on %s within 8s; run `curia daemon start` and retry", sock)
+
+		deadline := m.Now().Add(8 * time.Second)
+		for {
+			sock = config.ControlSocketPath(m.Home)
+			if m.daemonUDSAlive(ctx, sock) {
+				readySock = sock
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("waiting for local curia daemon UDS socket %s: %w", sock, err)
+			}
+			if !m.Now().Before(deadline) {
+				return fmt.Errorf("local curia daemon did not become ready on %s within 8s; run `curia daemon start` and retry", sock)
+			}
+			m.Sleep(200 * time.Millisecond)
 		}
-		m.Sleep(200 * time.Millisecond)
+	})
+	if err != nil {
+		return "", err
 	}
+	return readySock, nil
 }
 
 func (m *Manager) waitRemoteBridgeSocket(ctx context.Context, client *ssh.Client, sockPath string) error {

@@ -1111,6 +1111,7 @@ func (s *Service) SendMessage(rawName, text string, force bool) (map[string]any,
 	_ = s.Registry.Update(func(reg *registry.Registry) error {
 		reg.Focus = name
 		if rw := reg.Workers[name]; rw != nil {
+			rw["last_sent_at"] = time.Now().Format(time.RFC3339)
 			if rw.String("status") == "NEED_DECISION" || rw.String("status") == "WAITING_PERMISSION" {
 				rw["status"] = "PROGRESS"
 				rw["pending_ask"] = nil
