@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  zero-python-gate:
-    name: Zero-Python Static Gate, Vet & Race Tests
+  go-vet-race:
+    name: Go Vet & Race Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,8 +36,8 @@ jobs:
         run: |
           TMUX_TMPDIR=$(mktemp -d /tmp/ct-XXXXXX) env -u TMUX -u TMUX_PANE go test -race -count=1 ./internal/... ./cmd/...
 
-  go-test-alpine:
-    name: Zero-Python Alpine Static Build & Full E2E
+  go-alpine-e2e:
+    name: Alpine Static Build & E2E
     runs-on: ubuntu-latest
     container:
       image: golang:1.27-alpine

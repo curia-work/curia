@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Validate Release Metadata, Zero-Python Gate & Build Web UI
+    name: Validate Release Metadata & Build Web UI
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
