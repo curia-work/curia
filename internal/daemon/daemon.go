@@ -151,10 +151,11 @@ type Daemon struct {
 	secTmuxCacheVal   bool
 	secTmuxCacheAt    time.Time
 
-	transcriptWatchMu  sync.Mutex
-	watchedTranscripts map[string]map[string]bool
-	transcriptStats    map[string]transcriptFileSig
-	viewedSessions     map[string]struct{}
+	transcriptWatchMu     sync.Mutex
+	watchedTranscripts    map[string]map[string]bool
+	sessionTranscriptPath map[string]string
+	transcriptStats       map[string]transcriptFileSig
+	viewedSessions        map[string]time.Time
 
 	agyQuotaRefreshing atomic.Bool
 

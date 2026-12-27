@@ -12,7 +12,10 @@ import (
 	"github.com/curia-work/curia/internal/registry"
 )
 
-const defaultTranscriptPollInterval = 2 * time.Second
+const (
+	defaultTranscriptPollInterval = 2 * time.Second
+	maxViewedTranscriptSessions   = 16
+)
 
 type transcriptFileSig struct {
 	exists          bool
@@ -43,16 +46,46 @@ func normalizeWatchPath(path string) string {
 	return clean
 }
 
+func (d *Daemon) pruneViewedSessionsLocked(limit int) {
+	if limit <= 0 || len(d.viewedSessions) <= limit {
+		return
+	}
+	type viewedEntry struct {
+		name string
+		at   time.Time
+	}
+	entries := make([]viewedEntry, 0, len(d.viewedSessions))
+	for name, at := range d.viewedSessions {
+		if name == "secretary" {
+			continue
+		}
+		entries = append(entries, viewedEntry{name: name, at: at})
+	}
+	if len(entries) <= limit {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].at.Equal(entries[j].at) {
+			return entries[i].name > entries[j].name
+		}
+		return entries[i].at.After(entries[j].at)
+	})
+	for _, ev := range entries[limit:] {
+		delete(d.viewedSessions, ev.name)
+	}
+}
+
 func (d *Daemon) recordViewedSession(session string) {
 	s := strings.TrimSpace(session)
-	if s == "" {
+	if s == "" || s == "secretary" {
 		return
 	}
 	d.transcriptWatchMu.Lock()
 	if d.viewedSessions == nil {
-		d.viewedSessions = map[string]struct{}{}
+		d.viewedSessions = map[string]time.Time{}
 	}
-	d.viewedSessions[s] = struct{}{}
+	d.viewedSessions[s] = time.Now()
+	d.pruneViewedSessionsLocked(maxViewedTranscriptSessions)
 	d.transcriptWatchMu.Unlock()
 }
 
@@ -68,15 +101,41 @@ func (d *Daemon) registerTranscriptWatch(sessionName, rawPath string) {
 			pathsToWatch = append(pathsToWatch, realAbs)
 		}
 	}
+	watchSet := make(map[string]bool, len(pathsToWatch))
+	for _, p := range pathsToWatch {
+		watchSet[p] = true
+	}
 
 	var newlyAdded []string
+	var rolloverNotify bool
+
 	d.transcriptWatchMu.Lock()
 	if d.watchedTranscripts == nil {
 		d.watchedTranscripts = map[string]map[string]bool{}
 	}
+	if d.sessionTranscriptPath == nil {
+		d.sessionTranscriptPath = map[string]string{}
+	}
 	if d.transcriptStats == nil {
 		d.transcriptStats = map[string]transcriptFileSig{}
 	}
+
+	prevPath, hadPrev := d.sessionTranscriptPath[sessionName]
+	pathSwitched := hadPrev && prevPath != "" && prevPath != abs
+	if pathSwitched {
+		for p, sessSet := range d.watchedTranscripts {
+			if watchSet[p] {
+				continue
+			}
+			delete(sessSet, sessionName)
+			if len(sessSet) == 0 {
+				delete(d.watchedTranscripts, p)
+				delete(d.transcriptStats, p)
+			}
+		}
+	}
+	d.sessionTranscriptPath[sessionName] = abs
+
 	for _, p := range pathsToWatch {
 		sessSet := d.watchedTranscripts[p]
 		if sessSet == nil {
@@ -89,11 +148,47 @@ func (d *Daemon) registerTranscriptWatch(sessionName, rawPath string) {
 			d.transcriptStats[p] = statTranscriptFile(p)
 		}
 	}
+	if pathSwitched {
+		sig := statTranscriptFile(abs)
+		d.transcriptStats[abs] = sig
+		if sig.exists && sig.size > 0 {
+			rolloverNotify = true
+		}
+	}
 	d.transcriptWatchMu.Unlock()
 
 	if d.FSWatch != nil {
 		for _, p := range newlyAdded {
 			_ = d.FSWatch.AddTranscriptLazy(p)
+		}
+	}
+	if rolloverNotify {
+		d.broadcastTurnsUpdated(map[string]string{sessionName: abs}, "rollover")
+	}
+}
+
+func (d *Daemon) pruneTranscriptWatches(keepSessions map[string]bool) {
+	d.transcriptWatchMu.Lock()
+	defer d.transcriptWatchMu.Unlock()
+	for sname := range d.sessionTranscriptPath {
+		if !keepSessions[sname] {
+			delete(d.sessionTranscriptPath, sname)
+		}
+	}
+	for p, sessSet := range d.watchedTranscripts {
+		for sname := range sessSet {
+			if !keepSessions[sname] {
+				delete(sessSet, sname)
+			}
+		}
+		if len(sessSet) == 0 {
+			delete(d.watchedTranscripts, p)
+			delete(d.transcriptStats, p)
+		}
+	}
+	for p := range d.transcriptStats {
+		if _, ok := d.watchedTranscripts[p]; !ok {
+			delete(d.transcriptStats, p)
 		}
 	}
 }
@@ -112,7 +207,7 @@ func (d *Daemon) ensureSessionTranscriptWatch(session, engine string, meta regis
 }
 
 // syncTranscriptWatches resolves and registers watches for secretary, active workers,
-// and any sessions recently opened by Workbench clients.
+// and a bounded set of recently viewed sessions, pruning stale inactive watches.
 func (d *Daemon) syncTranscriptWatches() {
 	if d.isStopped() {
 		return
@@ -129,6 +224,7 @@ func (d *Daemon) syncTranscriptWatches() {
 
 	reg, _ := d.Registry.Read()
 	d.transcriptWatchMu.Lock()
+	d.pruneViewedSessionsLocked(maxViewedTranscriptSessions)
 	viewed := make([]string, 0, len(d.viewedSessions))
 	for s := range d.viewedSessions {
 		if s != "secretary" {
@@ -137,7 +233,7 @@ func (d *Daemon) syncTranscriptWatches() {
 	}
 	d.transcriptWatchMu.Unlock()
 
-	seen := map[string]bool{"secretary": true}
+	keepSessions := map[string]bool{"secretary": true}
 	if reg != nil {
 		for name, w := range reg.Workers {
 			st := strings.ToUpper(strings.TrimSpace(w.String("status")))
@@ -148,21 +244,24 @@ func (d *Daemon) syncTranscriptWatches() {
 			if eng == "" {
 				eng = "claude"
 			}
-			seen[name] = true
+			keepSessions[name] = true
 			if p := resolver.ResolveTranscriptPath(d.Home, name, eng, w); p != "" {
 				d.registerTranscriptWatch(name, p)
 			}
 		}
 	}
 	for _, sname := range viewed {
-		if seen[sname] {
+		if keepSessions[sname] {
 			continue
 		}
+		keepSessions[sname] = true
 		meta, eng := d.sessionMetaAndEngine(sname)
 		if p := resolver.ResolveTranscriptPath(d.Home, sname, eng, meta); p != "" {
 			d.registerTranscriptWatch(sname, p)
 		}
 	}
+
+	d.pruneTranscriptWatches(keepSessions)
 }
 
 func (d *Daemon) handleTranscriptBatch(paths []string) {
@@ -178,8 +277,8 @@ func (d *Daemon) handleTranscriptBatch(paths []string) {
 			continue
 		}
 		sig := statTranscriptFile(p)
-		d.transcriptStats[p] = sig
 		if sessions, ok := d.watchedTranscripts[p]; ok {
+			d.transcriptStats[p] = sig
 			for sname := range sessions {
 				affected[sname] = p
 			}
@@ -187,8 +286,8 @@ func (d *Daemon) handleTranscriptBatch(paths []string) {
 		if realP, err := filepath.EvalSymlinks(p); err == nil {
 			realAbs := normalizeWatchPath(realP)
 			if realAbs != "" && realAbs != p {
-				d.transcriptStats[realAbs] = sig
 				if sessions, ok := d.watchedTranscripts[realAbs]; ok {
+					d.transcriptStats[realAbs] = sig
 					for sname := range sessions {
 						affected[sname] = realAbs
 					}
@@ -266,7 +365,9 @@ func (d *Daemon) pollWatchedTranscriptStats() {
 	if len(updatedSigs) > 0 {
 		d.transcriptWatchMu.Lock()
 		for p, sig := range updatedSigs {
-			d.transcriptStats[p] = sig
+			if _, stillWatched := d.watchedTranscripts[p]; stillWatched {
+				d.transcriptStats[p] = sig
+			}
 		}
 		d.transcriptWatchMu.Unlock()
 	}

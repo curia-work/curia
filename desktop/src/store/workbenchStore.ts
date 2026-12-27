@@ -410,12 +410,52 @@ function reconcileDaemonState(
     const { uptime_sec: _ignored, ...rest } = srv;
     return rest;
   };
+  const stripVolatileCost = (
+    c: DaemonState['cost'] | DaemonState['cost_today'],
+  ) => {
+    if (!c || typeof c !== 'object') return c;
+    const stripBuckets = (buckets: unknown[]) =>
+      buckets.map((b) => {
+        if (!b || typeof b !== 'object') return b;
+        const { reset_in_seconds: _ignoredReset, ...restB } = b as Record<
+          string,
+          unknown
+        >;
+        return restB;
+      });
+    const raw = c as unknown as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...raw };
+    if (Array.isArray(raw.buckets)) {
+      next.buckets = stripBuckets(raw.buckets);
+    }
+    if (raw.quota && typeof raw.quota === 'object') {
+      const q = raw.quota as Record<string, unknown>;
+      next.quota = {
+        ...q,
+        ...(Array.isArray(q.buckets) ? { buckets: stripBuckets(q.buckets) } : {}),
+      };
+    }
+    if (raw.budget && typeof raw.budget === 'object') {
+      const { time_used_ratio: _ignoredRatio, ...restBudget } = raw.budget as Record<
+        string,
+        unknown
+      >;
+      next.budget = restBudget;
+    }
+    return next;
+  };
   const serverSame = areJsonValuesEqual(
     stripVolatileServer(prev.server),
     stripVolatileServer(next.server),
   );
-  const costSame = areJsonValuesEqual(prev.cost, next.cost);
-  const costTodaySame = areJsonValuesEqual(prev.cost_today, next.cost_today);
+  const costSame = areJsonValuesEqual(
+    stripVolatileCost(prev.cost),
+    stripVolatileCost(next.cost),
+  );
+  const costTodaySame = areJsonValuesEqual(
+    stripVolatileCost(prev.cost_today),
+    stripVolatileCost(next.cost_today),
+  );
   const remoteHostsSame = areJsonValuesEqual(prev.remote_hosts, next.remote_hosts);
   const queueSame = areJsonValuesEqual(prev.queue, next.queue);
   const decisionsSame = areJsonValuesEqual(prev.decisions, next.decisions);
@@ -452,20 +492,36 @@ function reconcileDaemonState(
 
 const turnsSyncInFlight = new Set<string>();
 const turnsSyncPending = new Set<string>();
+const turnsFetchSeqBySession = new Map<string, number>();
+const turnsFullFetchSeqBySession = new Map<string, number>();
+
+function nextTurnsFetchSeq(key: string): number {
+  const next = (turnsFetchSeqBySession.get(key) ?? 0) + 1;
+  turnsFetchSeqBySession.set(key, next);
+  return next;
+}
+
+function nextTurnsFullFetchSeq(key: string): number {
+  const next = (turnsFullFetchSeqBySession.get(key) ?? 0) + 1;
+  turnsFullFetchSeqBySession.set(key, next);
+  return next;
+}
 
 function mergeSessionTurnsResponse(
   prev: SessionTurnsResponse | undefined,
   incoming: SessionTurnsResponse,
   isDelta: boolean,
+  baseOffset?: number,
 ): SessionTurnsResponse {
   if (!prev) {
     return incoming;
   }
+  const refOffset = typeof baseOffset === 'number' ? baseOffset : prev.offset;
   const offsetRewound =
     isDelta &&
     typeof incoming.offset === 'number' &&
-    typeof prev.offset === 'number' &&
-    incoming.offset < prev.offset;
+    typeof refOffset === 'number' &&
+    incoming.offset < refOffset;
   const pathChanged = Boolean(isDelta && incoming.path && prev.path && incoming.path !== prev.path);
   const useDelta = isDelta && !offsetRewound && !pathChanged;
 
@@ -1739,6 +1795,10 @@ function cleanupActiveConnection(): number {
   clearAllPendingReplyTimers();
   clearAllPendingOutgoingTimers();
   clearAllPendingDialogNotifications();
+  turnsSyncInFlight.clear();
+  turnsSyncPending.clear();
+  turnsFetchSeqBySession.clear();
+  turnsFullFetchSeqBySession.clear();
   return singleActiveConnectionGen;
 }
 
@@ -2944,6 +3004,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
 
+    const fetchSeq = nextTurnsFetchSeq(selectedKey);
+    const fullFetchSeq = nextTurnsFullFetchSeq(selectedKey);
     try {
       const [turns, inspector] = await Promise.all([
         client.getSessionTurns(sessionName),
@@ -2953,6 +3015,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return;
       }
       const key = sessionCacheKey(serverId, sessionName);
+      if ((turnsFullFetchSeqBySession.get(key) ?? 0) !== fullFetchSeq) {
+        return;
+      }
       const mergedInspector: SessionInspector = {
         ...inspector,
         steps:
@@ -2965,6 +3030,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : turns.live_subtasks ?? [],
       };
       set((state) => {
+        if ((turnsFullFetchSeqBySession.get(key) ?? 0) !== fullFetchSeq) {
+          return state;
+        }
+        // Keep fetchSeq monotonic even if an earlier delta was in flight
+        if ((turnsFetchSeqBySession.get(key) ?? 0) < fetchSeq) {
+          turnsFetchSeqBySession.set(key, fetchSeq);
+        }
         const activeKey = sessionCacheKey(
           state.selectedServerId,
           state.activeSessionName,
@@ -3805,12 +3877,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (queuedItem) {
         schedulePendingOutgoingStaleTimer(key, clientId, queuedItem.createdAt);
       }
+      const postSendGen = singleActiveConnectionGen;
       setTimeout(() => {
+        if (singleActiveConnectionGen !== postSendGen) return;
         const activeClient = getDaemonClient(targetServerId);
         if (!activeClient || activeClient !== client) return;
+        const postSendSeq = nextTurnsFetchSeq(key);
+        const postSendFullSeq = nextTurnsFullFetchSeq(key);
         void activeClient
           .getSessionTurns(targetSessionName)
           .then((fresh) => {
+            if (
+              singleActiveConnectionGen !== postSendGen ||
+              (turnsFullFetchSeqBySession.get(key) ?? 0) !== postSendFullSeq ||
+              (turnsFetchSeqBySession.get(key) ?? 0) !== postSendSeq
+            ) {
+              return;
+            }
             set((s) => {
               const activeKey = sessionCacheKey(
                 s.selectedServerId,
@@ -4021,12 +4104,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       schedulePendingOutgoingStaleTimer(finalKey, clientId, queuedReviewItem.createdAt);
     }
 
+    const postReviewGen = singleActiveConnectionGen;
     setTimeout(() => {
+      if (singleActiveConnectionGen !== postReviewGen) return;
       const activeClient = getDaemonClient(targetServerId);
       if (!activeClient || activeClient !== client) return;
+      const postReviewSeq = nextTurnsFetchSeq(finalKey);
+      const postReviewFullSeq = nextTurnsFullFetchSeq(finalKey);
       void activeClient
         .getSessionTurns(finalSession)
         .then((fresh) => {
+          if (
+            singleActiveConnectionGen !== postReviewGen ||
+            (turnsFullFetchSeqBySession.get(finalKey) ?? 0) !== postReviewFullSeq ||
+            (turnsFetchSeqBySession.get(finalKey) ?? 0) !== postReviewSeq
+          ) {
+            return;
+          }
           set((s) => {
             const activeKey = sessionCacheKey(
               s.selectedServerId,
@@ -4791,6 +4885,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const reqGen = singleActiveConnectionGen;
     const cached = state.turnsCache[key];
     const afterCursor = cached?.next_after;
+    const baseOffset = cached?.offset;
+    const basePath = cached?.path;
+    const fetchSeq = nextTurnsFetchSeq(key);
+    const isBaselineStale = (cur: SessionTurnsResponse | undefined): boolean => {
+      if (!afterCursor) return false;
+      if (cur === cached) return false;
+      if (cur?.next_after !== afterCursor) return true;
+      if (
+        typeof baseOffset === 'number' &&
+        typeof cur?.offset === 'number' &&
+        cur.offset !== baseOffset
+      ) {
+        return true;
+      }
+      if (basePath && cur?.path && cur.path !== basePath) {
+        return true;
+      }
+      return false;
+    };
     try {
       let fresh = afterCursor
         ? await client.getSessionTurns(targetSessionName, { after: afterCursor })
@@ -4798,6 +4911,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (singleActiveConnectionGen !== reqGen) return;
 
       const curBeforeMerge = get().turnsCache[key];
+      const seqSuperseded = (turnsFetchSeqBySession.get(key) ?? 0) !== fetchSeq;
+      const baselineStale = isBaselineStale(curBeforeMerge);
+      if (afterCursor && (seqSuperseded || baselineStale)) {
+        // Cache was updated (e.g., by a full selectSession fetch) while this delta was in flight.
+        // Discard the stale partial delta to never overwrite full history; if no newer sync superseded
+        // us yet, schedule one follow-up sync against the new baseline.
+        if (!seqSuperseded && baselineStale) {
+          turnsSyncPending.add(key);
+        }
+        return;
+      }
+      if (!afterCursor && seqSuperseded) {
+        return;
+      }
+
       const rolledToNewPath = Boolean(
         afterCursor &&
           curBeforeMerge?.path &&
@@ -4806,16 +4934,29 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       );
       if (rolledToNewPath) {
         fresh = await client.getSessionTurns(targetSessionName);
-        if (singleActiveConnectionGen !== reqGen) return;
+        if (
+          singleActiveConnectionGen !== reqGen ||
+          (turnsFetchSeqBySession.get(key) ?? 0) !== fetchSeq
+        ) {
+          return;
+        }
       }
 
+      const useDeltaMerge = Boolean(afterCursor) && !rolledToNewPath;
       set((s) => {
-        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
         const cur = s.turnsCache[key];
+        if ((turnsFetchSeqBySession.get(key) ?? 0) !== fetchSeq) {
+          return s;
+        }
+        if (useDeltaMerge && isBaselineStale(cur)) {
+          return s;
+        }
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
         const merged = mergeSessionTurnsResponse(
           cur,
           fresh,
-          Boolean(afterCursor) && !rolledToNewPath,
+          useDeltaMerge,
+          baseOffset,
         );
         const nextPendingReply = reconcilePendingReplyAfterTurnsFetch(
           s.pendingReplyBySession,
@@ -4852,14 +4993,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     } catch {
       // ignore transient sync errors; subsequent WS events will retry
     } finally {
-      turnsSyncInFlight.delete(key);
-      if (turnsSyncPending.delete(key) && singleActiveConnectionGen === reqGen) {
-        const curState = get();
-        if (
-          curState.selectedServerId === targetServerId &&
-          curState.activeSessionName === targetSessionName
-        ) {
-          void get().syncActiveSessionTurns(targetServerId, targetSessionName);
+      if (singleActiveConnectionGen === reqGen) {
+        turnsSyncInFlight.delete(key);
+        if (turnsSyncPending.delete(key)) {
+          const curState = get();
+          if (
+            curState.selectedServerId === targetServerId &&
+            curState.activeSessionName === targetSessionName
+          ) {
+            void get().syncActiveSessionTurns(targetServerId, targetSessionName);
+          }
         }
       }
     }
@@ -5032,7 +5175,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const reason = String(payload.reason || '');
       const liveAfter = get();
       if (
-        (stateChanged || reason === 'transcript.updated') &&
+        stateChanged &&
+        reason !== 'transcript.updated' &&
         liveAfter.selectedServerId === serverId &&
         liveAfter.activeSessionName &&
         liveAfter.turnsCache[sessionCacheKey(serverId, liveAfter.activeSessionName)]

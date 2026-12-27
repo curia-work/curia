@@ -459,4 +459,273 @@ describe('Workbench 7-Item Polish UX & Real-Time Sync', () => {
       expect.objectContaining({ cwd: '/home/dev/github/curia' }),
     );
   });
+
+  it('PR #15 P1-2: late incremental delta does not overwrite newer full selectSession history, and connection switch clears sync state', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const sid = useWorkbenchStore.getState().selectedServerId;
+    const client = getDaemonClient(sid)!;
+    const key = `${sid}::secretary`;
+
+    const initialTurn: Turn = {
+      turn_id: 't-1',
+      role: 'user',
+      timestamp: '2026-12-27T10:00:00Z',
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: 'First message' }],
+    };
+    const fullTurns: Turn[] = [
+      initialTurn,
+      {
+        turn_id: 't-2',
+        role: 'assistant',
+        timestamp: '2026-12-27T10:00:05Z',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: 'Second full message' }],
+      },
+      {
+        turn_id: 't-3',
+        role: 'user',
+        timestamp: '2026-12-27T10:00:10Z',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: 'Third full message' }],
+      },
+    ];
+    const stalePartialDeltaTurn: Turn = {
+      turn_id: 't-partial-2',
+      role: 'assistant',
+      timestamp: '2026-12-27T10:00:03Z',
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: 'Stale partial delta only' }],
+    };
+
+    useWorkbenchStore.setState((s) => ({
+      activeSessionName: 'secretary',
+      turnsCache: {
+        ...s.turnsCache,
+        [key]: {
+          session: 'secretary',
+          engine: 'agy',
+          path: '/tmp/agy/brain/conv-1/transcript.jsonl',
+          turns: [initialTurn],
+          tui_state: { status: 'idle' },
+          next_after: 'offset:100',
+          offset: 100,
+        },
+      },
+    }));
+
+    let resolveDelta!: (v: SessionTurnsResponse) => void;
+    const deltaPromise = new Promise<SessionTurnsResponse>((resolve) => {
+      resolveDelta = resolve;
+    });
+
+    vi.spyOn(client, 'getSessionTurns').mockImplementation((_sess, opts) => {
+      if (opts?.after === 'offset:100') {
+        return deltaPromise;
+      }
+      return Promise.resolve({
+        session: 'secretary',
+        engine: 'agy',
+        path: '/tmp/agy/brain/conv-1/transcript.jsonl',
+        turns: fullTurns,
+        tui_state: { status: 'idle' },
+        next_after: 'offset:500',
+        offset: 500,
+      });
+    });
+
+    // 1. Start incremental sync against offset:100 (stays in-flight)
+    const syncPromise = useWorkbenchStore
+      .getState()
+      .syncActiveSessionTurns(sid, 'secretary');
+
+    // 2. While delta is in-flight, selectSession completes a full fetch advancing to offset:500
+    await useWorkbenchStore.getState().selectSession(sid, 'secretary', {
+      resetBreadcrumbs: false,
+    });
+    expect(useWorkbenchStore.getState().turnsCache[key]?.offset).toBe(500);
+    expect(useWorkbenchStore.getState().turnsCache[key]?.turns).toHaveLength(3);
+
+    // 3. Now the stale delta arrives late with offset:200 (< 500) and only 1 partial turn
+    resolveDelta({
+      session: 'secretary',
+      engine: 'agy',
+      path: '/tmp/agy/brain/conv-1/transcript.jsonl',
+      turns: [stalePartialDeltaTurn],
+      tui_state: { status: 'idle' },
+      next_after: 'offset:200',
+      offset: 200,
+    });
+    await syncPromise;
+
+    // Full history (3 turns @ offset:500) MUST remain intact and NOT be overwritten by partial delta!
+    const finalCache = useWorkbenchStore.getState().turnsCache[key];
+    expect(finalCache?.offset).toBe(500);
+    expect(finalCache?.next_after).toBe('offset:500');
+    expect(finalCache?.turns).toEqual(fullTurns);
+
+    // 4. Connection switch (enterDemoMode -> cleanupActiveConnection) clears in-flight guard so new sync works
+    let resolveOrphan!: (v: SessionTurnsResponse) => void;
+    const orphanPromise = new Promise<SessionTurnsResponse>((resolve) => {
+      resolveOrphan = resolve;
+    });
+    vi.spyOn(client, 'getSessionTurns').mockReturnValueOnce(orphanPromise);
+    const orphanSync = useWorkbenchStore
+      .getState()
+      .syncActiveSessionTurns(sid, 'secretary');
+
+    // Re-enter demo mode (triggers cleanupActiveConnection, bumping connection gen & clearing maps)
+    await useWorkbenchStore.getState().enterDemoMode();
+    const newSid = useWorkbenchStore.getState().selectedServerId;
+    const newClient = getDaemonClient(newSid)!;
+    const newSpy = vi.spyOn(newClient, 'getSessionTurns');
+
+    // Resolving old orphan request must NOT interfere with new connection
+    resolveOrphan({
+      session: 'secretary',
+      engine: 'agy',
+      turns: [stalePartialDeltaTurn],
+      tui_state: { status: 'idle' },
+      next_after: 'offset:999',
+      offset: 999,
+    });
+    await orphanSync;
+
+    await useWorkbenchStore.getState().syncActiveSessionTurns(newSid, 'secretary');
+    expect(newSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('PR #15 P2-1: ignores duplicate transcript.updated state fetch and strips volatile countdown fields in reconcileDaemonState', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const sid = useWorkbenchStore.getState().selectedServerId;
+    const client = getDaemonClient(sid)!;
+    const key = `${sid}::secretary`;
+
+    const existingTurn: Turn = {
+      turn_id: 't-1',
+      role: 'user',
+      timestamp: '2026-12-27T10:00:00Z',
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: 'Hello' }],
+    };
+    const baseState = useWorkbenchStore.getState().servers[sid].state!;
+    const costWithCountdown = {
+      today_usd: 1.5,
+      buckets: [
+        {
+          id: 'gemini-5h',
+          label: '5h',
+          remaining_fraction: 0.8,
+          remaining_pct: 80,
+          reset_time: '2026-12-27T18:00:00Z',
+          reset_in_seconds: 3600,
+        },
+      ],
+      quota: {
+        engine: 'agy',
+        stale: false,
+        buckets: [
+          {
+            id: 'gemini-5h',
+            label: '5h',
+            remaining_fraction: 0.8,
+            remaining_pct: 80,
+            reset_time: '2026-12-27T18:00:00Z',
+            reset_in_seconds: 3600,
+          },
+        ],
+      },
+      budget: {
+        active: true,
+        time_used_ratio: 0.4123,
+      },
+    };
+
+    useWorkbenchStore.setState((s) => ({
+      activeSessionName: 'secretary',
+      servers: {
+        ...s.servers,
+        [sid]: {
+          ...s.servers[sid],
+          state: {
+            ...baseState,
+            cost: costWithCountdown as NonNullable<typeof baseState.cost>,
+            cost_today: costWithCountdown as NonNullable<typeof baseState.cost_today>,
+          },
+        },
+      },
+      turnsCache: {
+        ...s.turnsCache,
+        [key]: {
+          session: 'secretary',
+          engine: 'agy',
+          path: '/tmp/agy/brain/conv-1/transcript.jsonl',
+          turns: [existingTurn],
+          tui_state: { status: 'idle' },
+          next_after: 'offset:100',
+          offset: 100,
+        },
+      },
+    }));
+
+    const getTurnsSpy = vi.spyOn(client, 'getSessionTurns').mockResolvedValue({
+      session: 'secretary',
+      engine: 'agy',
+      path: '/tmp/agy/brain/conv-1/transcript.jsonl',
+      turns: [],
+      tui_state: { status: 'idle' },
+      next_after: 'offset:100',
+      offset: 100,
+    });
+
+    // 1. Volatile countdown ticks (reset_in_seconds & budget.time_used_ratio) must NOT change state reference or trigger GET /turns
+    const stateBeforeTick = useWorkbenchStore.getState().servers[sid].state;
+    const tickedCost = {
+      ...costWithCountdown,
+      buckets: [{ ...costWithCountdown.buckets[0], reset_in_seconds: 3599 }],
+      quota: {
+        ...costWithCountdown.quota,
+        buckets: [{ ...costWithCountdown.quota.buckets[0], reset_in_seconds: 3599 }],
+      },
+      budget: {
+        ...costWithCountdown.budget,
+        time_used_ratio: 0.4124,
+      },
+    };
+
+    useWorkbenchStore.getState().handleWsEvent(sid, {
+      type: 'state.updated',
+      payload: {
+        reason: 'tick',
+        state: {
+          ...stateBeforeTick!,
+          server: { ...stateBeforeTick!.server, uptime_sec: (stateBeforeTick!.server.uptime_sec ?? 0) + 1 },
+          cost: tickedCost,
+          cost_today: tickedCost,
+        },
+      },
+    });
+
+    expect(useWorkbenchStore.getState().servers[sid].state).toBe(stateBeforeTick);
+    expect(getTurnsSpy).not.toHaveBeenCalled();
+
+    // 2. Back-to-back turns.updated + state.updated(reason: 'transcript.updated') must trigger GET /turns ONLY ONCE
+    useWorkbenchStore.getState().handleWsEvent(sid, {
+      type: 'turns.updated',
+      session: 'secretary',
+      payload: { session: 'secretary', reason: 'fswatch' },
+    });
+    useWorkbenchStore.getState().handleWsEvent(sid, {
+      type: 'state.updated',
+      payload: {
+        reason: 'transcript.updated',
+        state: {
+          ...stateBeforeTick!,
+          cost: { ...tickedCost, today_usd: 1.55 },
+        },
+      },
+    });
+
+    await waitFor(() => {
+      expect(getTurnsSpy).toHaveBeenCalledTimes(1);
+    });
+    // Ensure no second trailing fetch fires
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getTurnsSpy).toHaveBeenCalledTimes(1);
+  });
 });

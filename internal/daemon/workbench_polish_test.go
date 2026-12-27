@@ -443,23 +443,38 @@ func TestUMBFormatDesktopUserMessage_ZhAndEnAndTranscriptParse(t *testing.T) {
 	if !strings.HasPrefix(enMsg, "[curia] User message from desktop:") {
 		t.Fatalf("unexpected en desktop message format: %q", enMsg)
 	}
+	zhMoreMsg := umb.FormatEvent(umb.Event{
+		To:   "secretary",
+		From: "user:desktop",
+		Kind: "user_message",
+		Text: "中文排队消息体",
+	}, 2, true)
+	enMoreMsg := umb.FormatEvent(umb.Event{
+		To:   "secretary",
+		From: "user:desktop",
+		Kind: "user_message",
+		Text: "English queued desktop message",
+	}, 2, false)
+	if !strings.Contains(enMoreMsg, "User message from desktop (2 more unread") {
+		t.Fatalf("expected space before parenthetical note in en more>0 format, got %q", enMoreMsg)
+	}
 
-	// Verify transcript streamer parses both zh and en desktop messages as user turns
+	// Verify transcript streamer parses all 4 zh/en (more=0 and more>0) desktop messages as user turns
 	dir := t.TempDir()
 	tp := filepath.Join(dir, "transcript.jsonl")
-	b1, _ := json.Marshal(map[string]any{
-		"type":       "SYSTEM_MESSAGE",
-		"step_index": 1,
-		"created_at": "2026-12-27T10:00:00Z",
-		"content":    "<SYSTEM_MESSAGE>" + zhMsg + "</SYSTEM_MESSAGE>",
-	})
-	b2, _ := json.Marshal(map[string]any{
-		"type":       "SYSTEM_MESSAGE",
-		"step_index": 2,
-		"created_at": "2026-12-27T10:01:00Z",
-		"content":    "<SYSTEM_MESSAGE>" + enMsg + "</SYSTEM_MESSAGE>",
-	})
-	if err := os.WriteFile(tp, append(append(b1, '\n'), append(b2, '\n')...), 0o600); err != nil {
+	msgs := []string{zhMsg, enMsg, zhMoreMsg, enMoreMsg}
+	var raw bytes.Buffer
+	for idx, m := range msgs {
+		line, _ := json.Marshal(map[string]any{
+			"type":       "SYSTEM_MESSAGE",
+			"step_index": idx + 1,
+			"created_at": fmt.Sprintf("2026-12-27T10:0%d:00Z", idx),
+			"content":    "<SYSTEM_MESSAGE>" + m + "</SYSTEM_MESSAGE>",
+		})
+		raw.Write(line)
+		raw.WriteByte('\n')
+	}
+	if err := os.WriteFile(tp, raw.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -468,12 +483,140 @@ func TestUMBFormatDesktopUserMessage_ZhAndEnAndTranscriptParse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadTurns failed: %v", err)
 	}
-	if len(res.Turns) != 2 {
-		t.Fatalf("expected 2 parsed user turns, got %d (%#v)", len(res.Turns), res.Turns)
+	if len(res.Turns) != 4 {
+		t.Fatalf("expected 4 parsed user turns (incl. zh/en more>0), got %d (%#v)", len(res.Turns), res.Turns)
 	}
+	wantBodies := []string{"请汇总今天 PR 状态", "请汇总今天 PR 状态", "中文排队消息体", "English queued desktop message"}
 	for i, turn := range res.Turns {
 		if turn.Role != "user" {
 			t.Fatalf("turn %d: expected role=user, got %q", i, turn.Role)
 		}
+		if len(turn.Blocks) == 0 || !strings.Contains(turn.Blocks[0].RawMarkdown, wantBodies[i]) {
+			t.Fatalf("turn %d: expected body containing %q, got %#v", i, wantBodies[i], turn.Blocks)
+		}
+	}
+}
+
+func TestDaemonTranscriptWatch_PrunesInactiveAndNotifiesOnNonEmptyRollover(t *testing.T) {
+	home := t.TempDir()
+	agyDataDir := t.TempDir()
+	t.Setenv("AGY_DATA_DIR", agyDataDir)
+
+	conv1 := "sec-rollover-conv-1"
+	conv2 := "sec-rollover-conv-2"
+	logDir1 := filepath.Join(agyDataDir, "brain", conv1, ".system_generated", "logs")
+	logDir2 := filepath.Join(agyDataDir, "brain", conv2, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path1 := filepath.Join(logDir1, "transcript.jsonl")
+	path2 := filepath.Join(logDir2, "transcript.jsonl")
+
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(fmt.Sprintf(`{"session_id":%q,"status":"IDLE"}`, conv1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path1, []byte(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-27T10:00:00Z","content":"old conv"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Options{
+		Home:                   home,
+		Host:                   "127.0.0.1",
+		Port:                   0,
+		DisableFSWatch:         true,
+		DisableLifecycle:       true,
+		TranscriptPollInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	// 1. Sync initial watch for secretary (conv1), plus register an inactive worker and >maxViewedTranscriptSessions viewed sessions.
+	d.syncTranscriptWatches()
+	inactivePath := filepath.Join(home, "inactive-worker.jsonl")
+	_ = os.WriteFile(inactivePath, []byte("{}\n"), 0o600)
+	d.registerTranscriptWatch("w-inactive", inactivePath)
+
+	for i := 0; i < maxViewedTranscriptSessions+6; i++ {
+		name := fmt.Sprintf("viewed-sess-%02d", i)
+		p := filepath.Join(home, name+".jsonl")
+		_ = os.WriteFile(p, []byte("{}\n"), 0o600)
+		d.recordViewedSession(name)
+		d.registerTranscriptWatch(name, p)
+		time.Sleep(1 * time.Millisecond)
+	}
+
+	d.syncTranscriptWatches()
+
+	d.transcriptWatchMu.Lock()
+	if len(d.viewedSessions) > maxViewedTranscriptSessions {
+		d.transcriptWatchMu.Unlock()
+		t.Fatalf("expected viewedSessions <= %d, got %d", maxViewedTranscriptSessions, len(d.viewedSessions))
+	}
+	if _, stillExists := d.sessionTranscriptPath["w-inactive"]; stillExists {
+		d.transcriptWatchMu.Unlock()
+		t.Fatalf("expected inactive worker to be pruned from sessionTranscriptPath")
+	}
+	if _, stillWatched := d.watchedTranscripts[normalizeWatchPath(inactivePath)]; stillWatched {
+		d.transcriptWatchMu.Unlock()
+		t.Fatalf("expected inactive worker path to be pruned from watchedTranscripts")
+	}
+	if _, stillStat := d.transcriptStats[normalizeWatchPath(inactivePath)]; stillStat {
+		d.transcriptWatchMu.Unlock()
+		t.Fatalf("expected inactive worker path to be pruned from transcriptStats")
+	}
+	d.transcriptWatchMu.Unlock()
+
+	// 2. Rollover secretary to conv2 which ALREADY has content before syncTranscriptWatches runs.
+	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	defer ws.Close()
+
+	if err := os.WriteFile(path2, []byte(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-27T10:10:00Z","content":"rolled over reply"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(fmt.Sprintf(`{"session_id":%q,"status":"IDLE"}`, conv2)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d.syncTranscriptWatches()
+
+	gotRollover := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] == "turns.updated" {
+			if p, ok := ev["payload"].(map[string]any); ok && p["session"] == "secretary" && p["reason"] == "rollover" {
+				if p["path"] == normalizeWatchPath(path2) {
+					gotRollover = true
+					break
+				}
+			}
+		}
+	}
+	if !gotRollover {
+		t.Fatalf("expected turns.updated with reason=rollover when secretary switched to pre-populated %s", path2)
+	}
+
+	// Verify old conv1 path was cleaned up from watchedTranscripts and transcriptStats
+	d.transcriptWatchMu.Lock()
+	_, oldWatched := d.watchedTranscripts[normalizeWatchPath(path1)]
+	_, oldStat := d.transcriptStats[normalizeWatchPath(path1)]
+	curPath := d.sessionTranscriptPath["secretary"]
+	d.transcriptWatchMu.Unlock()
+	if oldWatched || oldStat {
+		t.Fatalf("expected old conv1 path to be removed on rollover (watched=%v stat=%v)", oldWatched, oldStat)
+	}
+	if curPath != normalizeWatchPath(path2) {
+		t.Fatalf("expected secretary watched path=%q, got %q", normalizeWatchPath(path2), curPath)
 	}
 }
