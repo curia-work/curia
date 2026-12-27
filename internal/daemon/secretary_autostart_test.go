@@ -44,7 +44,8 @@ func getSecretarySessionStatus(t *testing.T, d *Daemon) string {
 
 func spawnTaggedDummyProc(t *testing.T, tag string) int {
 	t.Helper()
-	cmd := exec.Command("/bin/sh", "-c", fmt.Sprintf("sleep 30 # %s", tag))
+	// Use `; true` so BusyBox ash (Alpine) cannot exec-optimize `sleep` and drop the shell argv tag.
+	cmd := exec.Command("/bin/sh", "-c", "sleep 30; true", "--", tag)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start dummy proc (%s): %v", tag, err)
 	}
