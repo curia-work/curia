@@ -21,7 +21,7 @@ var (
 	agySilentCmdRe          = regexp.MustCompile(`(?:^|[\s/"'&;|(])curia['"]?\s+silent(?:\s|$|['"&;|)])`)
 	agyWorkerReportRe       = regexp.MustCompile(`(?:worker\s+的汇报|汇报)「([^」]+)」`)
 	agyForwardedMsgRe       = regexp.MustCompile(`(?s)\[curia\]\s*(?:秘书转来的消息|(?:worker\s+\S+|\S+)\s*(?:的消息|委托给你的任务))(?:（不是用户在你窗口里打的字）)?[：:]?\s*(.*)`)
-	agyDesktopUserMsgRe     = regexp.MustCompile(`(?s)\[curia\]\s*用户从桌面端发来的消息[：:]\s*(.*)`)
+	agyDesktopUserMsgRe     = regexp.MustCompile(`(?s)\[curia\]\s*(?:用户从桌面端发来的消息|User message from desktop)(?:\s*(?:（[^）]*）|\([^)]*\)))?[：:]\s*(.*)`)
 	agyBgTaskIDRe           = regexp.MustCompile(`(?i)^\s*(?:Created At:[^\n]*\n)?Tool is running as a background task with task id:\s*([^\s"'<>]+)`)
 	agyTaskDescStartRe      = regexp.MustCompile(`(?m)^Task Description:\s*`)
 	agyTaskFinishedRe       = regexp.MustCompile(`(?i)Task id "([^"]+)" (finished|was cancel(?:l)?ed) with result:`)

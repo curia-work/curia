@@ -1,4 +1,4 @@
-use crate::daemon::{query_active_sub_workers, read_daemon_info, stop_active_sub_workers, stop_daemon, ActiveWorker};
+use crate::daemon::{query_quit_daemon_status, read_daemon_info, stop_active_sub_workers, stop_daemon, ActiveWorker};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, Me
 
 pub const BTN_QUIT_SHELL_ONLY: &str = "仅退出桌面壳（后台继续跑）";
 pub const BTN_STOP_ALL_AND_QUIT: &str = "停止在跑任务并彻底退出";
+pub const BTN_STOP_DAEMON_AND_QUIT: &str = "停止本地 Daemon 并彻底退出";
 pub const BTN_CANCEL: &str = "取消";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub enum QuitChoice { Cancel, QuitShellOnly, StopWorkersAndQuit }
 pub struct QuitContext {
     pub daemon_running: bool,
     pub daemon_started_by_shell: bool,
+    #[serde(default)]
+    pub secretary_running: bool,
     pub active_workers: Vec<ActiveWorker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_query_error: Option<String>,
@@ -25,7 +28,11 @@ pub struct QuitContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuitPlan {
     ImmediateExit { stop_daemon: bool },
-    Confirm { title: String, message: String },
+    Confirm {
+        title: String,
+        message: String,
+        stop_button_label: String,
+    },
 }
 
 pub struct QuitInProgressGuard<F: FnOnce()> {
@@ -47,6 +54,9 @@ pub fn try_begin_quit<F: FnOnce()>(flag: &AtomicBool, on_drop: F) -> Option<Quit
 }
 
 pub fn build_quit_plan(ctx: &QuitContext) -> QuitPlan {
+    if !ctx.daemon_running && ctx.worker_query_error.is_none() {
+        return QuitPlan::ImmediateExit { stop_daemon: false };
+    }
     if let Some(err) = ctx.worker_query_error.as_deref() {
         let detail = if err.trim().is_empty() { "查询超时或连接失败" } else { err.trim() };
         return QuitPlan::Confirm {
@@ -54,21 +64,40 @@ pub fn build_quit_plan(ctx: &QuitContext) -> QuitPlan {
             message: format!(
                 "查询本地 Daemon 在跑任务状态失败或超时（状态未知）：\n{detail}\n\n为避免误杀正在运行的后台任务，请选择退出方式：\n• {BTN_QUIT_SHELL_ONLY}：仅退出桌面界面，保留本地 Daemon 继续运行\n• {BTN_STOP_ALL_AND_QUIT}：强制停止本地 Daemon 并彻底退出\n• {BTN_CANCEL}：取消退出"
             ),
+            stop_button_label: BTN_STOP_ALL_AND_QUIT.into(),
         };
     }
-    if ctx.active_workers.is_empty() {
-        return QuitPlan::ImmediateExit { stop_daemon: ctx.daemon_running };
+    if !ctx.active_workers.is_empty() {
+        let lines: Vec<String> = ctx.active_workers.iter().map(|w| {
+            if w.engine.is_empty() { format!("• {} ({})", w.name, w.status) } else { format!("• {} [{}/{}]", w.name, w.engine, w.status) }
+        }).collect();
+        let n = ctx.active_workers.len();
+        return QuitPlan::Confirm {
+            title: format!("仍有 {n} 个正在进行的 Sub Worker"),
+            message: format!(
+                "当前有 {n} 个正在运行的后台任务：\n{}\n\n请选择退出方式：\n• {BTN_QUIT_SHELL_ONLY}：关闭桌面窗口，后台保留任务继续运行\n• {BTN_STOP_ALL_AND_QUIT}：先停止以上任务与本地 Daemon，再退出\n• {BTN_CANCEL}：取消退出",
+                lines.join("\n")
+            ),
+            stop_button_label: BTN_STOP_ALL_AND_QUIT.into(),
+        };
     }
-    let lines: Vec<String> = ctx.active_workers.iter().map(|w| {
-        if w.engine.is_empty() { format!("• {} ({})", w.name, w.status) } else { format!("• {} [{}/{}]", w.name, w.engine, w.status) }
-    }).collect();
-    let n = ctx.active_workers.len();
+    let (title, summary) = if ctx.secretary_running {
+        (
+            "本地 Daemon 与秘书仍在后台运行",
+            "本地 Curia Daemon 及终端秘书会话仍在后台运行（停止 Daemon 会中断秘书监听与事件投递）。",
+        )
+    } else {
+        (
+            "本地 Daemon 仍在后台运行",
+            "本地 Curia Daemon 仍在后台运行，退出桌面壳不会自动影响终端中的会话。",
+        )
+    };
     QuitPlan::Confirm {
-        title: format!("仍有 {n} 个正在进行的 Sub Worker"),
+        title: title.into(),
         message: format!(
-            "当前有 {n} 个正在运行的后台任务：\n{}\n\n请选择退出方式：\n• {BTN_QUIT_SHELL_ONLY}：关闭桌面窗口，后台保留任务继续运行\n• {BTN_STOP_ALL_AND_QUIT}：先停止以上任务与本地 Daemon，再退出",
-            lines.join("\n")
+            "{summary}\n\n请选择退出方式：\n• {BTN_QUIT_SHELL_ONLY}：仅关闭桌面窗口，保留本地 Daemon 继续运行\n• {BTN_STOP_DAEMON_AND_QUIT}：停止本地 Daemon 并彻底退出\n• {BTN_CANCEL}：取消退出"
         ),
+        stop_button_label: BTN_STOP_DAEMON_AND_QUIT.into(),
     }
 }
 
@@ -77,7 +106,11 @@ pub fn map_dialog_result(res: &MessageDialogResult) -> QuitChoice {
         MessageDialogResult::Yes => QuitChoice::QuitShellOnly,
         MessageDialogResult::No => QuitChoice::StopWorkersAndQuit,
         MessageDialogResult::Custom(s) if s == BTN_QUIT_SHELL_ONLY => QuitChoice::QuitShellOnly,
-        MessageDialogResult::Custom(s) if s == BTN_STOP_ALL_AND_QUIT => QuitChoice::StopWorkersAndQuit,
+        MessageDialogResult::Custom(s)
+            if s == BTN_STOP_ALL_AND_QUIT || s == BTN_STOP_DAEMON_AND_QUIT =>
+        {
+            QuitChoice::StopWorkersAndQuit
+        }
         _ => QuitChoice::Cancel,
     }
 }
@@ -88,14 +121,16 @@ pub fn collect_quit_context(home: &Path, daemon_started_by_shell: bool) -> QuitC
         return QuitContext {
             daemon_running: false,
             daemon_started_by_shell,
+            secretary_running: false,
             active_workers: Vec::new(),
             worker_query_error: None,
         };
     }
-    match query_active_sub_workers(&info.url, &info.token) {
-        Ok(active_workers) => QuitContext {
+    match query_quit_daemon_status(&info.url, &info.token) {
+        Ok((active_workers, secretary_running)) => QuitContext {
             daemon_running: true,
             daemon_started_by_shell,
+            secretary_running,
             active_workers,
             worker_query_error: None,
         },
@@ -104,6 +139,7 @@ pub fn collect_quit_context(home: &Path, daemon_started_by_shell: bool) -> QuitC
             QuitContext {
                 daemon_running: true,
                 daemon_started_by_shell,
+                secretary_running: false,
                 active_workers: Vec::new(),
                 worker_query_error: Some(err),
             }
@@ -155,9 +191,9 @@ pub fn handle_quit_request(app: AppHandle) {
                 let choice = if stop { QuitChoice::StopWorkersAndQuit } else { QuitChoice::QuitShellOnly };
                 execute_quit_choice(&app, &home, choice, &[]);
             }
-            QuitPlan::Confirm { title, message } => {
+            QuitPlan::Confirm { title, message, stop_button_label } => {
                 let res = app.dialog().message(message).title(title).kind(MessageDialogKind::Warning)
-                    .buttons(MessageDialogButtons::YesNoCancelCustom(BTN_QUIT_SHELL_ONLY.into(), BTN_STOP_ALL_AND_QUIT.into(), BTN_CANCEL.into()))
+                    .buttons(MessageDialogButtons::YesNoCancelCustom(BTN_QUIT_SHELL_ONLY.into(), stop_button_label, BTN_CANCEL.into()))
                     .blocking_show_with_result();
                 execute_quit_choice(&app, &home, map_dialog_result(&res), &ctx.active_workers);
             }
@@ -168,18 +204,13 @@ pub fn handle_quit_request(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn immediate_exit_when_confirmed_zero_active_sub_workers() {
-        let running = QuitContext {
-            daemon_running: true,
-            daemon_started_by_shell: true,
-            active_workers: vec![],
-            worker_query_error: None,
-        };
-        assert_eq!(build_quit_plan(&running), QuitPlan::ImmediateExit { stop_daemon: true });
+    fn immediate_exit_only_when_daemon_is_not_running() {
         let stopped = QuitContext {
             daemon_running: false,
             daemon_started_by_shell: false,
+            secretary_running: false,
             active_workers: vec![],
             worker_query_error: None,
         };
@@ -187,21 +218,63 @@ mod tests {
     }
 
     #[test]
+    fn confirms_three_way_when_daemon_running_even_without_active_sub_workers() {
+        let daemon_only = QuitContext {
+            daemon_running: true,
+            daemon_started_by_shell: true,
+            secretary_running: false,
+            active_workers: vec![],
+            worker_query_error: None,
+        };
+        match build_quit_plan(&daemon_only) {
+            QuitPlan::Confirm { title, message, stop_button_label } => {
+                assert!(title.contains("Daemon"), "unexpected title: {title}");
+                assert!(message.contains(BTN_QUIT_SHELL_ONLY));
+                assert!(message.contains(BTN_STOP_DAEMON_AND_QUIT));
+                assert!(message.contains(BTN_CANCEL));
+                assert_eq!(stop_button_label, BTN_STOP_DAEMON_AND_QUIT);
+            }
+            other => panic!("expected Confirm when daemon is running, got: {other:?}"),
+        }
+
+        let with_secretary = QuitContext {
+            daemon_running: true,
+            daemon_started_by_shell: false,
+            secretary_running: true,
+            active_workers: vec![],
+            worker_query_error: None,
+        };
+        match build_quit_plan(&with_secretary) {
+            QuitPlan::Confirm { title, message, stop_button_label } => {
+                assert!(title.contains("秘书"), "unexpected title: {title}");
+                assert!(message.contains("秘书"));
+                assert!(message.contains(BTN_QUIT_SHELL_ONLY));
+                assert!(message.contains(BTN_STOP_DAEMON_AND_QUIT));
+                assert!(message.contains(BTN_CANCEL));
+                assert_eq!(stop_button_label, BTN_STOP_DAEMON_AND_QUIT);
+            }
+            other => panic!("expected Confirm when secretary & daemon running, got: {other:?}"),
+        }
+    }
+
+    #[test]
     fn fail_closed_confirm_when_worker_query_fails_or_times_out() {
         let ctx = QuitContext {
             daemon_running: true,
             daemon_started_by_shell: true,
+            secretary_running: false,
             active_workers: vec![],
             worker_query_error: Some("request timed out after 4s".into()),
         };
         match build_quit_plan(&ctx) {
-            QuitPlan::Confirm { title, message } => {
+            QuitPlan::Confirm { title, message, stop_button_label } => {
                 assert!(title.contains("无法确认"), "unexpected title: {title}");
                 assert!(message.contains("状态未知"));
                 assert!(message.contains("request timed out after 4s"));
                 assert!(message.contains(BTN_QUIT_SHELL_ONLY));
                 assert!(message.contains(BTN_STOP_ALL_AND_QUIT));
                 assert!(message.contains(BTN_CANCEL));
+                assert_eq!(stop_button_label, BTN_STOP_ALL_AND_QUIT);
             }
             other => panic!("expected fail-closed Confirm, got: {other:?}"),
         }
@@ -219,17 +292,23 @@ mod tests {
         let ctx = QuitContext {
             daemon_running: true,
             daemon_started_by_shell: true,
+            secretary_running: true,
             active_workers: vec![ActiveWorker { name: "feat-auth".into(), status: "running".into(), raw_state: "WORKING".into(), engine: "claude".into() }],
             worker_query_error: None,
         };
         match build_quit_plan(&ctx) {
-            QuitPlan::Confirm { title, message } => assert!(title.contains("1") && message.contains("feat-auth") && message.contains(BTN_QUIT_SHELL_ONLY)),
+            QuitPlan::Confirm { title, message, stop_button_label } => {
+                assert!(title.contains("1") && message.contains("feat-auth") && message.contains(BTN_QUIT_SHELL_ONLY));
+                assert_eq!(stop_button_label, BTN_STOP_ALL_AND_QUIT);
+            }
             other => panic!("unexpected plan: {other:?}"),
         }
         assert_eq!(map_dialog_result(&MessageDialogResult::Yes), QuitChoice::QuitShellOnly);
         assert_eq!(map_dialog_result(&MessageDialogResult::No), QuitChoice::StopWorkersAndQuit);
         assert_eq!(map_dialog_result(&MessageDialogResult::Cancel), QuitChoice::Cancel);
+        assert_eq!(map_dialog_result(&MessageDialogResult::Custom(BTN_QUIT_SHELL_ONLY.into())), QuitChoice::QuitShellOnly);
         assert_eq!(map_dialog_result(&MessageDialogResult::Custom(BTN_STOP_ALL_AND_QUIT.into())), QuitChoice::StopWorkersAndQuit);
+        assert_eq!(map_dialog_result(&MessageDialogResult::Custom(BTN_STOP_DAEMON_AND_QUIT.into())), QuitChoice::StopWorkersAndQuit);
     }
 
     #[test]

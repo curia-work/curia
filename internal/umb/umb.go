@@ -191,10 +191,9 @@ func FormatEvent(ev Event, more int, zh bool) string {
 	if zh {
 		idx = 0
 	}
-	head := AlertPrefixNotice[idx]
-	if ev.Kind == "error" {
-		head = AlertPrefixError[idx]
-	}
+	isDesktopUser := ev.To == "secretary" &&
+		(ev.Kind == "user_message" || ev.Kind == "review_bundle") &&
+		(strings.HasPrefix(ev.From, "user:") || ev.From == "user")
 	note := ""
 	if more > 0 {
 		if zh {
@@ -210,6 +209,16 @@ func FormatEvent(ev Event, more int, zh bool) string {
 		} else {
 			again = "(this one may have been shown once already, in a turn that broke off on an API error)\n"
 		}
+	}
+	if isDesktopUser {
+		if zh {
+			return fmt.Sprintf("[curia] 用户从桌面端发来的消息%s：\n%s%s\n", note, again, strings.TrimSpace(ev.Text))
+		}
+		return fmt.Sprintf("[curia] User message from desktop%s:\n%s%s\n", note, again, strings.TrimSpace(ev.Text))
+	}
+	head := AlertPrefixNotice[idx]
+	if ev.Kind == "error" {
+		head = AlertPrefixError[idx]
 	}
 	return fmt.Sprintf("%s%s\n%s%s\n", head, note, again, strings.TrimSpace(ev.Text))
 }

@@ -410,13 +410,54 @@ function reconcileDaemonState(
     const { uptime_sec: _ignored, ...rest } = srv;
     return rest;
   };
+  const stripVolatileCost = (
+    c: DaemonState['cost'] | DaemonState['cost_today'],
+  ) => {
+    if (!c || typeof c !== 'object') return c;
+    const stripBuckets = (buckets: unknown[]) =>
+      buckets.map((b) => {
+        if (!b || typeof b !== 'object') return b;
+        const { reset_in_seconds: _ignoredReset, ...restB } = b as Record<
+          string,
+          unknown
+        >;
+        return restB;
+      });
+    const raw = c as unknown as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...raw };
+    if (Array.isArray(raw.buckets)) {
+      next.buckets = stripBuckets(raw.buckets);
+    }
+    if (raw.quota && typeof raw.quota === 'object') {
+      const q = raw.quota as Record<string, unknown>;
+      next.quota = {
+        ...q,
+        ...(Array.isArray(q.buckets) ? { buckets: stripBuckets(q.buckets) } : {}),
+      };
+    }
+    if (raw.budget && typeof raw.budget === 'object') {
+      const { time_used_ratio: _ignoredRatio, ...restBudget } = raw.budget as Record<
+        string,
+        unknown
+      >;
+      next.budget = restBudget;
+    }
+    return next;
+  };
   const serverSame = areJsonValuesEqual(
     stripVolatileServer(prev.server),
     stripVolatileServer(next.server),
   );
-  const costSame = areJsonValuesEqual(prev.cost, next.cost);
-  const costTodaySame = areJsonValuesEqual(prev.cost_today, next.cost_today);
+  const costSame = areJsonValuesEqual(
+    stripVolatileCost(prev.cost),
+    stripVolatileCost(next.cost),
+  );
+  const costTodaySame = areJsonValuesEqual(
+    stripVolatileCost(prev.cost_today),
+    stripVolatileCost(next.cost_today),
+  );
   const remoteHostsSame = areJsonValuesEqual(prev.remote_hosts, next.remote_hosts);
+  const queueSame = areJsonValuesEqual(prev.queue, next.queue);
   const decisionsSame = areJsonValuesEqual(prev.decisions, next.decisions);
   const todosSame = areJsonValuesEqual(prev.todos, next.todos);
   const remindersSame = areJsonValuesEqual(prev.reminders, next.reminders);
@@ -427,6 +468,7 @@ function reconcileDaemonState(
     costSame &&
     costTodaySame &&
     remoteHostsSame &&
+    queueSame &&
     decisionsSame &&
     todosSame &&
     remindersSame
@@ -441,9 +483,167 @@ function reconcileDaemonState(
     cost_today: costTodaySame ? prev.cost_today : next.cost_today,
     remote_hosts: remoteHostsSame ? prev.remote_hosts : next.remote_hosts,
     sessions: sessionsChanged ? reconciledSessions : prev.sessions,
+    queue: queueSame ? prev.queue : next.queue,
     decisions: decisionsSame ? prev.decisions : next.decisions,
     todos: todosSame ? prev.todos : next.todos,
     reminders: remindersSame ? prev.reminders : next.reminders,
+  };
+}
+
+const turnsSyncInFlight = new Set<string>();
+const turnsSyncPending = new Set<string>();
+const turnsFetchSeqBySession = new Map<string, number>();
+const turnsFullFetchSeqBySession = new Map<string, number>();
+
+function nextTurnsFetchSeq(key: string): number {
+  const next = (turnsFetchSeqBySession.get(key) ?? 0) + 1;
+  turnsFetchSeqBySession.set(key, next);
+  return next;
+}
+
+function nextTurnsFullFetchSeq(key: string): number {
+  const next = (turnsFullFetchSeqBySession.get(key) ?? 0) + 1;
+  turnsFullFetchSeqBySession.set(key, next);
+  return next;
+}
+
+function mergeSessionTurnsResponse(
+  prev: SessionTurnsResponse | undefined,
+  incoming: SessionTurnsResponse,
+  isDelta: boolean,
+  baseOffset?: number,
+): SessionTurnsResponse {
+  if (!prev) {
+    return incoming;
+  }
+  const refOffset = typeof baseOffset === 'number' ? baseOffset : prev.offset;
+  const offsetRewound =
+    isDelta &&
+    typeof incoming.offset === 'number' &&
+    typeof refOffset === 'number' &&
+    incoming.offset < refOffset;
+  const pathChanged = Boolean(isDelta && incoming.path && prev.path && incoming.path !== prev.path);
+  const useDelta = isDelta && !offsetRewound && !pathChanged;
+
+  let nextTurns: Turn[] = prev.turns;
+  if (useDelta) {
+    if (incoming.turns.length > 0) {
+      let baseTurns = prev.turns;
+      let mutated = false;
+      for (const deltaTurn of incoming.turns) {
+        if (
+          deltaTurn.role === 'user' &&
+          !deltaTurn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX) &&
+          baseTurns.some((t) => t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+        ) {
+          const incomingCore = normalizeTurnCoreText(deltaTurn);
+          let removedOne = false;
+          baseTurns = baseTurns.filter((t) => {
+            if (removedOne || !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)) return true;
+            const optCore = normalizeTurnCoreText(t);
+            if (
+              !incomingCore ||
+              !optCore ||
+              incomingCore === optCore ||
+              incomingCore.includes(optCore)
+            ) {
+              removedOne = true;
+              mutated = true;
+              return false;
+            }
+            return true;
+          });
+        }
+        const idx = baseTurns.findIndex((t) => t.turn_id === deltaTurn.turn_id);
+        if (idx >= 0) {
+          if (!areJsonValuesEqual(baseTurns[idx], deltaTurn)) {
+            if (!mutated || baseTurns === prev.turns) {
+              baseTurns = baseTurns.slice();
+            }
+            baseTurns[idx] = deltaTurn;
+            mutated = true;
+          }
+        } else {
+          if (!mutated || baseTurns === prev.turns) {
+            baseTurns = baseTurns.slice();
+          }
+          baseTurns.push(deltaTurn);
+          mutated = true;
+        }
+      }
+      if (mutated) {
+        nextTurns = baseTurns;
+      }
+    }
+  } else {
+    const reconciled = reconcileOptimisticTurns(incoming.turns, prev.turns);
+    const prevById = new Map(prev.turns.map((t) => [t.turn_id, t]));
+    let turnsChanged = reconciled.length !== prev.turns.length;
+    const sharedTurns = reconciled.map((nt, idx) => {
+      const pt = prevById.get(nt.turn_id);
+      if (pt && areJsonValuesEqual(pt, nt)) {
+        if (prev.turns[idx] !== pt) {
+          turnsChanged = true;
+        }
+        return pt;
+      }
+      turnsChanged = true;
+      return nt;
+    });
+    nextTurns = turnsChanged ? sharedTurns : prev.turns;
+  }
+
+  const nextTui = areTuiStatesEqual(prev.tui_state, incoming.tui_state)
+    ? prev.tui_state
+    : incoming.tui_state;
+  const nextSteps =
+    incoming.live_steps === undefined
+      ? prev.live_steps
+      : areJsonValuesEqual(prev.live_steps, incoming.live_steps)
+        ? prev.live_steps
+        : incoming.live_steps;
+  const nextSubtasks =
+    incoming.live_subtasks === undefined
+      ? prev.live_subtasks
+      : areJsonValuesEqual(prev.live_subtasks, incoming.live_subtasks)
+        ? prev.live_subtasks
+        : incoming.live_subtasks;
+  const nextThinking =
+    incoming.live_thinking === undefined ? prev.live_thinking : incoming.live_thinking;
+  const nextModel =
+    incoming.live_model === undefined ? prev.live_model : incoming.live_model;
+  const nextAfter =
+    incoming.next_after === undefined ? prev.next_after : incoming.next_after;
+  const nextOffset =
+    incoming.offset === undefined ? prev.offset : incoming.offset;
+  const nextPath = incoming.path === undefined ? prev.path : incoming.path;
+
+  if (
+    nextTurns === prev.turns &&
+    nextTui === prev.tui_state &&
+    nextSteps === prev.live_steps &&
+    nextSubtasks === prev.live_subtasks &&
+    nextThinking === prev.live_thinking &&
+    nextModel === prev.live_model &&
+    nextAfter === prev.next_after &&
+    nextOffset === prev.offset &&
+    nextPath === prev.path
+  ) {
+    return prev;
+  }
+
+  return {
+    ...prev,
+    ...incoming,
+    path: nextPath,
+    turns: nextTurns,
+    tui_state: nextTui,
+    next_after: nextAfter,
+    offset: nextOffset,
+    live_steps: nextSteps,
+    live_subtasks: nextSubtasks,
+    live_thinking: nextThinking,
+    live_model: nextModel,
   };
 }
 
@@ -1577,6 +1777,7 @@ interface WorkbenchState {
   runSimulation: (serverId: string, req: SimRunRequest) => Promise<SimRunResponse>;
   handleWsEvent: (serverId: string, event: WsEventMessage) => void;
   refreshActiveSession: () => Promise<void>;
+  syncActiveSessionTurns: (serverId?: string, sessionName?: string) => Promise<void>;
 }
 
 function cleanupActiveConnection(): number {
@@ -1594,6 +1795,10 @@ function cleanupActiveConnection(): number {
   clearAllPendingReplyTimers();
   clearAllPendingOutgoingTimers();
   clearAllPendingDialogNotifications();
+  turnsSyncInFlight.clear();
+  turnsSyncPending.clear();
+  turnsFetchSeqBySession.clear();
+  turnsFullFetchSeqBySession.clear();
   return singleActiveConnectionGen;
 }
 
@@ -2799,6 +3004,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
 
+    const fetchSeq = nextTurnsFetchSeq(selectedKey);
+    const fullFetchSeq = nextTurnsFullFetchSeq(selectedKey);
     try {
       const [turns, inspector] = await Promise.all([
         client.getSessionTurns(sessionName),
@@ -2808,6 +3015,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return;
       }
       const key = sessionCacheKey(serverId, sessionName);
+      if ((turnsFullFetchSeqBySession.get(key) ?? 0) !== fullFetchSeq) {
+        return;
+      }
       const mergedInspector: SessionInspector = {
         ...inspector,
         steps:
@@ -2820,6 +3030,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : turns.live_subtasks ?? [],
       };
       set((state) => {
+        if ((turnsFullFetchSeqBySession.get(key) ?? 0) !== fullFetchSeq) {
+          return state;
+        }
+        // Keep fetchSeq monotonic even if an earlier delta was in flight
+        if ((turnsFetchSeqBySession.get(key) ?? 0) < fetchSeq) {
+          turnsFetchSeqBySession.set(key, fetchSeq);
+        }
         const activeKey = sessionCacheKey(
           state.selectedServerId,
           state.activeSessionName,
@@ -3002,10 +3219,24 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const sessionMeta = serverEntry?.state?.sessions.find(
       (s) => s.name === state.activeSessionName,
     );
+    const isSecretarySession =
+      sessionMeta?.role === 'secretary' ||
+      sessionMeta?.name === 'secretary' ||
+      state.activeSessionName === 'secretary';
+    const normalizePath = (p?: string) => (p || '').trim().replace(/\/+$/, '');
+    const daemonHome = normalizePath(serverEntry?.state?.server.home);
+    const sessionDir = normalizePath(sessionMeta?.dir);
+    const isCuriaStateDir = Boolean(
+      sessionDir &&
+        ((daemonHome && sessionDir === daemonHome) ||
+          /(?:^|\/)\.curia$/.test(sessionDir)),
+    );
     const resolvedCwd =
       opts?.cwd !== undefined
         ? opts.cwd
-        : sessionMeta?.dir || serverEntry?.state?.server.home || '';
+        : isSecretarySession || !sessionDir || isCuriaStateDir
+          ? ''
+          : sessionMeta?.dir || '';
     const resolvedHost =
       opts?.host !== undefined ? opts.host : sessionMeta?.host || '';
 
@@ -3646,12 +3877,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (queuedItem) {
         schedulePendingOutgoingStaleTimer(key, clientId, queuedItem.createdAt);
       }
+      const postSendGen = singleActiveConnectionGen;
       setTimeout(() => {
+        if (singleActiveConnectionGen !== postSendGen) return;
         const activeClient = getDaemonClient(targetServerId);
         if (!activeClient || activeClient !== client) return;
+        const postSendSeq = nextTurnsFetchSeq(key);
+        const postSendFullSeq = nextTurnsFullFetchSeq(key);
         void activeClient
           .getSessionTurns(targetSessionName)
           .then((fresh) => {
+            if (
+              singleActiveConnectionGen !== postSendGen ||
+              (turnsFullFetchSeqBySession.get(key) ?? 0) !== postSendFullSeq ||
+              (turnsFetchSeqBySession.get(key) ?? 0) !== postSendSeq
+            ) {
+              return;
+            }
             set((s) => {
               const activeKey = sessionCacheKey(
                 s.selectedServerId,
@@ -3862,12 +4104,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       schedulePendingOutgoingStaleTimer(finalKey, clientId, queuedReviewItem.createdAt);
     }
 
+    const postReviewGen = singleActiveConnectionGen;
     setTimeout(() => {
+      if (singleActiveConnectionGen !== postReviewGen) return;
       const activeClient = getDaemonClient(targetServerId);
       if (!activeClient || activeClient !== client) return;
+      const postReviewSeq = nextTurnsFetchSeq(finalKey);
+      const postReviewFullSeq = nextTurnsFullFetchSeq(finalKey);
       void activeClient
         .getSessionTurns(finalSession)
         .then((fresh) => {
+          if (
+            singleActiveConnectionGen !== postReviewGen ||
+            (turnsFullFetchSeqBySession.get(finalKey) ?? 0) !== postReviewFullSeq ||
+            (turnsFetchSeqBySession.get(finalKey) ?? 0) !== postReviewSeq
+          ) {
+            return;
+          }
           set((s) => {
             const activeKey = sessionCacheKey(
               s.selectedServerId,
@@ -4608,6 +4861,153 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     });
   },
 
+  async syncActiveSessionTurns(serverIdArg, sessionNameArg) {
+    const state = get();
+    const targetServerId = serverIdArg || state.selectedServerId;
+    const targetSessionName = sessionNameArg || state.activeSessionName;
+    if (!targetServerId || !targetSessionName) return;
+    if (
+      state.selectedServerId !== targetServerId ||
+      state.activeSessionName !== targetSessionName
+    ) {
+      return;
+    }
+    const client = getDaemonClient(targetServerId);
+    if (!client) return;
+
+    const key = sessionCacheKey(targetServerId, targetSessionName);
+    if (turnsSyncInFlight.has(key)) {
+      turnsSyncPending.add(key);
+      return;
+    }
+
+    turnsSyncInFlight.add(key);
+    const reqGen = singleActiveConnectionGen;
+    const cached = state.turnsCache[key];
+    const afterCursor = cached?.next_after;
+    const baseOffset = cached?.offset;
+    const basePath = cached?.path;
+    const fetchSeq = nextTurnsFetchSeq(key);
+    const isBaselineStale = (cur: SessionTurnsResponse | undefined): boolean => {
+      if (!afterCursor) return false;
+      if (cur === cached) return false;
+      if (cur?.next_after !== afterCursor) return true;
+      if (
+        typeof baseOffset === 'number' &&
+        typeof cur?.offset === 'number' &&
+        cur.offset !== baseOffset
+      ) {
+        return true;
+      }
+      if (basePath && cur?.path && cur.path !== basePath) {
+        return true;
+      }
+      return false;
+    };
+    try {
+      let fresh = afterCursor
+        ? await client.getSessionTurns(targetSessionName, { after: afterCursor })
+        : await client.getSessionTurns(targetSessionName);
+      if (singleActiveConnectionGen !== reqGen) return;
+
+      const curBeforeMerge = get().turnsCache[key];
+      const seqSuperseded = (turnsFetchSeqBySession.get(key) ?? 0) !== fetchSeq;
+      const baselineStale = isBaselineStale(curBeforeMerge);
+      if (afterCursor && (seqSuperseded || baselineStale)) {
+        // Cache was updated (e.g., by a full selectSession fetch) while this delta was in flight.
+        // Discard the stale partial delta to never overwrite full history; if no newer sync superseded
+        // us yet, schedule one follow-up sync against the new baseline.
+        if (!seqSuperseded && baselineStale) {
+          turnsSyncPending.add(key);
+        }
+        return;
+      }
+      if (!afterCursor && seqSuperseded) {
+        return;
+      }
+
+      const rolledToNewPath = Boolean(
+        afterCursor &&
+          curBeforeMerge?.path &&
+          fresh.path &&
+          fresh.path !== curBeforeMerge.path,
+      );
+      if (rolledToNewPath) {
+        fresh = await client.getSessionTurns(targetSessionName);
+        if (
+          singleActiveConnectionGen !== reqGen ||
+          (turnsFetchSeqBySession.get(key) ?? 0) !== fetchSeq
+        ) {
+          return;
+        }
+      }
+
+      const useDeltaMerge = Boolean(afterCursor) && !rolledToNewPath;
+      set((s) => {
+        const cur = s.turnsCache[key];
+        if ((turnsFetchSeqBySession.get(key) ?? 0) !== fetchSeq) {
+          return s;
+        }
+        if (useDeltaMerge && isBaselineStale(cur)) {
+          return s;
+        }
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+        const merged = mergeSessionTurnsResponse(
+          cur,
+          fresh,
+          useDeltaMerge,
+          baseOffset,
+        );
+        const nextPendingReply = reconcilePendingReplyAfterTurnsFetch(
+          s.pendingReplyBySession,
+          key,
+          merged,
+        );
+        const nextPendingOutgoing = reconcilePendingOutgoingMap(
+          s.pendingOutgoingBySession,
+          key,
+          merged.turns,
+        );
+        if (
+          merged === cur &&
+          nextPendingReply === s.pendingReplyBySession &&
+          nextPendingOutgoing === s.pendingOutgoingBySession
+        ) {
+          return s;
+        }
+        return {
+          turnsCache:
+            merged === cur
+              ? s.turnsCache
+              : upsertLruRecord(
+                  s.turnsCache,
+                  key,
+                  merged,
+                  MAX_CACHED_SESSIONS,
+                  activeKey,
+                ),
+          pendingReplyBySession: nextPendingReply,
+          pendingOutgoingBySession: nextPendingOutgoing,
+        };
+      });
+    } catch {
+      // ignore transient sync errors; subsequent WS events will retry
+    } finally {
+      if (singleActiveConnectionGen === reqGen) {
+        turnsSyncInFlight.delete(key);
+        if (turnsSyncPending.delete(key)) {
+          const curState = get();
+          if (
+            curState.selectedServerId === targetServerId &&
+            curState.activeSessionName === targetSessionName
+          ) {
+            void get().syncActiveSessionTurns(targetServerId, targetSessionName);
+          }
+        }
+      }
+    }
+  },
+
   handleWsEvent(serverId, event) {
     // Ignore stale events from disconnected/non-active servers
     const live = get();
@@ -4678,10 +5078,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             sessions: rawNextState.sessions.map(normalizeSessionStatus),
           }
         : rawNextState;
+      let stateChanged = false;
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry) return s;
         const reconciledState = reconcileDaemonState(entry.state, nextState);
+        if (reconciledState !== entry.state) {
+          stateChanged = true;
+        }
         // Keep cached inspector children in sync when new delegated sub-workers appear/update
         let nextInspectorCache = s.inspectorCache;
         let nextPendingReplyBySession = s.pendingReplyBySession;
@@ -4767,6 +5171,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         if (isAutoHandled || (!rawDlg && !sess.pending_dialog)) {
           cancelPendingDialogNotification(pendingKey);
         }
+      }
+      const reason = String(payload.reason || '');
+      const liveAfter = get();
+      if (
+        stateChanged &&
+        reason !== 'transcript.updated' &&
+        liveAfter.selectedServerId === serverId &&
+        liveAfter.activeSessionName &&
+        liveAfter.turnsCache[sessionCacheKey(serverId, liveAfter.activeSessionName)]
+      ) {
+        void get().syncActiveSessionTurns(serverId, liveAfter.activeSessionName);
       }
       return;
     }
@@ -4885,22 +5300,30 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
 
-    if (event.type === 'queue.updated' && Array.isArray(payload.decisions)) {
-      const incomingDecisions = payload.decisions as DaemonState['decisions'];
+    if (event.type === 'queue.updated' && (Array.isArray(payload.decisions) || payload.queue)) {
+      const incomingDecisions = Array.isArray(payload.decisions)
+        ? (payload.decisions as DaemonState['decisions'])
+        : undefined;
       const incomingTodos = Array.isArray(payload.todos)
         ? (payload.todos as DaemonState['todos'])
         : undefined;
+      const incomingQueue =
+        payload.queue && typeof payload.queue === 'object'
+          ? (payload.queue as DaemonState['queue'])
+          : undefined;
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry?.state) return s;
-        const decisionsSame = areJsonValuesEqual(
-          entry.state.decisions,
-          incomingDecisions,
-        );
+        const decisionsSame =
+          incomingDecisions === undefined ||
+          areJsonValuesEqual(entry.state.decisions, incomingDecisions);
         const todosSame =
           incomingTodos === undefined ||
           areJsonValuesEqual(entry.state.todos, incomingTodos);
-        if (decisionsSame && todosSame) return s;
+        const queueSame =
+          incomingQueue === undefined ||
+          areJsonValuesEqual(entry.state.queue, incomingQueue);
+        if (decisionsSame && todosSame && queueSame) return s;
         return {
           servers: {
             ...s.servers,
@@ -4908,15 +5331,36 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               ...entry,
               state: {
                 ...entry.state,
-                decisions: decisionsSame ? entry.state.decisions : incomingDecisions,
+                ...(incomingDecisions !== undefined && !decisionsSame
+                  ? { decisions: incomingDecisions }
+                  : {}),
                 ...(incomingTodos !== undefined && !todosSame
                   ? { todos: incomingTodos }
+                  : {}),
+                ...(incomingQueue !== undefined && !queueSame
+                  ? { queue: incomingQueue }
                   : {}),
               },
             },
           },
         };
       });
+      return;
+    }
+
+    if (
+      event.type === 'turns.updated' ||
+      ((event.type === 'turn.appended' || event.type === 'turn.updated') && !payload.turn)
+    ) {
+      const liveNow = get();
+      const targetSess = sessionName || liveNow.activeSessionName;
+      if (
+        liveNow.selectedServerId === serverId &&
+        targetSess &&
+        targetSess === liveNow.activeSessionName
+      ) {
+        void get().syncActiveSessionTurns(serverId, targetSess);
+      }
       return;
     }
 

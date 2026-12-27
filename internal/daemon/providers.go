@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +56,12 @@ type DialogKeyResolver interface {
 type TranscriptProvider interface {
 	GetTurns(home, session, engine string, meta registry.Worker, after string, limit int) map[string]any
 	GetInspector(home, session string, meta registry.Worker) map[string]any
+}
+
+// TranscriptPathResolver is an optional extension on TranscriptProvider that returns the
+// canonical transcript file path for a session so the daemon can watch it for live changes.
+type TranscriptPathResolver interface {
+	ResolveTranscriptPath(home, session, engine string, meta registry.Worker) string
 }
 
 // MemoryProvider abstracts Phase 2A's `internal/memory/` engine and user insights.
@@ -397,6 +404,28 @@ func resolveTranscriptTarget(meta registry.Worker) string {
 	}
 	if sid := strings.TrimSpace(meta.String("session")); sid != "" {
 		return sid
+	}
+	return ""
+}
+
+func (p *RealTranscriptProvider) ResolveTranscriptPath(home, session, engine string, meta registry.Worker) string {
+	st := p.streamerFor(home)
+	src := resolveTranscriptSource(engine, meta)
+	target := resolveTranscriptTarget(meta)
+
+	if src != "curia" && target != "" {
+		if resolved, err := st.ResolveSourcePath(src, target); err == nil && resolved != "" {
+			return resolved
+		}
+		if strings.ContainsAny(target, `/\`) && !strings.Contains(target, "..") {
+			return filepath.Clean(target)
+		}
+		if src == "agy" && !strings.Contains(target, "..") && !strings.ContainsAny(target, "\x00\n\r*?[]/\\") {
+			return filepath.Join(st.AgyDir, "brain", target, ".system_generated", "logs", "transcript.jsonl")
+		}
+	}
+	if resolved, err := st.ResolveSourcePath("curia", session); err == nil && resolved != "" {
+		return resolved
 	}
 	return ""
 }
@@ -974,9 +1003,40 @@ func (p *RealUsageProvider) CostAndQuota(home string, cfg map[string]any, reg *r
 	}
 
 	now := time.Now()
-	if pq := usage.ReadAgyQuota(home, "", now, 15*time.Minute); pq != nil {
+	secModel := ""
+	if cfg != nil {
+		if v, ok := cfg["agy_secretary_model"].(string); ok && strings.TrimSpace(v) != "" {
+			secModel = strings.TrimSpace(v)
+		} else if v, ok := cfg["secretary_model"].(string); ok && strings.TrimSpace(v) != "" {
+			secModel = strings.TrimSpace(v)
+		}
+	}
+	if pq := usage.ReadAgyQuota(home, secModel, now, 15*time.Minute); pq != nil {
 		out["buckets"] = pq.Buckets
 		out["quota"] = pq
+		for _, b := range pq.Buckets {
+			usedPct := math.RoundToEven((100.0-b.RemainingPct)*10.0) / 10.0
+			if usedPct < 0 {
+				usedPct = 0
+			}
+			if usedPct > 100 {
+				usedPct = 100
+			}
+			switch b.Label {
+			case "5h":
+				out["agy_5h_used_pct"] = usedPct
+				out["agy_5h_remaining_pct"] = b.RemainingPct
+				if b.ResetTime != "" {
+					out["agy_5h_reset_at"] = b.ResetTime
+				}
+			case "7d":
+				out["agy_7d_used_pct"] = usedPct
+				out["agy_7d_remaining_pct"] = b.RemainingPct
+				if b.ResetTime != "" {
+					out["agy_7d_reset_at"] = b.ResetTime
+				}
+			}
+		}
 	}
 	if dec := usage.CheckBudget(home, "", todayUSD, 0, now); dec.Active {
 		out["budget"] = dec

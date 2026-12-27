@@ -7,6 +7,8 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   Clock,
   DollarSign,
@@ -40,9 +42,13 @@ import {
 } from '../utils/naturalReminder';
 import {
   buildCacheHitTooltip,
+  buildQuotaTooltip,
+  formatExactPct,
   formatMetricPct,
   formatTokenCount,
   getCacheHitSeverity,
+  getQuotaRemainingSeverity,
+  resolveQuotaWindow,
 } from '../utils/metrics';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import { extractDecisionCardChoices } from '../utils/choiceExtractor';
@@ -248,6 +254,9 @@ export const RightInspector: React.FC = React.memo(() => {
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [decidingCardKeys, setDecidingCardKeys] = useState<Record<string, string>>({});
   const decidingCardsRef = useRef<Set<string>>(new Set());
+  const [backlogOpen, setBacklogOpen] = useState(false);
+  const [ideasOpen, setIdeasOpen] = useState(false);
+  const [todosOpen, setTodosOpen] = useState(false);
   const [reminderFormOpen, setReminderFormOpen] = useState(false);
   const [remInput, setRemInput] = useState('');
   const [remShowOverride, setRemShowOverride] = useState(false);
@@ -282,6 +291,22 @@ export const RightInspector: React.FC = React.memo(() => {
       })),
   );
 
+  const laterItems = visibleServerIds.flatMap((sid) =>
+    (servers[sid]?.state?.queue?.later ?? []).map((item, idx) => ({
+      serverId: sid,
+      key: `${sid}::later::${item.num ?? item.number ?? idx}`,
+      item,
+    })),
+  );
+
+  const ideaItems = visibleServerIds.flatMap((sid) =>
+    (servers[sid]?.state?.queue?.ideas ?? []).map((item, idx) => ({
+      serverId: sid,
+      key: `${sid}::idea::${item.num ?? item.number ?? idx}`,
+      item,
+    })),
+  );
+
   const todos = visibleServerIds.flatMap((sid) =>
     (servers[sid]?.state?.todos ?? [])
       .filter((t) => t.status === 'open')
@@ -301,7 +326,33 @@ export const RightInspector: React.FC = React.memo(() => {
   );
 
   const activeServer = servers[selectedServerId];
-  const cost = activeServer?.state?.cost;
+  const cost = activeServer?.state?.cost ?? activeServer?.state?.cost_today;
+  const quota5h = useMemo(() => {
+    const resolved = resolveQuotaWindow(cost, '5h');
+    if (!resolved) return null;
+    const roundedPct = Math.round(resolved.remainingPct);
+    const severity = getQuotaRemainingSeverity(resolved.remainingPct);
+    const resetTime = formatQuotaResetTime(resolved.resetAt);
+    const tooltip = buildQuotaTooltip(t, {
+      windowLabel: '5h',
+      usedPct: resolved.usedPct,
+      resetTime,
+    });
+    return { ...resolved, roundedPct, severity, tooltip };
+  }, [cost, t]);
+  const quota7d = useMemo(() => {
+    const resolved = resolveQuotaWindow(cost, '7d');
+    if (!resolved) return null;
+    const roundedPct = Math.round(resolved.remainingPct);
+    const severity = getQuotaRemainingSeverity(resolved.remainingPct);
+    const resetTime = formatQuotaResetTime(resolved.resetAt);
+    const tooltip = buildQuotaTooltip(t, {
+      windowLabel: '7d',
+      usedPct: resolved.usedPct,
+      resetTime,
+    });
+    return { ...resolved, roundedPct, severity, tooltip };
+  }, [cost, t]);
   const serverSessions = activeServer?.state?.sessions ?? [];
   const activeSessionMeta = serverSessions.find(
     (s) => s.name === activeSessionName,
@@ -924,6 +975,98 @@ export const RightInspector: React.FC = React.memo(() => {
               );
             })
           )}
+
+          {laterItems.length > 0 && (
+            <div className="inspector-queue-subgroup" data-testid="decision-backlog-group">
+              <button
+                type="button"
+                className="inspector-queue-subgroup-toggle"
+                data-testid="decision-backlog-toggle"
+                aria-expanded={backlogOpen}
+                onClick={() => setBacklogOpen((open) => !open)}
+              >
+                {backlogOpen ? (
+                  <ChevronDown size={12} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={12} aria-hidden="true" />
+                )}
+                <span>{t('inspector.queueBacklogTitle')}</span>
+                <span className="mono inspector-queue-subgroup-count">
+                  ({laterItems.length})
+                </span>
+              </button>
+              {backlogOpen && (
+                <div
+                  className="inspector-queue-subgroup-list"
+                  data-testid="decision-backlog-list"
+                >
+                  {laterItems.map(({ key, item }) => {
+                    const num = item.num ?? item.number;
+                    const worker = (item.worker || '').trim();
+                    return (
+                      <div key={key} className="inspector-queue-subgroup-item">
+                        {num != null && (
+                          <span className="mono inspector-queue-subgroup-num">#{num}</span>
+                        )}
+                        {worker && (
+                          <span className="mono inspector-queue-subgroup-worker">
+                            [{worker}]
+                          </span>
+                        )}
+                        <span className="inspector-queue-subgroup-text">{item.text}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {ideaItems.length > 0 && (
+            <div className="inspector-queue-subgroup" data-testid="decision-ideas-group">
+              <button
+                type="button"
+                className="inspector-queue-subgroup-toggle"
+                data-testid="decision-ideas-toggle"
+                aria-expanded={ideasOpen}
+                onClick={() => setIdeasOpen((open) => !open)}
+              >
+                {ideasOpen ? (
+                  <ChevronDown size={12} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={12} aria-hidden="true" />
+                )}
+                <span>{t('inspector.queueIdeasTitle')}</span>
+                <span className="mono inspector-queue-subgroup-count">
+                  ({ideaItems.length})
+                </span>
+              </button>
+              {ideasOpen && (
+                <div
+                  className="inspector-queue-subgroup-list"
+                  data-testid="decision-ideas-list"
+                >
+                  {ideaItems.map(({ key, item }) => {
+                    const num = item.num ?? item.number;
+                    const worker = (item.worker || '').trim();
+                    return (
+                      <div key={key} className="inspector-queue-subgroup-item">
+                        {num != null && (
+                          <span className="mono inspector-queue-subgroup-num">#{num}</span>
+                        )}
+                        {worker && (
+                          <span className="mono inspector-queue-subgroup-worker">
+                            [{worker}]
+                          </span>
+                        )}
+                        <span className="inspector-queue-subgroup-text">{item.text}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
 
@@ -1164,69 +1307,83 @@ export const RightInspector: React.FC = React.memo(() => {
         </section>
       )}
 
-      {/* To-Do Notices (Secretary only) */}
+      {/* To-Do Notices (Secretary only, default collapsed) */}
       {isSecretaryWindow && (
-        <section className="inspector-section">
-          <div className="inspector-heading">
-            <span>{t('inspector.todosTitle')}</span>
+        <section className="inspector-section" data-testid="inspector-todos-section">
+          <button
+            type="button"
+            className="inspector-heading inspector-collapse-trigger"
+            data-testid="inspector-todos-toggle"
+            aria-expanded={todosOpen}
+            onClick={() => setTodosOpen((open) => !open)}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              {todosOpen ? (
+                <ChevronDown size={13} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={13} aria-hidden="true" />
+              )}
+              <span>{t('inspector.todosTitle')}</span>
+            </span>
             <span className="tag">{todos.length}</span>
-          </div>
+          </button>
 
-          {todos.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {t('inspector.todosEmpty')}
-            </div>
-          ) : (
-            todos.map(({ serverId, item }) => (
-              <div
-                key={`${serverId}::${item.number}`}
-                style={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  fontSize: 12.2,
-                  padding: '4px 0',
-                  borderBottom: '1px solid var(--border-subtle)',
-                }}
-              >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  <span>
-                    <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
-                      #{item.number}
-                    </strong>
-                    {item.text}
-                  </span>
-                  {isSafeExternalHttpUrl(item.url) && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      style={{ alignSelf: 'flex-start', padding: '1px 4px', color: 'var(--accent)' }}
-                      onClick={() => {
-                        if (item.url && isSafeExternalHttpUrl(item.url)) {
-                          void getDesktopBridge()
-                            .openExternal(item.url.trim())
-                            .catch(() => {});
-                        }
-                      }}
-                    >
-                      <ExternalLink size={11} />
-                      <span>{t('inspector.openExternal')}</span>
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label={t('inspector.completeTodoAria', { number: item.number })}
-                  onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
-                >
-                  <Check size={12} />
-                </button>
+          {todosOpen &&
+            (todos.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                {t('inspector.todosEmpty')}
               </div>
-            ))
-          )}
+            ) : (
+              todos.map(({ serverId, item }) => (
+                <div
+                  key={`${serverId}::${item.number}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontSize: 12.2,
+                    padding: '4px 0',
+                    borderBottom: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <span>
+                      <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
+                        #{item.number}
+                      </strong>
+                      {item.text}
+                    </span>
+                    {isSafeExternalHttpUrl(item.url) && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ alignSelf: 'flex-start', padding: '1px 4px', color: 'var(--accent)' }}
+                        onClick={() => {
+                          if (item.url && isSafeExternalHttpUrl(item.url)) {
+                            void getDesktopBridge()
+                              .openExternal(item.url.trim())
+                              .catch(() => {});
+                          }
+                        }}
+                      >
+                        <ExternalLink size={11} />
+                        <span>{t('inspector.openExternal')}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label={t('inspector.completeTodoAria', { number: item.number })}
+                    onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
+                  >
+                    <Check size={12} />
+                  </button>
+                </div>
+              ))
+            ))}
         </section>
       )}
 
@@ -1628,43 +1785,74 @@ export const RightInspector: React.FC = React.memo(() => {
             );
           })()}
 
-          {cost.agy_5h_used_pct !== undefined && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
+          {quota5h && (
+            <div
+              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
+              data-testid="inspector-quota-5h"
+              data-severity={quota5h.severity}
+              data-remaining-pct={quota5h.roundedPct}
+              title={quota5h.tooltip}
+            >
               <div className="sidebar-title-row">
                 <span>{t('inspector.quota5h')}</span>
-                <span className="mono" title={cost.agy_5h_reset_at || undefined}>
-                  {cost.agy_5h_used_pct}%
-                  {cost.agy_5h_reset_at
-                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(cost.agy_5h_reset_at) })}`
+                <span className="mono" title={quota5h.resetAt || undefined}>
+                  {t('inspector.quotaRemaining', {
+                    pct: formatExactPct(quota5h.remainingPct),
+                  })}
+                  {quota5h.resetAt
+                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(quota5h.resetAt) })}`
                     : ''}
                 </span>
               </div>
               <div className="progress-track">
                 <div
                   className="progress-fill"
-                  style={{ width: `${Math.min(100, cost.agy_5h_used_pct)}%` }}
+                  data-testid="inspector-quota-5h-fill"
+                  style={{
+                    width: `${Math.min(100, quota5h.remainingPct)}%`,
+                    background:
+                      quota5h.severity === 'good'
+                        ? 'var(--green)'
+                        : quota5h.severity === 'warn'
+                          ? 'var(--amber)'
+                          : 'var(--red)',
+                  }}
                 />
               </div>
             </div>
           )}
 
-          {cost.agy_7d_used_pct !== undefined && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
+          {quota7d && (
+            <div
+              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
+              data-testid="inspector-quota-7d"
+              data-severity={quota7d.severity}
+              data-remaining-pct={quota7d.roundedPct}
+              title={quota7d.tooltip}
+            >
               <div className="sidebar-title-row">
                 <span>{t('inspector.quota7d')}</span>
-                <span className="mono" title={cost.agy_7d_reset_at || undefined}>
-                  {cost.agy_7d_used_pct}%
-                  {cost.agy_7d_reset_at
-                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(cost.agy_7d_reset_at) })}`
+                <span className="mono" title={quota7d.resetAt || undefined}>
+                  {t('inspector.quotaRemaining', {
+                    pct: formatExactPct(quota7d.remainingPct),
+                  })}
+                  {quota7d.resetAt
+                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(quota7d.resetAt) })}`
                     : ''}
                 </span>
               </div>
               <div className="progress-track">
                 <div
                   className="progress-fill"
+                  data-testid="inspector-quota-7d-fill"
                   style={{
-                    width: `${Math.min(100, cost.agy_7d_used_pct)}%`,
-                    background: 'var(--purple)',
+                    width: `${Math.min(100, quota7d.remainingPct)}%`,
+                    background:
+                      quota7d.severity === 'good'
+                        ? 'var(--green)'
+                        : quota7d.severity === 'warn'
+                          ? 'var(--amber)'
+                          : 'var(--red)',
                   }}
                 />
               </div>

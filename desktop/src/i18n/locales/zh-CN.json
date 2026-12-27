@@ -356,6 +356,8 @@
   "inspector.decisionsEmpty": "暂无待拍板决策。",
   "inspector.decisionInputPlaceholder": "自定义决策意见...",
   "inspector.decisionSubmit": "拍板",
+  "inspector.queueBacklogTitle": "搁置",
+  "inspector.queueIdeasTitle": "记录",
   "inspector.stepsTitle": "步骤与子 Worker 树",
   "inspector.stepsSectionLabel": "执行步骤 ({done}/{total})",
   "inspector.subtasksTitle": "内部子任务 / Subagents ({count})",
@@ -411,6 +413,7 @@
   "inspector.todayTokensLabel": "今日 Token",
   "inspector.quota5h": "agy 5h 窗口",
   "inspector.quota7d": "agy 7d 窗口",
+  "inspector.quotaRemaining": "剩余 {pct}",
   "inspector.quotaReset": "重置 {time}",
 
   "metrics.ctxBadge": "ctx {pct}",

@@ -185,6 +185,7 @@ export interface QuitActiveWorker {
 export interface QuitContext {
   daemonRunning: boolean;
   daemonStartedByShell: boolean;
+  secretaryRunning?: boolean;
   activeWorkers: QuitActiveWorker[];
   workerQueryError?: string;
 }

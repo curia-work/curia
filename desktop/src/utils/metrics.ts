@@ -1,4 +1,4 @@
-import type { TokenBreakdown } from '../types/protocol';
+import type { CostQuotaSummary, QuotaBucket, TokenBreakdown } from '../types/protocol';
 
 export type ContextSeverity = 'normal' | 'warn' | 'danger';
 export type CacheHitSeverity = 'good' | 'warn' | 'low';
@@ -54,6 +54,106 @@ export function computeQuotaRemainingPct(usedPct: number | null | undefined): nu
   if (typeof usedPct !== 'number' || !Number.isFinite(usedPct)) return null;
   const clampedUsed = Math.max(0, Math.min(100, usedPct));
   return Math.round((100 - clampedUsed) * 10) / 10;
+}
+
+export interface ResolvedQuotaWindow {
+  window: '5h' | '7d';
+  remainingPct: number;
+  usedPct: number;
+  resetAt?: string;
+  stale?: boolean;
+}
+
+function findQuotaBucket(
+  cost: CostQuotaSummary | undefined,
+  window: '5h' | '7d',
+): QuotaBucket | undefined {
+  const candidates = [
+    ...(cost?.quota?.buckets ?? []),
+    ...(cost?.buckets ?? []),
+  ];
+  for (const b of candidates) {
+    if (!b) continue;
+    const lbl = String(b.label || '').trim().toLowerCase();
+    const id = String(b.id || '').trim().toLowerCase();
+    if (window === '5h' && (lbl === '5h' || id.includes('5h'))) {
+      return b;
+    }
+    if (
+      window === '7d' &&
+      (lbl === '7d' || id.includes('weekly') || id.includes('7d'))
+    ) {
+      return b;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve 5h / 7d quota remaining & used percentages from either flat fields
+ * (`agy_5h_used_pct` / `agy_7d_used_pct`) or structured `quota.buckets` / `buckets`.
+ */
+export function resolveQuotaWindow(
+  cost: CostQuotaSummary | undefined,
+  window: '5h' | '7d',
+): ResolvedQuotaWindow | null {
+  if (!cost) return null;
+  const flatUsed = window === '5h' ? cost.agy_5h_used_pct : cost.agy_7d_used_pct;
+  const flatRem =
+    window === '5h' ? cost.agy_5h_remaining_pct : cost.agy_7d_remaining_pct;
+  const flatReset = window === '5h' ? cost.agy_5h_reset_at : cost.agy_7d_reset_at;
+  const bucket = findQuotaBucket(cost, window);
+  const resetAt = flatReset || bucket?.reset_time || undefined;
+  const stale = cost.quota?.stale;
+
+  if (typeof flatUsed === 'number' && Number.isFinite(flatUsed)) {
+    const remainingPct = computeQuotaRemainingPct(flatUsed)!;
+    const clampedUsed = Math.max(0, Math.min(100, flatUsed));
+    return {
+      window,
+      remainingPct,
+      usedPct: Math.round(clampedUsed * 10) / 10,
+      resetAt,
+      stale,
+    };
+  }
+
+  if (typeof flatRem === 'number' && Number.isFinite(flatRem)) {
+    const remainingPct = Math.round(Math.max(0, Math.min(100, flatRem)) * 10) / 10;
+    const usedPct = Math.round((100 - remainingPct) * 10) / 10;
+    return {
+      window,
+      remainingPct,
+      usedPct,
+      resetAt,
+      stale,
+    };
+  }
+
+  if (bucket) {
+    let remainingPct: number | null = null;
+    if (typeof bucket.remaining_pct === 'number' && Number.isFinite(bucket.remaining_pct)) {
+      remainingPct = Math.round(Math.max(0, Math.min(100, bucket.remaining_pct)) * 10) / 10;
+    } else if (
+      typeof bucket.remaining_fraction === 'number' &&
+      Number.isFinite(bucket.remaining_fraction)
+    ) {
+      remainingPct =
+        Math.round(Math.max(0, Math.min(1, bucket.remaining_fraction)) * 1000) / 10;
+    }
+    if (remainingPct !== null) {
+      const usedPct = Math.round((100 - remainingPct) * 10) / 10;
+      return {
+        window,
+        remainingPct,
+        usedPct,
+        resetAt,
+        stale,
+      };
+    }
+  }
+
+  return null;
 }
 
 /** Quota remaining battery tier: >30% green (good), 15%–30% amber (warn), <15% red (low). */

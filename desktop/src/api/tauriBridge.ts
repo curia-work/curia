@@ -90,11 +90,11 @@ export function resolveQuitPlanSummary(ctx: QuitContext): {
   const names = (ctx.activeWorkers ?? [])
     .map((w) => String(w.name || '').trim())
     .filter(Boolean);
-  if (names.length === 0) {
+  if (!ctx.daemonRunning && names.length === 0) {
     return {
       requiresConfirmation: false,
       activeWorkerNames: [],
-      defaultAction: ctx.daemonRunning ? 'stop_all' : 'shell_only',
+      defaultAction: 'shell_only',
     };
   }
   return {

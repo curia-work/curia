@@ -356,6 +356,8 @@
   "inspector.decisionsEmpty": "Нет решений, ожидающих ответа.",
   "inspector.decisionInputPlaceholder": "Свой вариант решения...",
   "inspector.decisionSubmit": "Решить",
+  "inspector.queueBacklogTitle": "Отложено",
+  "inspector.queueIdeasTitle": "Заметки",
   "inspector.stepsTitle": "Шаги и под-воркеры",
   "inspector.stepsSectionLabel": "Шаги выполнения ({done}/{total})",
   "inspector.subtasksTitle": "Внутренние подзадачи / Subagents ({count})",
@@ -411,6 +413,7 @@
   "inspector.todayTokensLabel": "Токены за сегодня",
   "inspector.quota5h": "Окно agy 5ч",
   "inspector.quota7d": "Окно agy 7д",
+  "inspector.quotaRemaining": "осталось {pct}",
   "inspector.quotaReset": "сброс {time}",
 
   "metrics.ctxBadge": "ctx {pct}",

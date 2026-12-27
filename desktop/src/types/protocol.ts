@@ -191,6 +191,22 @@ export interface ParseReminderResponse {
   model?: string;
 }
 
+export interface QuotaBucket {
+  id: string;
+  label: string;
+  remaining_fraction?: number;
+  remaining_pct?: number;
+  reset_time?: string;
+  reset_in_seconds?: number;
+}
+
+export interface PlatformQuota {
+  engine?: string;
+  updated_at?: string;
+  stale?: boolean;
+  buckets?: QuotaBucket[];
+}
+
 export interface CostQuotaSummary {
   today_usd: number;
   daily_budget_usd?: number;
@@ -198,14 +214,37 @@ export interface CostQuotaSummary {
   cache_hit_rate?: number | null;
   token_breakdown_today?: TokenBreakdown | null;
   agy_5h_used_pct?: number;
+  agy_5h_remaining_pct?: number;
   agy_5h_reset_at?: string;
   agy_7d_used_pct?: number;
+  agy_7d_remaining_pct?: number;
   agy_7d_reset_at?: string;
+  buckets?: QuotaBucket[];
+  quota?: PlatformQuota;
+}
+
+export interface QueueSectionItem {
+  num?: number | null;
+  number?: number | null;
+  worker?: string | null;
+  text: string;
+  priority?: string;
+  asked_at?: string;
+}
+
+export interface DaemonQueueSnapshot {
+  todo?: QueueSectionItem[];
+  doing?: QueueSectionItem[];
+  later?: QueueSectionItem[];
+  ideas?: QueueSectionItem[];
+  done?: QueueSectionItem[];
+  done_total?: number;
 }
 
 export interface DaemonState {
   server: ServerInfo;
   sessions: SessionSummary[];
+  queue?: DaemonQueueSnapshot;
   decisions: DecisionItem[];
   todos: TodoItem[];
   reminders: ReminderItem[];
@@ -324,6 +363,7 @@ export interface TuiState {
 export interface SessionTurnsResponse {
   session: string;
   engine: EngineKind;
+  path?: string;
   turns: Turn[];
   tui_state: TuiState;
   next_after?: string;
@@ -553,6 +593,7 @@ export type WsEventType =
   | 'pong'
   | 'state.updated'
   | 'sessions_updated'
+  | 'turns.updated'
   | 'turn.appended'
   | 'turn.updated'
   | 'inspector.updated'

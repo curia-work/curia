@@ -345,6 +345,48 @@ func asQuotaFloat(v any) (float64, bool) {
 	}
 }
 
+func parseQuotaDocTimestamp(doc map[string]any) (time.Time, string, bool) {
+	updatedAt := util.StrVal(doc["updated_at"])
+	fetchedAt := util.StrVal(doc["fetched_at"])
+	displayAt := updatedAt
+	if displayAt == "" {
+		displayAt = fetchedAt
+	}
+
+	if ts, ok := asQuotaFloat(doc["ts"]); ok && ts > 0 {
+		t := time.Unix(int64(ts), 0).UTC()
+		if displayAt == "" {
+			displayAt = t.Format(time.RFC3339)
+		}
+		return t, displayAt, true
+	}
+	if ts, ok := asQuotaFloat(doc["fetched_at"]); ok && ts > 0 {
+		t := time.Unix(int64(ts), 0).UTC()
+		if displayAt == "" {
+			displayAt = t.Format(time.RFC3339)
+		}
+		return t, displayAt, true
+	}
+	for _, raw := range []string{fetchedAt, updatedAt} {
+		if raw == "" {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			if displayAt == "" {
+				displayAt = raw
+			}
+			return t, displayAt, true
+		}
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			if displayAt == "" {
+				displayAt = raw
+			}
+			return t, displayAt, true
+		}
+	}
+	return time.Time{}, displayAt, false
+}
+
 // ReadAgyQuota reads ~/.curia/agy-quota.json and selects the active 5h/7d buckets for modelID.
 func ReadAgyQuota(home, modelID string, now time.Time, maxAge time.Duration) *PlatformQuota {
 	if home == "" {
@@ -377,14 +419,25 @@ func ReadAgyQuota(home, modelID string, now time.Time, maxAge time.Duration) *Pl
 		return nil
 	}
 
-	updatedAt := util.StrVal(doc["updated_at"])
+	docTime, updatedAt, hasTime := parseQuotaDocTimestamp(doc)
 	stale := false
 	if maxAge > 0 {
-		if ts, ok := doc["ts"].(float64); ok && ts > 0 {
-			stale = now.Sub(time.Unix(int64(ts), 0)) > maxAge
-		} else if updatedAt != "" {
-			if t, err := time.Parse(time.RFC3339, updatedAt); err == nil {
-				stale = now.Sub(t) > maxAge
+		if !hasTime {
+			stale = true
+		} else if now.Sub(docTime) > maxAge {
+			stale = true
+		}
+	}
+	if !stale {
+		for _, b := range chosen {
+			if b.ResetTime == "" {
+				continue
+			}
+			if rt, err := time.Parse(time.RFC3339, b.ResetTime); err == nil {
+				if !rt.After(now) {
+					stale = true
+					break
+				}
 			}
 		}
 	}

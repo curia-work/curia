@@ -237,7 +237,7 @@ describe('TauriBridge & native close/quit lifecycle', () => {
 
     const bridge = createTauriBridge({ invokeFn });
 
-    // No active sub workers -> immediate quiet exit (stop daemon if running)
+    // Daemon running even with 0 active sub workers -> still requires 3-way confirmation
     expect(
       resolveQuitPlanSummary({
         daemonRunning: true,
@@ -245,11 +245,12 @@ describe('TauriBridge & native close/quit lifecycle', () => {
         activeWorkers: [],
       }),
     ).toEqual({
-      requiresConfirmation: false,
+      requiresConfirmation: true,
       activeWorkerNames: [],
-      defaultAction: 'stop_all',
+      defaultAction: 'shell_only',
     });
 
+    // Only when daemon is NOT running -> immediate quiet exit
     expect(
       resolveQuitPlanSummary({
         daemonRunning: false,
