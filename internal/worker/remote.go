@@ -520,6 +520,9 @@ func (m *Manager) ensureLocalDaemonRunning(ctx context.Context, cfg *config.Conf
 				port = 0
 			}
 			runStart := func(p int) (string, error) {
+				if util.IsGoTestBinary(m.CuriaBin) {
+					return "", fmt.Errorf("refusing to invoke go test binary %q as curia daemon", m.CuriaBin)
+				}
 				startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(startCtx, m.CuriaBin, "daemon", "start",

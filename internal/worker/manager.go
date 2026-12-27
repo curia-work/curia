@@ -142,19 +142,9 @@ func NewManager(opts Options) *Manager {
 	if home == "" {
 		home = config.DefaultHome()
 	}
-	curiaBin := strings.TrimSpace(opts.CuriaBin)
-	if curiaBin == "" {
-		if envBin := strings.TrimSpace(os.Getenv("CURIA_BIN")); envBin != "" {
-			curiaBin = envBin
-		} else if exe, err := os.Executable(); err == nil && exe != "" {
-			if resolved, err2 := filepath.EvalSymlinks(exe); err2 == nil {
-				curiaBin = resolved
-			} else {
-				curiaBin = exe
-			}
-		} else {
-			curiaBin = "curia"
-		}
+	curiaBin, err := util.ResolveCuriaBin(opts.CuriaBin, false)
+	if err != nil || curiaBin == "" {
+		curiaBin = "curia"
 	}
 	reg := opts.Registry
 	if reg == nil {

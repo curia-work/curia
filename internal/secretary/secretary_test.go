@@ -715,3 +715,83 @@ func TestPermissions0700DirsAnd0600FilesBaseline(t *testing.T) {
 		checkMode(filepath.Join(home, fname), 0o600)
 	}
 }
+
+func TestStartRespawnsDeadSecretaryPane(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy","tmux_session":"curia-dead-test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(home)
+	var respawnCalled bool
+	ctrl.Tmux.RunFn = func(args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "has-session"):
+			return "", nil
+		case strings.Contains(joined, "list-panes"):
+			return "%0|secretary|0|curia run\n", nil
+		case strings.Contains(joined, "#{pane_dead}"):
+			return "1\n", nil
+		case strings.Contains(joined, "respawn-pane"):
+			respawnCalled = true
+			return "", nil
+		default:
+			return "", nil
+		}
+	}
+	if err := ctrl.Start(StartOptions{Detach: true, Host: "tmux"}); err != nil {
+		t.Fatalf("Start with dead pane failed: %v", err)
+	}
+	if !respawnCalled {
+		t.Fatalf("expected Controller.Start to respawn dead secretary pane (pane_dead=1)")
+	}
+}
+
+func TestRunClaudeSecretaryUnconditionallyFlushesUMBEventsToAlerts(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"claude"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an unread UMB event directly (without any agy state file).
+	st, err := umb.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _, err := st.Publish("offline user prompt for claude", umb.PublishOptions{
+		Source:     "user:workbench",
+		Target:     "secretary",
+		Kind:       "user_message",
+		WakePolicy: "immediate",
+	})
+	_ = st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := NewController(home)
+	ctrl.LookPathFn = func(bin string) (string, error) { return "/usr/bin/" + bin, nil }
+	ctrl.DetachJobFn = func(string, int) error { return nil }
+	var alertsAtChildStart []string
+	ctrl.SpawnChildFn = func(argv, env []string, dir string) (int, error) {
+		entries, _ := os.ReadDir(filepath.Join(home, "alerts"))
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".txt") {
+				b, _ := os.ReadFile(filepath.Join(home, "alerts", e.Name()))
+				alertsAtChildStart = append(alertsAtChildStart, string(b))
+			}
+		}
+		return 0, nil
+	}
+
+	if err := ctrl.Run(RunOptions{SkipPaneGuard: true, SecretaryAgent: "claude"}); err != nil {
+		t.Fatalf("Run claude secretary failed: %v", err)
+	}
+	if len(alertsAtChildStart) != 1 || !strings.Contains(alertsAtChildStart[0], "offline user prompt for claude") {
+		t.Fatalf("expected runClaudeSecretary to flush unread UMB event into alerts/*.txt, got %+v", alertsAtChildStart)
+	}
+
+	// Verify event was marked acked so a second EventsToAlerts() does NOT duplicate it.
+	if dup := ctrl.EventsToAlerts(); dup != 0 {
+		t.Fatalf("expected 0 duplicated alerts on second EventsToAlerts, got %d (ev=%d)", dup, ev.ID)
+	}
+}

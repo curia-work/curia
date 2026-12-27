@@ -42,6 +42,7 @@ type Server struct {
 	Service                 *Service
 	OnRemoteSync            func(ctx context.Context, params map[string]any) (map[string]any, error)
 	OnRemoteSyncAttachments func(ctx context.Context, params map[string]any) (map[string]any, error)
+	OnWatcherChange         func(owner string, active bool)
 
 	startedAt time.Time
 	ln        net.Listener
@@ -80,6 +81,11 @@ func (s *Server) hasWatcher(owner string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.watchers[owner] != nil
+}
+
+// HasActiveWatcher reports whether owner currently holds an in-process streaming watcher.
+func (s *Server) HasActiveWatcher(owner string) bool {
+	return s.hasWatcher(owner)
 }
 
 // Start binds the Unix domain socket atomically under umask(0o077) + mode 0600 and begins serving.
@@ -647,17 +653,27 @@ func (s *Server) handleWatchSubscribe(conn net.Conn, reader *bufio.Reader, req R
 	s.nextWID++
 	w.id = s.nextWID
 	s.watchers[owner] = w
+	onChange := s.OnWatcherChange
 	s.mu.Unlock()
+	if onChange != nil {
+		onChange(owner, true)
+	}
 
 	defer func() {
 		_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
 		_ = lockFile.Close()
+		var removed bool
 		s.mu.Lock()
 		if s.watchers[owner] != nil && s.watchers[owner].id == w.id {
 			delete(s.watchers, owner)
+			removed = true
 		}
+		cb := s.OnWatcherChange
 		s.mu.Unlock()
 		close(w.done)
+		if removed && cb != nil {
+			cb(owner, false)
+		}
 	}()
 
 	// Send ready frame.
@@ -1042,17 +1058,27 @@ func (s *Server) SubscribeWatch(parentCtx context.Context, req Request, cb Watch
 	s.nextWID++
 	w.id = s.nextWID
 	s.watchers[owner] = w
+	onChange := s.OnWatcherChange
 	s.mu.Unlock()
+	if onChange != nil {
+		onChange(owner, true)
+	}
 
 	defer func() {
 		_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
 		_ = lockFile.Close()
+		var removed bool
 		s.mu.Lock()
 		if s.watchers[owner] != nil && s.watchers[owner].id == w.id {
 			delete(s.watchers, owner)
+			removed = true
 		}
+		cb := s.OnWatcherChange
 		s.mu.Unlock()
 		close(w.done)
+		if removed && cb != nil {
+			cb(owner, false)
+		}
 	}()
 
 	if cb.OnReady != nil {

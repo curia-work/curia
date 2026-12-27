@@ -3,12 +3,14 @@ package util
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
+	"testing"
 	"unicode"
 )
 
@@ -133,6 +135,97 @@ func PIDAlive(pid int) bool {
 		}
 	}
 	return true
+}
+
+// PIDMatchesProcess reports whether pid is alive and, when Linux /proc/<pid>/cmdline
+// is readable, its command line contains at least one of expectedTokens (case-insensitive).
+// On non-/proc platforms or if cmdline is unreadable for a live PID, it falls back to PIDAlive(pid).
+func PIDMatchesProcess(pid int, expectedTokens ...string) bool {
+	if !PIDAlive(pid) {
+		return false
+	}
+	if len(expectedTokens) == 0 {
+		return true
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		// On /proc-equipped systems (Linux), ENOENT/ESRCH means the process vanished
+		// between PIDAlive and ReadFile (microsecond TOCTOU); also re-verify PIDAlive.
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			if _, statErr := os.Stat("/proc/self"); statErr == nil {
+				return false
+			}
+		}
+		if !PIDAlive(pid) {
+			return false
+		}
+		// Non-/proc OS (e.g. macOS) or unreadable cmdline (e.g. EACCES) for a live PID: fall back to PIDAlive.
+		return true
+	}
+	cmdline := strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " "))
+	if strings.TrimSpace(cmdline) == "" {
+		return false
+	}
+	for _, tok := range expectedTokens {
+		if tok != "" && strings.Contains(cmdline, strings.ToLower(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsGoTestBinary reports whether path points to a compiled `go test` binary
+// (*.test / *.test.exe, or the current test process executable under `go test`).
+func IsGoTestBinary(path string) bool {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return false
+	}
+	low := strings.ToLower(p)
+	if strings.HasSuffix(low, ".test") || strings.HasSuffix(low, ".test.exe") {
+		return true
+	}
+	if testing.Testing() {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			cleanP := filepath.Clean(p)
+			cleanExe := filepath.Clean(exe)
+			if cleanP == cleanExe {
+				return true
+			}
+			if rp, err1 := filepath.EvalSymlinks(cleanP); err1 == nil {
+				if re, err2 := filepath.EvalSymlinks(cleanExe); err2 == nil && rp == re {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ResolveCuriaBin resolves the curia CLI executable path in priority order:
+// explicit > CURIA_BIN env > os.Executable() (with symlink resolution).
+// When rejectTestBin is true, compiled `go test` binaries are rejected with an error
+// so subprocess invocations never recursively re-execute a test suite.
+func ResolveCuriaBin(explicit string, rejectTestBin bool) (string, error) {
+	cand := strings.TrimSpace(explicit)
+	if cand == "" {
+		cand = strings.TrimSpace(os.Getenv("CURIA_BIN"))
+	}
+	if cand == "" {
+		exe, err := os.Executable()
+		if err != nil || strings.TrimSpace(exe) == "" {
+			return "", fmt.Errorf("resolve curia executable: %w", err)
+		}
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil && strings.TrimSpace(resolved) != "" {
+			cand = resolved
+		} else {
+			cand = exe
+		}
+	}
+	if rejectTestBin && IsGoTestBinary(cand) {
+		return "", fmt.Errorf("refusing to invoke go test binary %q as curia CLI", cand)
+	}
+	return cand, nil
 }
 
 // StripANSI removes ANSI OSC, CSI/SGR, charset, and single-byte ESC sequences.

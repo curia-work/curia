@@ -119,6 +119,7 @@ export interface PendingOutgoingMessage {
   attachments: UploadedAttachment[];
   createdAt: number;
   status: PendingOutgoingStatus;
+  autostarting?: boolean;
   reviewId?: string;
   baselineTurnIds?: string[];
   baselineTurnCount?: number;
@@ -561,6 +562,7 @@ const NON_THINKING_SESSION_STATUSES = new Set([
   'done',
   'shelved',
   'exited',
+  'starting',
   'closed',
   'archived',
   'failed',
@@ -3442,6 +3444,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       reply?: string;
       reason?: string;
       error?: string;
+      secretary_autostart?: boolean;
+      secretary_status?: string;
     };
     try {
       sendRes = await client.sendMessage(targetSessionName, {
@@ -3575,10 +3579,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           latestAssistantAfterSend !== baselineAssistantTurnId,
       );
 
+    const isSecretaryAutostart =
+      targetSessionName === 'secretary' &&
+      (Boolean(sendRes?.secretary_autostart) ||
+        String(sendRes?.secretary_status || '').toUpperCase() === 'STARTING');
+
     set((s) => {
       const curPending = s.pendingReplyBySession[key];
       const nextPendingReplyBySession =
-        alreadyRepliedDuringSend && curPending?.sentAt === nowMs
+        (alreadyRepliedDuringSend || isSecretaryAutostart) && curPending?.sentAt === nowMs
           ? omitPendingReplyKey(s.pendingReplyBySession, key)
           : s.pendingReplyBySession;
 
@@ -3589,6 +3598,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             ? {
                 ...p,
                 status: 'queued' as const,
+                ...(isSecretaryAutostart ? { autostarting: true } : {}),
                 attachments: updatedAttachments,
               }
             : p,
@@ -3603,7 +3613,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         );
       }
 
+      let nextServers = s.servers;
+      if (isSecretaryAutostart) {
+        const entry = s.servers[targetServerId];
+        if (entry?.state?.sessions) {
+          const updatedSessions = entry.state.sessions.map((sess) =>
+            sess.name === 'secretary' && String(sess.status || '').toLowerCase() === 'exited'
+              ? { ...sess, status: 'starting' as const }
+              : sess,
+          );
+          nextServers = {
+            ...s.servers,
+            [targetServerId]: {
+              ...entry,
+              state: { ...entry.state, sessions: updatedSessions },
+            },
+          };
+        }
+      }
+
       return {
+        servers: nextServers,
         pendingReplyBySession: nextPendingReplyBySession,
         pendingOutgoingBySession: nextPendingOutgoingBySession,
       };
@@ -3714,6 +3744,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       review_id?: string;
       formatted_text?: string;
       full_markdown?: string;
+      secretary_autostart?: boolean;
+      secretary_status?: string;
     };
     try {
       res = await useReviewStore
@@ -3748,6 +3780,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       extractBatchReviewId(res.formatted_text || res.full_markdown || '') ||
       undefined;
 
+    const isSecretaryAutostart =
+      finalSession === 'secretary' &&
+      (Boolean(res.secretary_autostart) ||
+        String(res.secretary_status || '').toUpperCase() === 'STARTING');
+
     set((s) => {
       const sourceList = s.pendingOutgoingBySession[routedKey] ?? [];
       const found = sourceList.find((p) => p.clientId === clientId);
@@ -3759,6 +3796,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const updatedEntry: PendingOutgoingMessage = {
         ...found,
         status: 'queued',
+        ...(isSecretaryAutostart ? { autostarting: true } : {}),
         ...(resolvedReviewId ? { reviewId: resolvedReviewId } : {}),
       };
 
@@ -3794,7 +3832,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         finalKey,
         s.turnsCache[finalKey]?.turns ?? [],
       );
-      return { pendingOutgoingBySession: nextMap };
+
+      let nextServers = s.servers;
+      if (isSecretaryAutostart) {
+        const entry = s.servers[targetServerId];
+        if (entry?.state?.sessions) {
+          const updatedSessions = entry.state.sessions.map((sess) =>
+            sess.name === 'secretary' && String(sess.status || '').toLowerCase() === 'exited'
+              ? { ...sess, status: 'starting' as const }
+              : sess,
+          );
+          nextServers = {
+            ...s.servers,
+            [targetServerId]: {
+              ...entry,
+              state: { ...entry.state, sessions: updatedSessions },
+            },
+          };
+        }
+      }
+
+      return { servers: nextServers, pendingOutgoingBySession: nextMap };
     });
 
     const queuedReviewItem = get().pendingOutgoingBySession[finalKey]?.find(
@@ -4564,6 +4622,54 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const sessionName = event.session || String(payload.session || '');
 
+    if (event.type === 'sessions_updated' && Array.isArray(payload.sessions)) {
+      const rawSessions = payload.sessions as SessionSummary[];
+      const normalizedSessions = rawSessions.map(normalizeSessionStatus);
+      set((s) => {
+        const entry = s.servers[serverId];
+        if (!entry?.state) return s;
+        const reconciledState = reconcileDaemonState(entry.state, {
+          ...entry.state,
+          sessions: normalizedSessions,
+        });
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        for (const sess of reconciledState.sessions ?? []) {
+          const skey = sessionCacheKey(serverId, sess.name);
+          const sessStatus = String(sess.status ?? '').trim().toLowerCase();
+          const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
+          if (
+            skey in nextPendingReplyBySession &&
+            (sess.pending_dialog ||
+              Boolean(sess.prompt_dialog) ||
+              NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
+              NON_THINKING_RAW_STATES.has(sessRaw))
+          ) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              nextPendingReplyBySession,
+              skey,
+            );
+          }
+        }
+        if (
+          reconciledState === entry.state &&
+          nextPendingReplyBySession === s.pendingReplyBySession
+        ) {
+          return s;
+        }
+        return {
+          servers:
+            reconciledState === entry.state
+              ? s.servers
+              : {
+                  ...s.servers,
+                  [serverId]: { ...entry, state: reconciledState },
+                },
+          pendingReplyBySession: nextPendingReplyBySession,
+        };
+      });
+      return;
+    }
+
     if (event.type === 'state.updated' && payload.state) {
       const rawNextState = payload.state as DaemonState;
       const nextState: DaemonState = Array.isArray(rawNextState.sessions)
@@ -5212,17 +5318,18 @@ export function resolveEffectiveSessionStatus(
   session: SessionSummary,
   turnsResp?: SessionTurnsResponse,
 ): SessionStatus {
-  const statusStr = String(session.status || '').trim().toLowerCase();
-  const rawUpper = String(session.raw_state || '').trim().toUpperCase();
-  const rawDialog = turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
-  const isAutoHandled = Boolean(rawDialog && isAutoHandledWorkspaceTrustDialog(rawDialog, session));
+  const normalized = normalizeSessionStatus(session);
+  const statusStr = String(normalized.status || '').trim().toLowerCase();
+  const rawUpper = String(normalized.raw_state || '').trim().toUpperCase();
+  const rawDialog = turnsResp?.tui_state?.prompt_dialog ?? normalized.prompt_dialog ?? null;
+  const isAutoHandled = Boolean(rawDialog && isAutoHandledWorkspaceTrustDialog(rawDialog, normalized));
   const actionableDialog = isAutoHandled ? null : rawDialog;
   const tuiWaitingPerm =
     turnsResp?.tui_state?.status === 'waiting_permission' && !isAutoHandled;
   const hasDialog = Boolean(
-    actionableDialog || (!isAutoHandled && session.pending_dialog) || tuiWaitingPerm,
+    actionableDialog || (!isAutoHandled && normalized.pending_dialog) || tuiWaitingPerm,
   );
-  const needsUser = isAutoHandled ? false : Boolean(session.needs_user);
+  const needsUser = isAutoHandled ? false : Boolean(normalized.needs_user);
 
   if (
     (statusStr === 'waiting' ||
@@ -5230,7 +5337,7 @@ export function resolveEffectiveSessionStatus(
     !hasDialog &&
     !needsUser
   ) {
-    return session.discuss ? 'discussing' : 'running';
+    return normalized.discuss ? 'discussing' : 'running';
   }
   const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
   const isAttention =
@@ -5240,7 +5347,7 @@ export function resolveEffectiveSessionStatus(
   if (!isTerminal && !isAttention && (hasDialog || needsUser)) {
     return hasDialog ? 'waiting_permission' : 'needs_attention';
   }
-  return session.status;
+  return normalized.status;
 }
 
 export function isSessionBlockedOrPermission(

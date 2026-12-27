@@ -54,6 +54,15 @@ func TestAtomicWriteFileAndPIDAlive(t *testing.T) {
 	if PIDAlive(0) || PIDAlive(-1) {
 		t.Fatal("PIDAlive(<=0) should be false")
 	}
+	if PIDMatchesProcess(99999999, "curia") {
+		t.Fatal("PIDMatchesProcess(nonexistent) should be false")
+	}
+	if !PIDMatchesProcess(os.Getpid(), "util") {
+		t.Fatal("PIDMatchesProcess(self, 'util') should be true")
+	}
+	if PIDMatchesProcess(os.Getpid(), "definitely-not-this-process-token-xyz") {
+		t.Fatal("PIDMatchesProcess(self, mismatch) should be false")
+	}
 }
 
 func TestHTTPSecurityHelpers(t *testing.T) {

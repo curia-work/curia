@@ -302,6 +302,14 @@ func (t *TmuxRunner) ClipboardForwarding() {
 	_, _ = t.Run("set-option", "-s", "set-clipboard", "on")
 }
 
+// PaneDead reports whether pane has exited (remain-on-exit dead pane: pane_dead == "1").
+func (t *TmuxRunner) PaneDead(pane string) bool {
+	if pane == "" {
+		return false
+	}
+	return strings.TrimSpace(t.RunQuiet("display-message", "-p", "-t", pane, "#{pane_dead}")) == "1"
+}
+
 // SecretaryRunsCuria reports whether the secretary pane currently runs `curia run`.
 func (t *TmuxRunner) SecretaryRunsCuria(sess, pane string) bool {
 	if pane == "" {

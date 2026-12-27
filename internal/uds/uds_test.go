@@ -13,6 +13,7 @@ import (
 
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/util"
 )
 
 func umbPublishNotice() umb.PublishOptions {
@@ -371,6 +372,8 @@ func TestGuardrailsAndNativeHookSemantics(t *testing.T) {
 	}
 
 	// 3. Delegated worker FAILED sends delegation receipt alert when secretary is alive (via watch.pid).
+	restoreMatcher := SetSecretaryPIDMatcherForTest(func(pid int, _ ...string) bool { return util.PIDAlive(pid) })
+	defer restoreMatcher()
 	if err := os.WriteFile(filepath.Join(home, "watch.pid"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err != nil {
 		t.Fatal(err)
 	}

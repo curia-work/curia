@@ -21,7 +21,6 @@ import {
   FileText,
   GitFork,
   Image as ImageIcon,
-  ListTree,
   Loader2,
   Maximize2,
   Paperclip,
@@ -33,8 +32,6 @@ import {
 import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
-  isBatchReviewHeading,
-  isBatchReviewTurn,
   parseBatchReviewText,
   parseBatchReviewTurn,
   type ParsedBatchReviewMessage,
@@ -42,8 +39,6 @@ import {
 import {
   buildReplyTargetFromTurn,
   findReplySourceTurnId,
-  isReplyQuoteHeading,
-  isReplyQuoteTurn,
   parseReplyQuoteText,
   parseReplyQuoteTurn,
   type ParsedReplyQuoteMessage,
@@ -60,12 +55,13 @@ import {
   getCachedAttachmentPreview,
   getDaemonClient,
   getSessionPromptDialog,
+  resolveEffectiveSessionStatus,
   sessionCacheKey,
   shouldShowThinkingBubble,
   useWorkbenchStore,
   type PendingOutgoingMessage,
 } from '../store/workbenchStore';
-import type { ReviewItem, Turn, TurnBlock, UploadedAttachment } from '../types/protocol';
+import type { ReviewItem, SessionStatus, Turn, TurnBlock, UploadedAttachment } from '../types/protocol';
 import {
   extractChatChoices,
   formatQuickChoiceReply,
@@ -121,11 +117,6 @@ export function isInternalBackgroundSystemTurn(turn: Turn): boolean {
     .trim();
   if (!joined) return true;
   return INTERNAL_BG_SYSTEM_RE.test(joined);
-}
-
-export interface OutlineHeadingItem {
-  id: string;
-  label: string;
 }
 
 function pad2(n: number): string {
@@ -266,41 +257,6 @@ function getFileBasename(filePath: string): string {
   const clean = filePath.replace(/\/+$/, '');
   const parts = clean.split('/');
   return parts[parts.length - 1] || filePath;
-}
-
-/**
- * Extract deduplicated ATX section headings from assistant conversation turns,
- * ignoring user/system/report/tool turns and any BatchReview protocol headings.
- */
-export function extractMeaningfulOutlineHeadings(turns: Turn[]): OutlineHeadingItem[] {
-  const items: OutlineHeadingItem[] = [];
-  for (const t of turns) {
-    if (t.role !== 'assistant') continue;
-    if (isBatchReviewTurn(t) || isReplyQuoteTurn(t)) continue;
-    let lastHeadingInTurn = '';
-    for (const b of t.blocks) {
-      if (b.type === 'tool_group' || b.type === 'report') continue;
-      const heading = (b.section_heading || '').trim();
-      if (!heading || heading === lastHeadingInTurn) continue;
-      if (isBatchReviewHeading(heading) || isReplyQuoteHeading(heading)) continue;
-      lastHeadingInTurn = heading;
-      items.push({
-        id: `block-${t.turn_id}-${b.block_index}`,
-        label: heading,
-      });
-    }
-  }
-  return items;
-}
-
-/**
- * Only show the Outline sidebar when there are >= 2 meaningful headings
- * that are NOT all repeating the exact same word (e.g. `reminder` x 20).
- */
-export function shouldDisplayOutline(headings: OutlineHeadingItem[]): boolean {
-  if (headings.length < 2) return false;
-  const distinct = new Set(headings.map((h) => h.label.trim().toLowerCase()));
-  return distinct.size >= 2;
 }
 
 /**
@@ -1331,12 +1287,23 @@ ReplyQuoteBubble.displayName = 'ReplyQuoteBubble';
 const PendingOutgoingBubble: React.FC<{
   item: PendingOutgoingMessage;
   serverId: string;
+  sessionName: string;
+  sessionStatus?: SessionStatus;
   sessionKey: string;
   visibleTurns: Turn[];
   onJumpToTurn: (turnId: string) => void;
   onPreviewImage: (src: string, filename: string, rawPath: string) => void;
 }> = React.memo(
-  ({ item, serverId, sessionKey, visibleTurns, onJumpToTurn, onPreviewImage }) => {
+  ({
+    item,
+    serverId,
+    sessionName,
+    sessionStatus,
+    sessionKey,
+    visibleTurns,
+    onJumpToTurn,
+    onPreviewImage,
+  }) => {
   const { t } = useI18n();
   const isoTimestamp = useMemo(
     () => new Date(item.createdAt).toISOString(),
@@ -1399,16 +1366,27 @@ const PendingOutgoingBubble: React.FC<{
     };
   }, [item.text, item.attachments, parsedBatchReview, parsedReplyQuote]);
 
+  const isAutostartingSecretary =
+    item.status === 'queued' &&
+    sessionName === 'secretary' &&
+    (sessionStatus === 'starting' ||
+      (!sessionStatus && Boolean(item.autostarting)));
+
   const statusLabel =
     item.status === 'sending'
       ? t('stream.outgoingSending')
-      : t('stream.outgoingQueued');
+      : isAutostartingSecretary
+        ? t('stream.outgoingStartingSecretary')
+        : t('stream.outgoingQueued');
 
   return (
     <div
-      className={`turn-row user turn-row-pending is-${item.status}`}
+      className={`turn-row user turn-row-pending is-${item.status}${
+        isAutostartingSecretary ? ' is-autostarting' : ''
+      }`}
       data-testid="pending-outgoing-bubble"
       data-pending-status={item.status}
+      data-autostarting={isAutostartingSecretary ? 'true' : undefined}
       data-client-id={item.clientId}
     >
       <article
@@ -1477,7 +1455,7 @@ const PendingOutgoingBubble: React.FC<{
           role="status"
           aria-live="polite"
         >
-          {item.status === 'sending' ? (
+          {item.status === 'sending' || isAutostartingSecretary ? (
             <Loader2
               size={11}
               className="pending-outgoing-status-icon is-spinning"
@@ -1521,15 +1499,11 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
 }) => {
   const { t } = useI18n();
   const {
-    outlineOpen,
-    toggleOutline,
     sendMessage,
     uploadAttachment,
     setReplyTarget,
   } = useWorkbenchStore(
     useShallow((s) => ({
-      outlineOpen: s.outlineOpen,
-      toggleOutline: s.toggleOutline,
       sendMessage: s.sendMessage,
       uploadAttachment: s.uploadAttachment,
       setReplyTarget: s.setReplyTarget,
@@ -1539,8 +1513,8 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const activeReplyTargetTurnId = useWorkbenchStore(
     (s) => s.replyTargetBySession[sessionKey]?.turnId ?? null,
   );
-  // Scalar boolean selectors: avoids re-rendering StreamView on unrelated tui_state/server ticks
-  const { showThinking, hasActiveQuestionDialog } = useWorkbenchStore(
+  // Scalar boolean/string selectors: avoids re-rendering StreamView on unrelated tui_state/server ticks
+  const { showThinking, hasActiveQuestionDialog, sessionStatus } = useWorkbenchStore(
     useShallow((s) => {
       const sessionMeta = s.servers[serverId]?.state?.sessions.find(
         (sess) => sess.name === sessionName,
@@ -1559,6 +1533,9 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
           pendingReply: hasPendingReply,
         }),
         hasActiveQuestionDialog: activeDialog?.kind === 'question',
+        sessionStatus: sessionMeta
+          ? resolveEffectiveSessionStatus(sessionMeta, turnsResp)
+          : undefined,
       };
     }),
   );
@@ -1608,7 +1585,6 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     scrollHeight: number;
     scrollTop: number;
   } | null>(null);
-  const pendingScrollHeadingIdRef = useRef<string | null>(null);
   const pendingScrollTurnIdRef = useRef<string | null>(null);
 
   const blockElsRef = useRef<Map<string, HTMLElement>>(new Map());
@@ -1920,7 +1896,6 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     setVisibleLimit(STREAM_INITIAL_WINDOW);
     setShowAllTurns(false);
     pendingScrollAdjustRef.current = null;
-    pendingScrollHeadingIdRef.current = null;
     pendingScrollTurnIdRef.current = null;
     quickChoiceReqIdRef.current += 1;
     setQuickChoiceState(null);
@@ -2054,21 +2029,8 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     visibleTurns.length,
   ]);
 
-  // Complete deferred TOC / reply-quote scroll once an earlier turn has been expanded into the DOM
+  // Complete deferred reply-quote scroll once an earlier turn has been expanded into the DOM
   useEffect(() => {
-    const pendingHeadingId = pendingScrollHeadingIdRef.current;
-    if (pendingHeadingId) {
-      const el = document.getElementById(pendingHeadingId);
-      if (el) {
-        pendingScrollHeadingIdRef.current = null;
-        if (typeof el.scrollIntoView === 'function') {
-          el.scrollIntoView({
-            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-            block: 'start',
-          });
-        }
-      }
-    }
     const pendingTurnId = pendingScrollTurnIdRef.current;
     if (pendingTurnId) {
       const turnEl = turnElsRef.current.get(pendingTurnId);
@@ -2078,49 +2040,6 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
       }
     }
   }, [renderedTurns, scrollAndHighlightTurn]);
-
-  const outlineHeadings = useMemo(
-    () => extractMeaningfulOutlineHeadings(turns),
-    [turns],
-  );
-  const hasMeaningfulOutline = useMemo(
-    () => shouldDisplayOutline(outlineHeadings),
-    [outlineHeadings],
-  );
-
-  const headingToTurnId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const turn of visibleTurns) {
-      for (const b of turn.blocks) {
-        map.set(`block-${turn.turn_id}-${b.block_index}`, turn.turn_id);
-      }
-    }
-    return map;
-  }, [visibleTurns]);
-
-  const handleTocClick = useCallback(
-    (headingId: string) => {
-      const existingEl = document.getElementById(headingId);
-      if (existingEl) {
-        if (typeof existingEl.scrollIntoView === 'function') {
-          existingEl.scrollIntoView({
-            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-            block: 'start',
-          });
-        }
-        return;
-      }
-      const turnId = headingToTurnId.get(headingId);
-      if (!turnId) return;
-      const idx = turnIndexMap.get(turnId);
-      if (idx !== undefined && idx < hiddenTurnsCount) {
-        pendingScrollHeadingIdRef.current = headingId;
-        const needed = visibleTurns.length - idx;
-        setVisibleLimit((prev) => Math.max(prev, needed));
-      }
-    },
-    [headingToTurnId, turnIndexMap, hiddenTurnsCount, visibleTurns.length],
-  );
 
   const handleMouseUp = useCallback(() => {
     const sel = window.getSelection();
@@ -2197,7 +2116,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const nextBatchCount = Math.min(hiddenTurnsCount, STREAM_LOAD_MORE_STEP);
 
   return (
-    <div className="stream-with-toc">
+    <div className="stream-container">
       <div
         ref={scrollPaneRef}
         className="scroll-pane chat-scroll-pane"
@@ -2288,6 +2207,8 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
                 key={item.clientId}
                 item={item}
                 serverId={serverId}
+                sessionName={sessionName}
+                sessionStatus={sessionStatus}
                 sessionKey={sessionKey}
                 visibleTurns={visibleTurns}
                 onJumpToTurn={handleJumpToTurn}
@@ -2309,48 +2230,6 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
           <ArrowDown size={12} />
           <span>{t('stream.jumpBottom')}</span>
         </button>
-      )}
-
-      {!outlineOpen && hasMeaningfulOutline && (
-        <button
-          type="button"
-          className="btn btn-sm toc-expand-pill"
-          aria-label={t('stream.tocExpandAria')}
-          title={t('stream.tocExpandAria')}
-          onClick={toggleOutline}
-        >
-          <ListTree size={12} />
-          <span>{t('stream.tocExpandLabel', { count: outlineHeadings.length })}</span>
-        </button>
-      )}
-
-      {outlineOpen && hasMeaningfulOutline && (
-        <aside className="toc-sidebar" aria-label={t('stream.tocAria')}>
-          <div className="toc-header-row">
-            <span className="toc-title" style={{ marginBottom: 0 }}>
-              {t('stream.tocTitle')}
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm icon-only-btn"
-              aria-label={t('stream.tocCollapseAria')}
-              title={t('stream.tocCollapseTitle')}
-              onClick={toggleOutline}
-            >
-              <X size={12} />
-            </button>
-          </div>
-          {outlineHeadings.map((h) => (
-            <button
-              key={h.id}
-              type="button"
-              className="toc-link"
-              onClick={() => handleTocClick(h.id)}
-            >
-              {h.label}
-            </button>
-          ))}
-        </aside>
       )}
 
       {lightbox && (

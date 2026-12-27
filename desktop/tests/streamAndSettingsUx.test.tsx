@@ -5,11 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { App } from '../src/App';
 import { formatQuotaResetTime } from '../src/components/RightInspector';
 import { SelectionAnnotationOverlay } from '../src/components/SelectionAnnotationOverlay';
-import {
-  StreamView,
-  extractMeaningfulOutlineHeadings,
-  shouldDisplayOutline,
-} from '../src/components/StreamView';
+import { StreamView } from '../src/components/StreamView';
 import { useReviewStore } from '../src/review/reviewStore';
 import { useWorkbenchStore } from '../src/store/workbenchStore';
 import type { DesktopBridge, Turn } from '../src/types/protocol';
@@ -132,16 +128,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(pane.scrollTop).toBe(950);
   });
 
-  it('hides Outline when headings are < 2 or all duplicate words (e.g. reminder x 15), and deduplicates multi-block sections', () => {
-    const repeatedTurns = makeTurns(15, 'reminder');
-    const repeatedHeadings = extractMeaningfulOutlineHeadings(repeatedTurns);
-    expect(shouldDisplayOutline(repeatedHeadings)).toBe(false);
-
-    const { rerender } = render(
-      <StreamView serverId="srv-1" sessionName="secretary" turns={repeatedTurns} />,
-    );
-    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
-
+  it('never renders a section Outline sidebar in StreamView even when assistant replies have multiple distinct headings', () => {
     const structuredTurns: Turn[] = [
       {
         turn_id: 'sec-plan',
@@ -156,23 +143,22 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
         ],
       },
     ];
-    const cleanHeadings = extractMeaningfulOutlineHeadings(structuredTurns);
-    expect(cleanHeadings.map((h) => h.label)).toEqual(['架构总览', '验证结果']);
-    expect(shouldDisplayOutline(cleanHeadings)).toBe(true);
 
-    rerender(
+    const { rerender } = render(
       <StreamView serverId="srv-1" sessionName="secretary" turns={structuredTurns} />,
     );
-    const toc = screen.getByLabelText('章节大纲');
-    expect(within(toc).getAllByRole('button', { name: '架构总览' })).toHaveLength(1);
-    expect(within(toc).getAllByRole('button', { name: '验证结果' })).toHaveLength(1);
-
-    fireEvent.click(within(toc).getByRole('button', { name: '收起章节目录' }));
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
-    const expandPill = screen.getByRole('button', { name: '展开章节目录' });
-    expect(expandPill).toHaveTextContent('目录 (2)');
-    fireEvent.click(expandPill);
-    expect(screen.getByLabelText('章节大纲')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '展开章节目录' })).not.toBeInTheDocument();
+    expect(document.querySelector('.toc-sidebar')).toBeNull();
+    expect(document.querySelector('.toc-expand-pill')).toBeNull();
+
+    // Also verify worker conversation stream never renders TOC
+    rerender(
+      <StreamView serverId="srv-1" sessionName="worker-alpha" turns={structuredTurns} />,
+    );
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
+    expect(document.querySelector('.toc-sidebar')).toBeNull();
+    expect(document.querySelector('.toc-expand-pill')).toBeNull();
   });
 
   it('provides streamlined single-row topbar, 4-tab Settings (split 快捷键 & 关于, no 会话与工具), F1 shortcut & no manual spawn entry', async () => {

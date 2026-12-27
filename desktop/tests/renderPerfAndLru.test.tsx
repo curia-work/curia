@@ -569,8 +569,6 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
       return makeTurn(n);
     });
 
-    const scrollIntoViewMock = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
-
     const { container, unmount: unmount1 } = render(
       <StreamView
         serverId="srv-long"
@@ -586,9 +584,9 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
     expect(screen.getByText(/Latest turn #150 content/)).toBeTruthy();
     expect(screen.queryByText(/User prompt message #1\b/)).toBeNull();
 
-    // Outline TOC still lists both early and late headings
-    const earlyTocBtn = screen.getByRole('button', { name: 'Early Architecture Section' });
-    expect(earlyTocBtn).toBeTruthy();
+    // StreamView never renders a TOC sidebar even for multi-heading long streams
+    expect(screen.queryByRole('button', { name: 'Early Architecture Section' })).toBeNull();
+    expect(document.querySelector('.toc-sidebar')).toBeNull();
 
     // Clicking "Load earlier" expands by STREAM_LOAD_MORE_STEP (60 -> 120)
     fireEvent.click(screen.getByTestId('stream-load-earlier-btn'));
@@ -603,22 +601,6 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
     expect(screen.getByText('User prompt message #1')).toBeTruthy();
     expect(screen.getByText(/Latest turn #150 content/)).toBeTruthy();
     unmount1();
-
-    // Separate render verifying clicking an early TOC heading auto-expands the window and scrolls
-    const { container: container2, unmount: unmount2 } = render(
-      <StreamView
-        serverId="srv-long-toc"
-        sessionName="secretary"
-        turns={longTurns}
-      />,
-    );
-    expect(container2.querySelectorAll('.turn-row')).toHaveLength(STREAM_INITIAL_WINDOW);
-    const tocBtn = screen.getByRole('button', { name: 'Early Architecture Section' });
-    fireEvent.click(tocBtn);
-    expect(container2.querySelectorAll('.turn-row').length).toBeGreaterThanOrEqual(totalTurns - 1);
-    expect(document.getElementById('block-turn-2-0')).toBeTruthy();
-    expect(scrollIntoViewMock).toHaveBeenCalled();
-    unmount2();
 
     // Separate render verifying focusing a review annotation on an early hidden turn auto-expands the window
     const { container: container3 } = render(

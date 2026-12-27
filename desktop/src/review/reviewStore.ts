@@ -240,6 +240,8 @@ interface ReviewStoreState {
     review_id?: string;
     formatted_text?: string;
     full_markdown?: string;
+    secretary_autostart?: boolean;
+    secretary_status?: string;
   }>;
   resetAll: () => void;
 }

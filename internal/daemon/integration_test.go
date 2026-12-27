@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/workbench"
 )
 
@@ -451,11 +452,14 @@ func TestSecretarySessionTranscriptResolution(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		restorePID := uds.SetSecretaryPIDMatcherForTest(func(pid int, _ ...string) bool { return pid == os.Getpid() })
+		t.Cleanup(restorePID)
 		if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(fmt.Sprintf(`{
+			"pid": %d,
 			"session_id": %q,
 			"status": "running",
 			"pane": "%%0"
-		}`, sid1)), 0o600); err != nil {
+		}`, os.Getpid(), sid1)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
