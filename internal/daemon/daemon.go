@@ -116,15 +116,15 @@ type Daemon struct {
 	tmuxVersionOnce   sync.Once
 	tmuxVersionVal  string
 
-	tmuxMu         sync.RWMutex
-	tmuxBridge     *tmuxcc.Client
-	tmuxOwned      bool
-	tmuxUnsub      func()
-	tmuxWatchCh    chan struct{}
-	tmuxPTYWinMu   sync.Mutex
-	tmuxPTYWinRefs map[string]int
-	umbUnsub       func()
-	fswUnsub       func()
+	tmuxMu       sync.RWMutex
+	tmuxBridge   *tmuxcc.Client
+	tmuxOwned    bool
+	tmuxUnsub    func()
+	tmuxWatchCh  chan struct{}
+	tmuxPTYWinMu sync.Mutex
+	tmuxPTYWins  map[string]*tmuxPTYWinState
+	umbUnsub     func()
+	fswUnsub     func()
 
 	voiceMu    sync.Mutex
 	voiceState map[string]map[string]any
@@ -2183,7 +2183,16 @@ func (d *Daemon) resolveTmuxCCBridge(sessionRef string) (*tmuxcc.Client, string,
 		return nil, "", "", false
 	}
 	if strings.HasPrefix(sessionRef, "%") {
-		return bridge, sessionRef, "", true
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := bridge.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", tmuxcc.TmuxQuote(sessionRef), tmuxcc.TmuxQuote("#{window_id}")))
+		cancel()
+		winID := ""
+		if err == nil {
+			if w := strings.TrimSpace(out); strings.HasPrefix(w, "@") {
+				winID = w
+			}
+		}
+		return bridge, sessionRef, winID, true
 	}
 	// Resolve worker window / pane from registry or tmuxcc control command (zero subprocess forks!).
 	var targetWin string

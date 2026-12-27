@@ -696,6 +696,33 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 		}
 		return strings.TrimSpace(out)
 	}
+	getWinSizeOpt := func() string {
+		out, gerr := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", tmuxcc.TmuxQuote(winID), tmuxcc.TmuxQuote("#{window-size}")))
+		if gerr != nil {
+			return ""
+		}
+		return strings.TrimSpace(out)
+	}
+	hasControlIgnoreSize := func() bool {
+		flagsOut, ferr := client.SendCommand(ctx, `list-clients -F "#{client_control_mode}|#{client_flags}"`)
+		if ferr != nil {
+			return false
+		}
+		for _, line := range strings.Split(flagsOut, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "1|") && strings.Contains(line, "ignore-size") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Name window "secretary" and tag role so /ws/pty/secretary resolves non-empty @window_id too.
+	if _, err := client.SendCommand(ctx, fmt.Sprintf("rename-window -t %s %s", tmuxcc.TmuxQuote(winID), tmuxcc.TmuxQuote("secretary"))); err != nil {
+		t.Fatalf("rename-window secretary: %v", err)
+	}
+	if _, err := client.SendCommand(ctx, fmt.Sprintf("set-option -p -t %s @curia-role secretary", tmuxcc.TmuxQuote(paneID))); err != nil {
+		t.Fatalf("set @curia-role: %v", err)
+	}
 
 	startInteractiveClient := func(cols, rows uint16) func() {
 		cmd := exec.Command("tmux", "-L", sockName, "attach-session", "-t", sessName)
@@ -721,6 +748,11 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 
 	d := startTestDaemon(t, Options{TmuxBridge: client})
 
+	// P1-2 assertion: resolveTmuxCCBridge("%pane") MUST resolve the real @window_id.
+	if _, gotPane, gotWin, ok := d.resolveTmuxCCBridge(paneID); !ok || gotPane != paneID || gotWin != winID {
+		t.Fatalf("P1-2 BUG: resolveTmuxCCBridge(%q) = (%q, %q, ok=%v), want (%q, %q, true)", paneID, gotPane, gotWin, ok, paneID, winID)
+	}
+
 	// Phase A: Real interactive client (180x45) is attached -> opening & resizing drawer MUST NOT shrink tmux!
 	stopInteractive1 := startInteractiveClient(180, 45)
 	var fullSizeA string
@@ -745,6 +777,11 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 		wsA.Close()
 		stopInteractive1()
 		t.Fatalf("Phase A: expected snapshot, got %+v", snapA)
+	}
+	if sessMap, ok := snapA["session"].(map[string]any); !ok || sessMap["window_id"] != winID {
+		wsA.Close()
+		stopInteractive1()
+		t.Fatalf("P1-2 BUG: expected snapshot session.window_id=%q for %%pane ref, got %+v", winID, snapA["session"])
 	}
 	if err := wsA.sendJSON(map[string]any{"type": "resize", "cols": 82, "rows": 12}); err != nil {
 		wsA.Close()
@@ -775,26 +812,34 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 		time.Sleep(30 * time.Millisecond)
 	}
 
-	// Phase B: Pure desktop (no interactive client) -> drawer resizes to 100x20, ref-counted across 2 WS subscribers,
-	// and closing the LAST WS subscriber releases window-size so a newly attached 185x46 terminal gets full size!
-	wsB1 := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=100&rows=20", nil)
+	// Phase B (P0-1 + P1-2 + P1-3): Pure desktop using real session name "secretary" AND "%pane" ref
+	// sharing the same @wid bucket -> keeps ignore-size permanently ON, resizes @wid to 100x20,
+	// ref-counts across both subscribers, and closing the LAST subscriber clears window-size != manual
+	// so a newly attached 185x46 interactive terminal immediately gets full 185 cols!
+	wsB1 := dialTestWS(t, d.URL(), "/ws/pty/secretary?token="+url.QueryEscape(d.Token)+"&cols=100&rows=20", nil)
 	if snap := wsB1.recvJSON(t, 4*time.Second); snap["type"] != "snapshot" {
 		wsB1.Close()
 		t.Fatalf("Phase B wsB1 expected snapshot, got %+v", snap)
 	}
-	wsB2 := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=100&rows=20", nil)
+	// P1-3 assertion: control client keeps ignore-size permanently enabled even during pure-desktop resize!
+	if !hasControlIgnoreSize() {
+		wsB1.Close()
+		t.Fatalf("P1-3 BUG: control client lost ignore-size flag during pure-desktop single-window resize")
+	}
+	if got := getWinSize(); got != "100x20" {
+		wsB1.Close()
+		t.Fatalf("Phase B: expected pure-desktop resize to 100x20, got %q", got)
+	}
+
+	// Second subscriber joins via %pane ref WITHOUT resize query params -> must share @wid bucket & resizedByDrawer state!
+	wsB2 := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token), nil)
 	if snap := wsB2.recvJSON(t, 4*time.Second); snap["type"] != "snapshot" {
 		wsB1.Close()
 		wsB2.Close()
 		t.Fatalf("Phase B wsB2 expected snapshot, got %+v", snap)
 	}
-	if got := getWinSize(); got != "100x20" {
-		wsB1.Close()
-		wsB2.Close()
-		t.Fatalf("Phase B: expected pure-desktop resize to 100x20, got %q", got)
-	}
 
-	// Close first WS -> second WS still active, so size stays 100x20.
+	// Close first WS (the one that originally resized) -> second WS still active, so size stays 100x20.
 	wsB1.Close()
 	time.Sleep(150 * time.Millisecond)
 	if got := getWinSize(); got != "100x20" {
@@ -802,23 +847,21 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 		t.Fatalf("Phase B after wsB1 close: expected size to remain 100x20 while wsB2 active, got %q", got)
 	}
 
-	// Close last WS -> ReleaseWindowSize runs and restores ignore-size + automatic sizing.
+	// Close last WS (wsB2, which never resized itself!) -> shared per-window resizedByDrawer triggers ReleaseWindowSize
+	// and MUST clear window-size != manual!
 	wsB2.Close()
 	deadline = time.Now().Add(3 * time.Second)
-	restoredIgnore := false
-	for time.Now().Before(deadline) {
-		flagsOut, ferr := client.SendCommand(ctx, `list-clients -F "#{client_control_mode}|#{client_flags}"`)
-		if ferr == nil && strings.Contains(flagsOut, "1|") && strings.Contains(flagsOut, "ignore-size") {
-			restoredIgnore = true
-			break
-		}
+	for time.Now().Before(deadline) && getWinSizeOpt() == "manual" {
 		time.Sleep(30 * time.Millisecond)
 	}
-	if !restoredIgnore {
-		t.Fatalf("Phase B: expected control client ignore-size to be restored after last /ws/pty closed")
+	if opt := getWinSizeOpt(); opt == "manual" {
+		t.Fatalf("P0-1 BUG: window-size remained %q after last /ws/pty subscriber closed", opt)
+	}
+	if !hasControlIgnoreSize() {
+		t.Fatalf("Phase B: expected control client ignore-size to remain enabled after close")
 	}
 
-	// Attaching a new interactive 185x46 client must immediately expand to 185 cols (never stuck at 100x20!).
+	// Attaching a new interactive 185x46 client must immediately expand to 185 cols (never locked at 100x20!).
 	stopInteractive2 := startInteractiveClient(185, 46)
 	defer stopInteractive2()
 	deadline = time.Now().Add(4 * time.Second)
@@ -826,7 +869,7 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 		time.Sleep(30 * time.Millisecond)
 	}
 	if got := getWinSize(); !strings.HasPrefix(got, "185x") {
-		t.Fatalf("Phase B BUG: newly attached interactive client stuck at %q instead of 185-col auto size", got)
+		t.Fatalf("P0-1 BUG: newly attached interactive client stuck at %q instead of 185-col auto size", got)
 	}
 }
 

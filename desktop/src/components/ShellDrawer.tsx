@@ -88,9 +88,12 @@ export function isShellToggleShortcut(e: {
   altKey: boolean;
   metaKey: boolean;
   shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
   code?: string;
   key?: string;
 }): boolean {
+  if (e.isComposing || e.keyCode === 229) return false;
   return (
     e.ctrlKey &&
     !e.altKey &&
@@ -105,12 +108,15 @@ export function isTerminalToggleShortcut(e: {
   altKey: boolean;
   metaKey: boolean;
   shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
   code?: string;
   key?: string;
 }): boolean {
+  if (e.isComposing || e.keyCode === 229) return false;
   if (isShellToggleShortcut(e)) return true;
   return (
-    (e.ctrlKey || e.metaKey) &&
+    Boolean(e.ctrlKey) !== Boolean(e.metaKey) &&
     !e.altKey &&
     !e.shiftKey &&
     (e.key?.toLowerCase() === 'j' || e.code === 'KeyJ')
@@ -513,18 +519,28 @@ export const ShellDrawer: React.FC = () => {
       dragCleanupRef.current?.();
       const startY = e.clientY;
       const startH = drawerHeight;
+      let latestH = startH;
+      let dragRafId = 0;
 
       const onMouseMove = (ev: MouseEvent) => {
-        const nextH = clampShellHeight(startH + (startY - ev.clientY));
-        setDrawerHeight(nextH);
-        try {
-          localStorage.setItem(SHELL_HEIGHT_STORAGE_KEY, String(nextH));
-        } catch {
-          // ignore
+        latestH = clampShellHeight(startH + (startY - ev.clientY));
+        if (typeof requestAnimationFrame !== 'function') {
+          setDrawerHeight(latestH);
+          return;
+        }
+        if (!dragRafId) {
+          dragRafId = requestAnimationFrame(() => {
+            dragRafId = 0;
+            setDrawerHeight(latestH);
+          });
         }
       };
 
       const cleanupDrag = () => {
+        if (dragRafId && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(dragRafId);
+          dragRafId = 0;
+        }
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
         if (dragCleanupRef.current === cleanupDrag) {
@@ -534,6 +550,12 @@ export const ShellDrawer: React.FC = () => {
 
       const onMouseUp = () => {
         cleanupDrag();
+        setDrawerHeight(latestH);
+        try {
+          localStorage.setItem(SHELL_HEIGHT_STORAGE_KEY, String(latestH));
+        } catch {
+          // ignore
+        }
       };
 
       dragCleanupRef.current = cleanupDrag;

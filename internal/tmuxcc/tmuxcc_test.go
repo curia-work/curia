@@ -657,6 +657,14 @@ func TestTmuxCCIgnoreSizeHasInteractiveClientAndReleaseWindowSize(t *testing.T) 
 	if err := client.ReleaseWindowSize(ctx, winID); err != nil {
 		t.Fatalf("ReleaseWindowSize: %v", err)
 	}
+	// P0-1 assertion: ReleaseWindowSize must clear window-size=manual (unset AFTER resize-window -A).
+	wsOpt, err := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", TmuxQuote(winID), TmuxQuote("#{window-size}")))
+	if err != nil {
+		t.Fatalf("query window-size option: %v", err)
+	}
+	if strings.TrimSpace(wsOpt) == "manual" {
+		t.Fatalf("P0-1 BUG: window-size remained %q after ReleaseWindowSize", strings.TrimSpace(wsOpt))
+	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && getWinSize() != fullSize {
 		time.Sleep(30 * time.Millisecond)
@@ -678,4 +686,105 @@ func TestTmuxCCIgnoreSizeHasInteractiveClientAndReleaseWindowSize(t *testing.T) 
 	if !foundControlIgnore {
 		t.Fatalf("expected control client ignore-size restored after ReleaseWindowSize, got %q", flagsAfter)
 	}
+}
+
+func TestTmuxCCHasInteractiveClientGroupedSession(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	tmpDir, err := os.MkdirTemp("", "curia-grp-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Setenv("TMUX_TMPDIR", tmpDir)
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+
+	var rb [4]byte
+	_, _ = rand.Read(rb[:])
+	sockName := "curia-grp-" + hex.EncodeToString(rb[:])
+	mainSess := "grp-main"
+	groupedSess := "grp-view"
+
+	t.Cleanup(func() {
+		_ = KillIsolatedServer(tmpDir, sockName, mainSess)
+		_ = os.RemoveAll(tmpDir)
+	})
+
+	client, err := StartLocal(LocalOptions{
+		Session:         mainSess,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmpDir,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal tmux -C: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	winID, err := client.SendCommand(ctx, `display-message -p "#{window_id}"`)
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(winID), "@") {
+		t.Fatalf("resolve window_id: %q err=%v", winID, err)
+	}
+	winID = strings.TrimSpace(winID)
+
+	// Create a grouped session linked to mainSess sharing the same window @wid.
+	if _, err := client.SendCommand(ctx, fmt.Sprintf("new-session -d -t %s -s %s", TmuxQuote(mainSess), TmuxQuote(groupedSess))); err != nil {
+		t.Fatalf("create grouped session: %v", err)
+	}
+
+	if ok, herr := client.HasInteractiveClient(ctx, winID); herr != nil || ok {
+		t.Fatalf("expected HasInteractiveClient=false before grouped attach, got (%v, %v)", ok, herr)
+	}
+
+	// Attach a real interactive client to groupedSess (NOT mainSess!).
+	attachCmd := exec.Command("tmux", "-L", sockName, "attach-session", "-t", groupedSess)
+	attachCmd.Env = append(IsolatedEnv(tmpDir), "TERM=xterm-256color")
+	ptmx, err := pty.StartWithSize(attachCmd, &pty.Winsize{Cols: 160, Rows: 40})
+	if err != nil {
+		t.Fatalf("pty.StartWithSize grouped attach: %v", err)
+	}
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		_, _ = io.Copy(io.Discard, ptmx)
+	}()
+	stopGrouped := func() {
+		_ = ptmx.Close()
+		if attachCmd.Process != nil {
+			_ = attachCmd.Process.Kill()
+		}
+		_ = attachCmd.Wait()
+		<-drainDone
+	}
+	defer stopGrouped()
+
+	deadline := time.Now().Add(4 * time.Second)
+	detected := false
+	for time.Now().Before(deadline) {
+		ok, herr := client.HasInteractiveClient(ctx, winID)
+		if herr == nil && ok {
+			detected = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !detected {
+		t.Fatalf("P1-4 BUG: HasInteractiveClient(%q) missed interactive client attached to grouped session %q", winID, groupedSess)
+	}
+
+	stopGrouped()
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		ok, herr := client.HasInteractiveClient(ctx, winID)
+		if herr == nil && !ok {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("expected HasInteractiveClient(%q)=false after grouped client detached", winID)
 }

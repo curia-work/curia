@@ -180,6 +180,44 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
         key: 'j',
       }),
     ).toBe(false);
+    // Reject simultaneous Ctrl+Meta+J and IME composing events (P2-5)
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: true,
+        key: 'j',
+      }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        isComposing: true,
+        key: 'j',
+      }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        keyCode: 229,
+        code: 'Backquote',
+        key: '`',
+      }),
+    ).toBe(false);
+    expect(
+      isShellToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        isComposing: true,
+        code: 'Backquote',
+        key: '`',
+      }),
+    ).toBe(false);
   });
 
   it('removes duplicate topbar terminal button, opens Tab 0 (current session PTY) by default on Ctrl+` / Cmd+J without auto-creating OS Shell, and follows session switching', async () => {
@@ -216,10 +254,21 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
     expect(screen.queryByTestId('shell-drawer')).not.toBeInTheDocument();
     expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
 
-    // Press Ctrl+` while focus is inside the composer textarea -> opens on Tab 0 (current session PTY)
     const textarea = document.querySelector('textarea');
     expect(textarea).toBeTruthy();
     textarea!.focus();
+
+    // Verify IME composing Ctrl+` / Ctrl+J does NOT toggle drawer open
+    const composingEvt = new KeyboardEvent('keydown', {
+      key: 'j',
+      ctrlKey: true,
+      isComposing: true,
+      cancelable: true,
+    });
+    textarea!.dispatchEvent(composingEvt);
+    expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
+
+    // Press Ctrl+` while focus is inside the composer textarea -> opens on Tab 0 (current session PTY)
     fireEvent.keyDown(textarea!, {
       key: '`',
       code: 'Backquote',
@@ -384,6 +433,18 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
     expect(screen.getByTestId('shell-drawer')).toHaveClass('maximized');
     fireEvent.click(screen.getByTestId('shell-maximize-btn'));
     expect(screen.getByTestId('shell-drawer')).not.toHaveClass('maximized');
+
+    // Drag resize handle persists height to localStorage ONLY on mouseup, not during mousemove (P2-6)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const resizeHandle = screen.getByRole('separator', { name: '拖拽调整终端面板高度' });
+    fireEvent.mouseDown(resizeHandle, { clientY: 500 });
+    fireEvent.mouseMove(window, { clientY: 460 });
+    fireEvent.mouseMove(window, { clientY: 420 });
+    expect(setItemSpy).not.toHaveBeenCalledWith('curia.desktop.shell_height', expect.any(String));
+    fireEvent.mouseUp(window, { clientY: 420 });
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(setItemSpy).toHaveBeenCalledWith('curia.desktop.shell_height', expect.any(String));
+    setItemSpy.mockRestore();
 
     // Close Tab 2 via `×` -> calls DELETE /api/shells/<tab2.id> & disposes only Tab 2
     fireEvent.click(screen.getByTestId(`shell-tab-close-${tab2.id}`));
