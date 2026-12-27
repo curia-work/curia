@@ -260,6 +260,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '取消定时任务 r147' }));
     fireEvent.click(screen.getByRole('button', { name: /14 天后自动归档/ }));
+    fireEvent.click(screen.getByTestId('inspector-todos-toggle'));
     fireEvent.click(screen.getByRole('button', { name: '完成待办 #8' }));
 
     await waitFor(() => {
@@ -701,7 +702,8 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
         },
       }));
 
-      // RightInspector: only 1 safe link button rendered across the 3 todos
+      // RightInspector: To-Do section starts collapsed; expand it to verify only 1 safe link button is rendered across the 3 todos
+      fireEvent.click(screen.getByTestId('inspector-todos-toggle'));
       await waitFor(() => {
         expect(screen.getByText('Malicious JS Todo')).toBeInTheDocument();
       });

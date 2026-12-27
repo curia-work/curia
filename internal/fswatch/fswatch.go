@@ -23,6 +23,7 @@ const (
 	CategoryAgyWAL     Category = "agy_wal"
 	CategoryEvents     Category = "events"
 	CategorySecretary  Category = "secretary"
+	CategoryQuota      Category = "quota"
 	CategoryOther      Category = "other"
 )
 
@@ -141,9 +142,11 @@ func (w *Watcher) WatchCuriaHome(home string) error {
 	if err := w.AddFile(filepath.Join(absHome, "reminders.json"), CategoryReminders); err != nil {
 		return err
 	}
+	_ = w.AddFile(filepath.Join(absHome, "agy-quota.json"), CategoryQuota)
 	for _, fname := range []string{
 		"agy-secretary-state.json",
 		"secretary-agy.json",
+		"secretary.session",
 		"watch.pid",
 		"run.pid",
 		"events-watch.lock",
@@ -226,9 +229,29 @@ func (w *Watcher) AddFile(path string, cat Category) error {
 	return w.ensureDirWatchLocked(parent, true)
 }
 
+// AddFileLazy registers an exact file path without creating its parent directory if it
+// does not yet exist. If the parent exists (or is created later), its directory is watched
+// so writes, creates, and atomic renames to path trigger events.
+func (w *Watcher) AddFileLazy(path string, cat Category) error {
+	abs := absClean(path)
+	parent := filepath.Dir(abs)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return fsnotify.ErrClosed
+	}
+	w.fileRules[abs] = cat
+	return w.ensureDirWatchLocked(parent, false)
+}
+
 // AddTranscript watches a JSONL transcript file (or its parent directory).
 func (w *Watcher) AddTranscript(path string) error {
 	return w.AddFile(path, CategoryTranscript)
+}
+
+// AddTranscriptLazy watches a JSONL transcript file without creating missing parent directories.
+func (w *Watcher) AddTranscriptLazy(path string) error {
+	return w.AddFileLazy(path, CategoryTranscript)
 }
 
 // AddTranscriptDir watches a directory for *.jsonl transcript changes.

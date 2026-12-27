@@ -356,6 +356,8 @@
   "inspector.decisionsEmpty": "Aucune décision en attente.",
   "inspector.decisionInputPlaceholder": "Réponse personnalisée...",
   "inspector.decisionSubmit": "Valider",
+  "inspector.queueBacklogTitle": "En attente",
+  "inspector.queueIdeasTitle": "Notes",
   "inspector.stepsTitle": "Étapes et sous-workers",
   "inspector.stepsSectionLabel": "Étapes d'exécution ({done}/{total})",
   "inspector.subtasksTitle": "Sous-tâches internes / Subagents ({count})",
@@ -411,6 +413,7 @@
   "inspector.todayTokensLabel": "Jetons du jour",
   "inspector.quota5h": "Fenêtre agy 5h",
   "inspector.quota7d": "Fenêtre agy 7j",
+  "inspector.quotaRemaining": "{pct} restant",
   "inspector.quotaReset": "réinit. {time}",
 
   "metrics.ctxBadge": "ctx {pct}",

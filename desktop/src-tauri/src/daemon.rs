@@ -239,11 +239,26 @@ pub fn parse_active_sub_workers(val: &serde_json::Value) -> Vec<ActiveWorker> {
     out
 }
 
-pub fn query_active_sub_workers(base_url: &str, token: &str) -> Result<Vec<ActiveWorker>, String> {
+pub fn parse_secretary_running(val: &serde_json::Value) -> bool {
+    let gf = |o: &serde_json::Value, k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    if let Some(arr) = val.get("sessions").and_then(|v| v.as_array()) {
+        for item in arr {
+            let name = gf(item, "name");
+            let role = gf(item, "role");
+            if role == "secretary" || name == "secretary" {
+                let status = gf(item, "status");
+                return !matches!(status.as_str(), "" | "exited" | "stopped" | "closed" | "archived");
+            }
+        }
+    }
+    false
+}
+
+pub fn query_quit_daemon_status(base_url: &str, token: &str) -> Result<(Vec<ActiveWorker>, bool), String> {
     let mut req = ureq::AgentBuilder::new().timeout(STATE_QUERY_TIMEOUT).build().get(&format!("{}/api/state", base_url.trim_end_matches('/')));
     if !token.trim().is_empty() { req = req.set("Authorization", &format!("Bearer {}", token.trim())); }
     let val: serde_json::Value = req.call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
-    Ok(parse_active_sub_workers(&val))
+    Ok((parse_active_sub_workers(&val), parse_secretary_running(&val)))
 }
 
 pub fn stop_active_sub_workers(base_url: &str, token: &str, workers: &[ActiveWorker]) {
@@ -302,6 +317,27 @@ mod tests {
 
         let live = LocalDaemonInfo { found: true, ..stale };
         assert_eq!(fallback_sigterm_pid(&live), Some(42424));
+    }
+
+    #[test]
+    fn parse_secretary_running_detects_live_vs_exited_secretary() {
+        let live = serde_json::json!({ "sessions": [
+            {"name": "secretary", "role": "secretary", "status": "IDLE"}
+        ]});
+        assert!(parse_secretary_running(&live));
+
+        let running = serde_json::json!({ "sessions": [
+            {"name": "secretary", "role": "secretary", "status": "running"}
+        ]});
+        assert!(parse_secretary_running(&running));
+
+        let exited = serde_json::json!({ "sessions": [
+            {"name": "secretary", "role": "secretary", "status": "EXITED"}
+        ]});
+        assert!(!parse_secretary_running(&exited));
+
+        let missing = serde_json::json!({ "sessions": [] });
+        assert!(!parse_secretary_running(&missing));
     }
 
     #[test]

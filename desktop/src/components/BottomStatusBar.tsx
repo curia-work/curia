@@ -22,10 +22,10 @@ import {
 import type { ServerRuntimeEntry } from '../types/protocol';
 import {
   buildQuotaTooltip,
-  computeQuotaRemainingPct,
   formatExactPct,
   formatTokenCount,
   getQuotaRemainingSeverity,
+  resolveQuotaWindow,
 } from '../utils/metrics';
 import { formatQuotaResetTime } from './RightInspector';
 
@@ -131,7 +131,7 @@ export const BottomStatusBar: React.FC = React.memo(() => {
   const connStatusText = connStatusLabel(activeEntry?.connectionStatus);
   const connErrorTooltip = activeEntry?.error || undefined;
 
-  const cost = activeEntry?.state?.cost;
+  const cost = activeEntry?.state?.cost ?? activeEntry?.state?.cost_today;
 
   const costSpendTooltip = useMemo(() => {
     if (!cost) return '';
@@ -173,32 +173,34 @@ export const BottomStatusBar: React.FC = React.memo(() => {
   }, [cost, t]);
 
   const quota5h = useMemo(() => {
-    const remaining = computeQuotaRemainingPct(cost?.agy_5h_used_pct);
-    if (remaining === null || cost?.agy_5h_used_pct === undefined) return null;
+    const resolved = resolveQuotaWindow(cost, '5h');
+    if (!resolved) return null;
+    const remaining = resolved.remainingPct;
     const roundedPct = Math.round(remaining);
     const severity = getQuotaRemainingSeverity(remaining);
-    const resetTime = formatQuotaResetTime(cost.agy_5h_reset_at);
+    const resetTime = formatQuotaResetTime(resolved.resetAt);
     const tooltip = buildQuotaTooltip(t, {
       windowLabel: '5h',
-      usedPct: cost.agy_5h_used_pct,
+      usedPct: resolved.usedPct,
       resetTime,
     });
     return { remaining, roundedPct, severity, tooltip };
-  }, [cost?.agy_5h_used_pct, cost?.agy_5h_reset_at, t]);
+  }, [cost, t]);
 
   const quota7d = useMemo(() => {
-    const remaining = computeQuotaRemainingPct(cost?.agy_7d_used_pct);
-    if (remaining === null || cost?.agy_7d_used_pct === undefined) return null;
+    const resolved = resolveQuotaWindow(cost, '7d');
+    if (!resolved) return null;
+    const remaining = resolved.remainingPct;
     const roundedPct = Math.round(remaining);
     const severity = getQuotaRemainingSeverity(remaining);
-    const resetTime = formatQuotaResetTime(cost.agy_7d_reset_at);
+    const resetTime = formatQuotaResetTime(resolved.resetAt);
     const tooltip = buildQuotaTooltip(t, {
       windowLabel: '7d',
-      usedPct: cost.agy_7d_used_pct,
+      usedPct: resolved.usedPct,
       resetTime,
     });
     return { remaining, roundedPct, severity, tooltip };
-  }, [cost?.agy_7d_used_pct, cost?.agy_7d_reset_at, t]);
+  }, [cost, t]);
 
   return (
     <footer

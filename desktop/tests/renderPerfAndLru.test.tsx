@@ -878,6 +878,8 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
       });
     });
     expect(screen.getByText('Live decision queue selector check?')).toBeTruthy();
+    // To-Do card is collapsed by default; expand to verify live selector update
+    fireEvent.click(screen.getByTestId('inspector-todos-toggle'));
     expect(screen.getByText(/Verify fine-grained selector live todo refresh/)).toBeTruthy();
     expect(screen.getByText('Live reminder selector check')).toBeTruthy();
   });

@@ -335,6 +335,37 @@ func pathWithinRoot(target, root string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
+func sameResolvedPath(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.HasPrefix(a, "~/") || a == "~" {
+		if uh, err := os.UserHomeDir(); err == nil && uh != "" {
+			if a == "~" {
+				a = uh
+			} else {
+				a = filepath.Join(uh, a[2:])
+			}
+		}
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	if absA == absB {
+		return true
+	}
+	realA, errRA := filepath.EvalSymlinks(absA)
+	realB, errRB := filepath.EvalSymlinks(absB)
+	if errRA == nil && errRB == nil && realA == realB {
+		return true
+	}
+	return false
+}
+
 func (d *Daemon) allowedFileRoots() []string {
 	roots := []string{}
 	add := func(p string) {
@@ -371,40 +402,9 @@ func (d *Daemon) allowedFileRoots() []string {
 	return roots
 }
 
-// readSafeFileViaRoot opens rawPath strictly inside an allowed root using Go's os.OpenRoot,
+// openAndReadSafeFileInRoot opens relPath strictly inside matchedRoot using Go's os.OpenRoot,
 // eliminating symlink escapes, TOCTOU races, out-of-root existence oracles, and FIFO hangs.
-func (d *Daemon) readSafeFileViaRoot(rawPath string, maxBytes int64) (string, []byte, os.FileInfo, error) {
-	p := strings.TrimSpace(rawPath)
-	if p == "" || strings.ContainsRune(p, 0) {
-		return "", nil, nil, &BadRequestError{Msg: "path is required"}
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(d.Home, p)
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", nil, nil, &PathAccessError{Msg: "invalid path"}
-	}
-	if isDeniedCredentialPath(abs) {
-		return "", nil, nil, &PathAccessError{Msg: "access to credential file is forbidden"}
-	}
-
-	// Find an allowed root lexically containing abs BEFORE touching the filesystem,
-	// preventing any 403/404 existence oracle for paths outside allowed roots.
-	var matchedRoot, relPath string
-	for _, root := range d.allowedFileRoots() {
-		if pathWithinRoot(abs, root) {
-			rel, rerr := filepath.Rel(root, abs)
-			if rerr == nil {
-				matchedRoot = root
-				relPath = rel
-				break
-			}
-		}
-	}
-	if matchedRoot == "" {
-		return "", nil, nil, &PathAccessError{Msg: "path outside allowed roots"}
-	}
+func openAndReadSafeFileInRoot(matchedRoot, relPath string, maxBytes int64) (string, []byte, os.FileInfo, error) {
 	if relPath == "." || relPath == "" {
 		return "", nil, nil, &BadRequestError{Msg: "path is a directory"}
 	}
@@ -477,6 +477,116 @@ func (d *Daemon) readSafeFileViaRoot(rawPath string, maxBytes int64) (string, []
 	return resolved, data, fi, nil
 }
 
+// resolveAgyUserUploadedImage strictly validates that rawPath points to a single file directly
+// inside `$AGY_DATA_DIR/brain/<conv_id>/.user_uploaded/<file>` (never exposing any other
+// directory or log under `brain/`). Used ONLY by ReadSafeImage, never by ReadSafeFile.
+func resolveAgyUserUploadedImage(rawPath string) (brainRoot, relPath string, ok bool) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", "", false
+	}
+	userHome, _ := os.UserHomeDir()
+	if strings.HasPrefix(p, "~/") && userHome != "" {
+		p = filepath.Join(userHome, p[2:])
+	}
+	if !filepath.IsAbs(p) {
+		return "", "", false
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil || isDeniedCredentialPath(abs) {
+		return "", "", false
+	}
+
+	agyDataDir := strings.TrimSpace(os.Getenv("AGY_DATA_DIR"))
+	if agyDataDir == "" {
+		if userHome == "" {
+			return "", "", false
+		}
+		agyDataDir = filepath.Join(userHome, ".gemini", "antigravity-cli")
+	} else if strings.HasPrefix(agyDataDir, "~/") && userHome != "" {
+		agyDataDir = filepath.Join(userHome, agyDataDir[2:])
+	}
+
+	baseBrain := filepath.Join(agyDataDir, "brain")
+	brainAbs, err := filepath.Abs(baseBrain)
+	if err != nil {
+		return "", "", false
+	}
+	candidates := []string{brainAbs}
+	if realB, err2 := filepath.EvalSymlinks(brainAbs); err2 == nil && realB != brainAbs {
+		candidates = append(candidates, realB)
+	}
+
+	for _, candRoot := range candidates {
+		if !pathWithinRoot(abs, candRoot) {
+			continue
+		}
+		rel, rerr := filepath.Rel(candRoot, abs)
+		if rerr != nil {
+			continue
+		}
+		parts := strings.Split(rel, string(os.PathSeparator))
+		if len(parts) != 3 {
+			continue
+		}
+		convID, uploadDir, fileName := parts[0], parts[1], parts[2]
+		if convID == "" || convID == "." || convID == ".." ||
+			uploadDir != ".user_uploaded" ||
+			fileName == "" || fileName == "." || fileName == ".." {
+			continue
+		}
+		// Reject symlinks on <conv_id> or .user_uploaded directories themselves, and confine
+		// os.OpenRoot directly to `.user_uploaded/` so even an in-brain symlink cannot escape it.
+		convPath := filepath.Join(candRoot, convID)
+		if lfi, lerr := os.Lstat(convPath); lerr == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
+			return "", "", false
+		}
+		upPath := filepath.Join(convPath, uploadDir)
+		if lfi, lerr := os.Lstat(upPath); lerr == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
+			return "", "", false
+		}
+		return upPath, fileName, true
+	}
+	return "", "", false
+}
+
+// readSafeFileViaRoot opens rawPath strictly inside an allowed root using Go's os.OpenRoot,
+// eliminating symlink escapes, TOCTOU races, out-of-root existence oracles, and FIFO hangs.
+func (d *Daemon) readSafeFileViaRoot(rawPath string, maxBytes int64) (string, []byte, os.FileInfo, error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", nil, nil, &BadRequestError{Msg: "path is required"}
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(d.Home, p)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", nil, nil, &PathAccessError{Msg: "invalid path"}
+	}
+	if isDeniedCredentialPath(abs) {
+		return "", nil, nil, &PathAccessError{Msg: "access to credential file is forbidden"}
+	}
+
+	// Find an allowed root lexically containing abs BEFORE touching the filesystem,
+	// preventing any 403/404 existence oracle for paths outside allowed roots.
+	var matchedRoot, relPath string
+	for _, root := range d.allowedFileRoots() {
+		if pathWithinRoot(abs, root) {
+			rel, rerr := filepath.Rel(root, abs)
+			if rerr == nil {
+				matchedRoot = root
+				relPath = rel
+				break
+			}
+		}
+	}
+	if matchedRoot == "" {
+		return "", nil, nil, &PathAccessError{Msg: "path outside allowed roots"}
+	}
+	return openAndReadSafeFileInRoot(matchedRoot, relPath, maxBytes)
+}
+
 // ReadSafeFile implements GET /api/files/content with os.OpenRoot confinement,
 // regular-file enforcement, and credential denylist.
 func (d *Daemon) ReadSafeFile(rawPath string) (map[string]any, error) {
@@ -502,6 +612,13 @@ func (d *Daemon) ReadSafeFile(rawPath string) (map[string]any, error) {
 // ReadSafeImage implements GET /api/files/image with os.OpenRoot confinement and magic-byte verification.
 func (d *Daemon) ReadSafeImage(rawPath string) ([]byte, string, error) {
 	_, data, _, err := d.readSafeFileViaRoot(rawPath, MaxSafeImageBytes)
+	if err != nil {
+		// Strictly allow agy terminal user-uploaded images under
+		// `$AGY_DATA_DIR/brain/<conv_id>/.user_uploaded/<file>` (image endpoint ONLY).
+		if brainRoot, relPath, ok := resolveAgyUserUploadedImage(rawPath); ok {
+			_, data, _, err = openAndReadSafeFileInRoot(brainRoot, relPath, MaxSafeImageBytes)
+		}
+	}
 	if err != nil && d.Attachments != nil {
 		// If the UI requests a synced remote attachment path (`.../.curia-remote/attachments/YYYY-MM/<sha12>-<name>`),
 		// fall back safely to the local attachment copy with matching SHA-256 prefix (still read via os.OpenRoot).

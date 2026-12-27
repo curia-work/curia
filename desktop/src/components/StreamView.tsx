@@ -339,6 +339,10 @@ const ChatImageThumb: React.FC<{
     return '';
   }, [serverId, imagePath]);
 
+  useEffect(() => {
+    setFailed(false);
+  }, [previewSrc]);
+
   if (failed || !previewSrc) {
     return (
       <div

@@ -75,6 +75,10 @@ type Options struct {
 	SecretaryAutostartCooldown time.Duration
 	SecretaryAutostartTimeout  time.Duration
 	SecretaryLivenessInterval  time.Duration
+	TranscriptPollInterval     time.Duration
+	DisableAgyQuotaRefresh     bool
+	AgyQuotaRefreshInterval    time.Duration
+	AgyQuotaFetchFn            func(ctx context.Context) ([]byte, error)
 }
 
 // Daemon is the single authoritative Go Curia Daemon process:
@@ -146,6 +150,13 @@ type Daemon struct {
 	secTmuxCacheValid bool
 	secTmuxCacheVal   bool
 	secTmuxCacheAt    time.Time
+
+	transcriptWatchMu  sync.Mutex
+	watchedTranscripts map[string]map[string]bool
+	transcriptStats    map[string]transcriptFileSig
+	viewedSessions     map[string]struct{}
+
+	agyQuotaRefreshing atomic.Bool
 
 	wsMu     sync.Mutex
 	activeWS map[*WSConn]struct{}
@@ -1072,17 +1083,27 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 			_ = fsw.WatchCuriaHome(d.Home)
 			d.FSWatch = fsw
 			d.fswUnsub = fsw.Subscribe(func(batch fswatch.BatchEvent) {
+				if batch.Has(fswatch.CategoryTranscript) {
+					d.handleTranscriptBatch(batch.Paths)
+				}
 				if batch.Has(fswatch.CategoryQueue) || batch.Has(fswatch.CategoryNotices) {
 					d.broadcastQueueUpdated(map[string]any{"source": "fswatch"})
 				}
 				if batch.Has(fswatch.CategoryRegistry) {
 					d.triggerRemoteReconcile()
+					d.syncTranscriptWatches()
 				}
 				if batch.Has(fswatch.CategorySecretary) {
 					d.triggerSecretaryLivenessSync()
+					d.syncTranscriptWatches()
 				}
 				d.broadcastStateAsync(false, "fswatch", true)
 			})
+			d.syncTranscriptWatches()
+			if d.opts.TranscriptPollInterval >= 0 {
+				d.wg.Add(1)
+				go d.transcriptWatchLoop()
+			}
 		}
 	}
 
@@ -1113,6 +1134,12 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 	d.secStatusMu.Unlock()
 	d.wg.Add(1)
 	go d.secretaryLivenessLoop()
+
+	// 6c. Start throttled single-flight background refresher for agy-quota.json (when agy is available).
+	if d.shouldRunAgyQuotaRefresher() {
+		d.wg.Add(1)
+		go d.agyQuotaRefreshLoop()
+	}
 
 	// 7. Start HTTP/WS server.
 	d.httpSrv = &http.Server{

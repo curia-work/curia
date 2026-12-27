@@ -424,6 +424,7 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 			return
 		}
 		meta, eng := d.sessionMetaAndEngine(sname)
+		d.ensureSessionTranscriptWatch(sname, eng, meta)
 		after := r.URL.Query().Get("after")
 		limit := queryInt(r, "limit", 0)
 		writeJSON(w, r, http.StatusOK, d.Providers.Transcript.GetTurns(d.Home, sname, eng, meta, after, limit))
@@ -1192,9 +1193,16 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 		if title == "" {
 			title = strVal(body, "name")
 		}
+		host := strings.TrimSpace(strVal(body, "host"))
+		cwd := strings.TrimSpace(strVal(body, "cwd"))
+		if host == "" {
+			if cwd == "" || sameResolvedPath(cwd, d.Home) {
+				cwd = ptyhost.ResolveLocalHome()
+			}
+		}
 		sh, err := d.Shells.Create(ptyhost.CreateShellOptions{
-			CWD:       strVal(body, "cwd"),
-			Host:      strVal(body, "host"),
+			CWD:       cwd,
+			Host:      host,
 			HostAlias: strVal(body, "host_alias"),
 			Title:     title,
 			Cols:      intVal(body, "cols", ptyhost.DefaultCols),

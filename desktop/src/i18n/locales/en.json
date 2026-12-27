@@ -356,6 +356,8 @@
   "inspector.decisionsEmpty": "No pending decisions.",
   "inspector.decisionInputPlaceholder": "Custom decision answer...",
   "inspector.decisionSubmit": "Decide",
+  "inspector.queueBacklogTitle": "Backlog",
+  "inspector.queueIdeasTitle": "Notes",
   "inspector.stepsTitle": "Steps & Sub-Workers",
   "inspector.stepsSectionLabel": "Execution Steps ({done}/{total})",
   "inspector.subtasksTitle": "Internal Sub-Tasks / Subagents ({count})",
@@ -411,6 +413,7 @@
   "inspector.todayTokensLabel": "Today's tokens",
   "inspector.quota5h": "agy 5h window",
   "inspector.quota7d": "agy 7d window",
+  "inspector.quotaRemaining": "{pct} left",
   "inspector.quotaReset": "resets {time}",
 
   "metrics.ctxBadge": "ctx {pct}",
