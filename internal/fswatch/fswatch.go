@@ -22,6 +22,7 @@ const (
 	CategoryTranscript Category = "transcript"
 	CategoryAgyWAL     Category = "agy_wal"
 	CategoryEvents     Category = "events"
+	CategorySecretary  Category = "secretary"
 	CategoryOther      Category = "other"
 )
 
@@ -139,6 +140,16 @@ func (w *Watcher) WatchCuriaHome(home string) error {
 	}
 	if err := w.AddFile(filepath.Join(absHome, "reminders.json"), CategoryReminders); err != nil {
 		return err
+	}
+	for _, fname := range []string{
+		"agy-secretary-state.json",
+		"secretary-agy.json",
+		"watch.pid",
+		"run.pid",
+		"events-watch.lock",
+		"watch.lock",
+	} {
+		_ = w.AddFile(filepath.Join(absHome, fname), CategorySecretary)
 	}
 	// Register events/ lazily so if it doesn't exist yet (or is deleted & recreated),
 	// creating it later automatically attaches an inotify/kqueue watch.

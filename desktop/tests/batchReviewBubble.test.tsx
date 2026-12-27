@@ -1,10 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import {
-  StreamView,
-  extractMeaningfulOutlineHeadings,
-  shouldDisplayOutline,
-} from '../src/components/StreamView';
+import { StreamView } from '../src/components/StreamView';
 import {
   parseBatchReviewText,
   parseBatchReviewTurn,
@@ -176,10 +172,8 @@ describe('BatchReview parser and StreamView bubble rendering', () => {
       ],
     };
 
-    // BatchReview internal headings must not leak into Outline sidebar
-    expect(extractMeaningfulOutlineHeadings([turn])).toEqual([]);
-
     render(<StreamView serverId="srv-1" sessionName="secretary" turns={[turn]} />);
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
 
     const bubble = screen.getByTestId('batch-review-bubble');
     expect(within(bubble).getByTestId('batch-review-origin').textContent).toBe(
@@ -379,17 +373,13 @@ describe('BatchReview parser and StreamView bubble rendering', () => {
       },
     ];
 
-    const extracted = extractMeaningfulOutlineHeadings(batchReviewTurns);
-    expect(extracted).toEqual([]);
-    expect(shouldDisplayOutline(extracted)).toBe(false);
-
     const { rerender } = render(
       <StreamView serverId="srv-1" sessionName="secretary" turns={batchReviewTurns} />,
     );
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     expect(screen.queryByText('章节目录')).not.toBeInTheDocument();
 
-    // When an assistant reply DOES have real section headings, TOC only lists assistant headings
+    // Even when an assistant reply has multiple section headings, StreamView never renders a TOC sidebar
     const withAssistantTurn: Turn[] = [
       ...batchReviewTurns,
       {
@@ -412,18 +402,12 @@ describe('BatchReview parser and StreamView bubble rendering', () => {
         ],
       },
     ];
-    const mixedHeadings = extractMeaningfulOutlineHeadings(withAssistantTurn);
-    expect(mixedHeadings.map((h) => h.label)).toEqual(['修订方案', '验证结果']);
-    expect(shouldDisplayOutline(mixedHeadings)).toBe(true);
 
     rerender(
       <StreamView serverId="srv-1" sessionName="secretary" turns={withAssistantTurn} />,
     );
-    const toc = screen.getByLabelText('章节大纲');
-    expect(toc.textContent).toContain('修订方案');
-    expect(toc.textContent).toContain('验证结果');
-    expect(toc.textContent).not.toContain('agy-step-');
-    expect(toc.textContent).not.toContain('#1');
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
+    expect(document.querySelector('.toc-sidebar')).toBeNull();
   });
 
   it('leaves ordinary user messages and assistant turns completely untouched', () => {
@@ -572,11 +556,10 @@ describe('BatchReview parser and StreamView bubble rendering', () => {
     expect(parsed?.remainingCount).toBe(3);
     expect(parsed?.summaryNote).toBe('请统筹分派');
 
-    expect(extractMeaningfulOutlineHeadings([spilledViaSecTurn])).toEqual([]);
-
     render(
       <StreamView serverId="srv-1" sessionName="secretary" turns={[spilledViaSecTurn]} />,
     );
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     const bubble = screen.getByTestId('batch-review-bubble');
     expect(within(bubble).getByTestId('batch-review-origin').textContent).toBe(
       '来自 worker-pipe',

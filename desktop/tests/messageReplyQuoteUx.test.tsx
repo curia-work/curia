@@ -4,11 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DaemonHttpError } from '../src/api/client';
 import { ComposerBar } from '../src/components/ComposerBar';
-import {
-  StreamView,
-  extractMeaningfulOutlineHeadings,
-  shouldDisplayOutline,
-} from '../src/components/StreamView';
+import { StreamView } from '../src/components/StreamView';
 import { BUILTIN_MESSAGES, type BuiltinLocaleId } from '../src/i18n';
 import {
   buildReplyTargetFromTurn,
@@ -504,14 +500,6 @@ describe('Message-level reply quote parser, formatter, and UI UX', () => {
     expect(parseReplyQuoteTurn(normalBlockquoteUserTurn)).toBeNull();
     expect(parseReplyQuoteText('> regular blockquote\n\nhello')).toBeNull();
 
-    // Outline TOC must only include assistant headings and never reply headings/quotes
-    const headings = extractMeaningfulOutlineHeadings(turns);
-    expect(headings.map((h) => h.label)).toEqual([
-      'Architecture Overview',
-      'Rollout Plan',
-    ]);
-    expect(shouldDisplayOutline(headings)).toBe(true);
-
     render(<StreamView serverId={SERVER_ID} sessionName="secretary" turns={turns} />);
 
     // Only the actual reply turn renders a reply-quote-bubble
@@ -527,12 +515,8 @@ describe('Message-level reply quote parser, formatter, and UI UX', () => {
     expect(bubble.textContent).not.toContain('agy-step-500');
     expect(bubble.textContent).not.toContain('u-reply-501');
 
-    // TOC sidebar must not contain user reply heading or quote text
-    const toc = screen.getByLabelText('章节大纲');
-    expect(toc.textContent).toContain('Architecture Overview');
-    expect(toc.textContent).toContain('Rollout Plan');
-    expect(toc.textContent).not.toContain('Reply Heading Should Not Enter TOC');
-    expect(toc.textContent).not.toContain('回复');
+    // StreamView never renders a TOC sidebar
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
   });
 
   it('jumps smoothly to and briefly highlights the original message when clicking the quote block', () => {
@@ -721,9 +705,6 @@ describe('Message-level reply quote parser, formatter, and UI UX', () => {
         },
       ],
     });
-
-    const headings = extractMeaningfulOutlineHeadings([originalTurn, replyTurn]);
-    expect(headings.map((h) => h.label)).toEqual(['Design Summary', 'Next Steps']);
 
     const { container } = render(
       <StreamView

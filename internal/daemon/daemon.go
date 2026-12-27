@@ -33,9 +33,12 @@ import (
 )
 
 const (
-	stateDoneLimit         = 20
-	stateRecentEventsLimit = 10
-	stateEventTextLimit    = 500
+	stateDoneLimit                    = 20
+	stateRecentEventsLimit            = 10
+	stateEventTextLimit               = 500
+	defaultSecretaryAutostartCooldown = 5 * time.Second
+	defaultSecretaryAutostartTimeout  = 30 * time.Second
+	defaultSecretaryLivenessInterval  = 3 * time.Second
 )
 
 // Options configures a native Go Curia Daemon instance.
@@ -57,10 +60,14 @@ type Options struct {
 	WindowLivenessCheck    lifecycle.WindowLivenessChecker
 	PaneStateCheck         lifecycle.PaneStateChecker
 	Clock                  lifecycle.Clock
-	CockpitHTMLPath        string
-	UIDistDir              string
-	WorkbenchStorageDir    string
-	DisableWorkbench       bool
+	CockpitHTMLPath            string
+	UIDistDir                  string
+	WorkbenchStorageDir        string
+	DisableWorkbench           bool
+	StartSecretaryFn           func(ctx context.Context, home string) error
+	SecretaryAutostartCooldown time.Duration
+	SecretaryAutostartTimeout  time.Duration
+	SecretaryLivenessInterval  time.Duration
 }
 
 // Daemon is the single authoritative Go Curia Daemon process:
@@ -115,6 +122,15 @@ type Daemon struct {
 
 	remotePaneBackoffMu sync.Mutex
 	remotePaneBackoff   map[string]time.Time
+
+	secStartMu          sync.Mutex
+	secStarting         bool
+	secStartRequestedAt time.Time
+	secLastStartAttempt time.Time
+	secLastStartErr     string
+
+	secStatusMu        sync.Mutex
+	secLastKnownStatus string
 
 	wsMu     sync.Mutex
 	activeWS map[*WSConn]struct{}
@@ -376,8 +392,9 @@ func (d *Daemon) AttachTmuxBridge(client *tmuxcc.Client, owned bool) {
 		d.tmuxUnsub = client.OnEvent("*", func(ev tmuxcc.Event) {
 			switch ev.Type {
 			case "window-add", "window-close", "unlinked-window-add", "unlinked-window-close",
-				"window-renamed", "unlinked-window-renamed", "layout-change":
+				"window-renamed", "unlinked-window-renamed", "layout-change", "exit":
 				d.broadcastStateAsync(false, "tmux."+ev.Type, true)
+				go d.syncSecretaryLiveness("tmux." + ev.Type)
 			}
 			// Immediately wake lifecycle scheduler when a tmux window closes or server exits
 			// so STARTING/PROGRESS workers never sit silently with a vanished window.
@@ -391,8 +408,11 @@ func (d *Daemon) AttachTmuxBridge(client *tmuxcc.Client, owned bool) {
 		go func(c *tmuxcc.Client, stopCh <-chan struct{}) {
 			select {
 			case <-c.Done():
-				if !d.isStopped() && d.Lifecycle != nil {
-					d.Lifecycle.Wake()
+				if !d.isStopped() {
+					if d.Lifecycle != nil {
+						d.Lifecycle.Wake()
+					}
+					d.syncSecretaryLiveness("tmux.disconnected")
 				}
 			case <-stopCh:
 			}
@@ -992,6 +1012,11 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 			sockPath = config.ResolveControlSocketPath(d.Home)
 		}
 		d.UDS = uds.NewServer(d.Home, sockPath)
+		d.UDS.OnWatcherChange = func(owner string, _ bool) {
+			if owner == "secretary" && !d.isStopped() {
+				go d.syncSecretaryLiveness("secretary.watcher")
+			}
+		}
 		if !d.opts.DisableRemoteMux {
 			d.UDS.OnRemoteSync = d.handleRemoteSync
 			d.UDS.OnRemoteSyncAttachments = d.handleRemoteSyncAttachments
@@ -1034,6 +1059,9 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 				if batch.Has(fswatch.CategoryRegistry) {
 					d.triggerRemoteReconcile()
 				}
+				if batch.Has(fswatch.CategorySecretary) {
+					d.syncSecretaryLiveness("secretary.fswatch")
+				}
 				d.broadcastStateAsync(false, "fswatch", true)
 			})
 		}
@@ -1057,6 +1085,15 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 	// 6. Start embedded lifecycle scheduler goroutine (replaces standalone Python lifecycle process).
 	if !d.opts.DisableLifecycle {
 		d.Lifecycle.Start(d.ctx)
+	}
+
+	// 6b. Record initial secretary liveness and start lightweight periodic liveness check.
+	d.secStatusMu.Lock()
+	d.secLastKnownStatus = d.secretaryMeta(nil).String("status")
+	d.secStatusMu.Unlock()
+	if d.opts.SecretaryLivenessInterval >= 0 {
+		d.wg.Add(1)
+		go d.secretaryLivenessLoop()
 	}
 
 	// 7. Start HTTP/WS server.
@@ -1515,17 +1552,277 @@ func (d *Daemon) secretaryMeta(cfg *config.Config) registry.Worker {
 		meta["model"] = model
 	}
 
-	switch strings.ToLower(status) {
-	case "running", "busy", "working":
-		meta["status"] = "RUNNING"
-	case "waiting":
-		meta["status"] = "WAITING"
-	case "", "idle":
-		meta["status"] = "IDLE"
-	default:
-		meta["status"] = strings.ToUpper(status)
-	}
+	meta["status"] = d.resolveSecretaryStatus(status)
 	return meta
+}
+
+func (d *Daemon) hasLiveTmuxCCSecretaryPane() bool {
+	d.tmuxMu.RLock()
+	bridge := d.tmuxBridge
+	d.tmuxMu.RUnlock()
+	if bridge == nil || !bridge.Connected() {
+		return false
+	}
+	parentCtx := d.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
+	defer cancel()
+	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_name}|#{@curia-worker}|#{@curia-role}|#{@curia_role}|#{pane_dead}")))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		parts := strings.Split(strings.TrimSpace(line), "|")
+		if len(parts) < 6 || !strings.HasPrefix(parts[0], "%") {
+			continue
+		}
+		if strings.TrimSpace(parts[5]) == "1" {
+			continue
+		}
+		role := strings.TrimSpace(parts[3])
+		if role == "" {
+			role = strings.TrimSpace(parts[4])
+		}
+		if role == "sidebar" {
+			continue
+		}
+		if role == "secretary" || parts[1] == "secretary" || parts[2] == "secretary" {
+			return true
+		}
+	}
+	return false
+}
+
+// secretaryAlive checks real secretary liveness across live PTY, connected tmux -CC
+// secretary pane, active UDS watcher, watch locks, and live PIDs in runtime state files.
+func (d *Daemon) secretaryAlive() bool {
+	if d.PTYHost != nil {
+		if sess := d.PTYHost.GetSession("secretary"); sess != nil && sess.IsAlive() {
+			return true
+		}
+	}
+	if d.hasLiveTmuxCCSecretaryPane() {
+		return true
+	}
+	if d.UDS != nil && d.UDS.HasActiveWatcher("secretary") {
+		return true
+	}
+	return uds.CheckSecretaryHomeAlive(d.Home)
+}
+
+func (d *Daemon) secretaryAutostartTimeout() time.Duration {
+	if d.opts.SecretaryAutostartTimeout > 0 {
+		return d.opts.SecretaryAutostartTimeout
+	}
+	return defaultSecretaryAutostartTimeout
+}
+
+func (d *Daemon) secretaryAutostartCooldown() time.Duration {
+	if d.opts.SecretaryAutostartCooldown > 0 {
+		return d.opts.SecretaryAutostartCooldown
+	}
+	return defaultSecretaryAutostartCooldown
+}
+
+func (d *Daemon) secretaryLivenessInterval() time.Duration {
+	if d.opts.SecretaryLivenessInterval > 0 {
+		return d.opts.SecretaryLivenessInterval
+	}
+	return defaultSecretaryLivenessInterval
+}
+
+func (d *Daemon) resolveSecretaryStatus(rawStatus string) string {
+	if d.secretaryAlive() {
+		d.secStartMu.Lock()
+		d.secStarting = false
+		d.secStartMu.Unlock()
+		switch strings.ToLower(strings.TrimSpace(rawStatus)) {
+		case "running", "busy", "working":
+			return "RUNNING"
+		case "waiting":
+			return "WAITING"
+		case "", "idle", "exited", "stopped":
+			return "IDLE"
+		default:
+			return strings.ToUpper(strings.TrimSpace(rawStatus))
+		}
+	}
+	d.secStartMu.Lock()
+	starting := d.secStarting
+	if starting && !d.secStartRequestedAt.IsZero() && time.Since(d.secStartRequestedAt) >= d.secretaryAutostartTimeout() {
+		d.secStarting = false
+		starting = false
+	}
+	d.secStartMu.Unlock()
+	if starting {
+		return "STARTING"
+	}
+	return "EXITED"
+}
+
+func (d *Daemon) broadcastSecretaryStatusUpdate(reason string) {
+	if d.isStopped() {
+		return
+	}
+	cfg := config.Load(d.Home)
+	reg, _ := d.Registry.Read()
+	sessions := d.listSessions(cfg, reg)
+	if len(sessions) > 0 {
+		if st, ok := sessions[0]["status"].(string); ok {
+			d.secStatusMu.Lock()
+			d.secLastKnownStatus = st
+			d.secStatusMu.Unlock()
+		}
+	}
+	d.Events.Broadcast("sessions_updated", map[string]any{
+		"sessions": sessions,
+		"reason":   reason,
+	}, "secretary")
+	d.broadcastStateAsync(true, reason, true)
+}
+
+func (d *Daemon) syncSecretaryLiveness(reason string) {
+	if d.isStopped() {
+		return
+	}
+	cur := d.secretaryMeta(nil).String("status")
+	d.secStatusMu.Lock()
+	changed := cur != d.secLastKnownStatus
+	if changed {
+		d.secLastKnownStatus = cur
+	}
+	d.secStatusMu.Unlock()
+	if changed {
+		d.broadcastSecretaryStatusUpdate(reason)
+	}
+}
+
+func (d *Daemon) secretaryLivenessLoop() {
+	defer d.wg.Done()
+	ticker := time.NewTicker(d.secretaryLivenessInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
+			d.syncSecretaryLiveness("secretary.liveness_check")
+		}
+	}
+}
+
+func (d *Daemon) defaultStartSecretary(ctx context.Context, home string) error {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return fmt.Errorf("resolve curia executable: %w", err)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, exe, "start", "-d")
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "CURIA_HOME=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "CURIA_HOME="+home)
+	cmd.Env = env
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w: %s", runErr, msg)
+		}
+		return runErr
+	}
+	return nil
+}
+
+// maybeAutoStartSecretary triggers a single-flight, debounced background launch of
+// `curia start -d` when the secretary is offline. Safe to call concurrently.
+func (d *Daemon) maybeAutoStartSecretary() (autostart bool, status string) {
+	if d.isStopped() || d.secretaryAlive() {
+		return false, ""
+	}
+	now := time.Now()
+	timeout := d.secretaryAutostartTimeout()
+	cooldown := d.secretaryAutostartCooldown()
+
+	d.secStartMu.Lock()
+	if d.secStarting {
+		if now.Sub(d.secStartRequestedAt) < timeout {
+			d.secStartMu.Unlock()
+			return true, "STARTING"
+		}
+		d.secStarting = false
+	}
+	if !d.secLastStartAttempt.IsZero() && now.Sub(d.secLastStartAttempt) < cooldown {
+		d.secStartMu.Unlock()
+		return false, "EXITED"
+	}
+	d.secStarting = true
+	d.secStartRequestedAt = now
+	d.secLastStartAttempt = now
+	d.secLastStartErr = ""
+	d.secStartMu.Unlock()
+
+	d.broadcastSecretaryStatusUpdate("secretary.autostart_starting")
+
+	startFn := d.opts.StartSecretaryFn
+	if startFn == nil {
+		startFn = d.defaultStartSecretary
+	}
+	parentCtx := d.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		if err := startFn(parentCtx, d.Home); err != nil {
+			d.logLifecycleLine(fmt.Sprintf("[secretary-autostart] failed to start secretary: %v", err))
+			d.secStartMu.Lock()
+			d.secStarting = false
+			d.secLastStartErr = err.Error()
+			d.secStartMu.Unlock()
+			d.broadcastSecretaryStatusUpdate("secretary.autostart_failed")
+			return
+		}
+		// Wait briefly for the detached secretary process / watcher to become alive so
+		// status transitions promptly from STARTING -> IDLE/RUNNING (or back to EXITED on timeout).
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		poll := time.NewTicker(100 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			if d.secretaryAlive() {
+				d.secStartMu.Lock()
+				d.secStarting = false
+				d.secStartMu.Unlock()
+				d.broadcastSecretaryStatusUpdate("secretary.autostart_ready")
+				return
+			}
+			select {
+			case <-parentCtx.Done():
+				return
+			case <-deadline.C:
+				d.logLifecycleLine("[secretary-autostart] timed out waiting for secretary to come alive")
+				d.secStartMu.Lock()
+				d.secStarting = false
+				d.secLastStartErr = "timed out waiting for secretary to come alive"
+				d.secStartMu.Unlock()
+				d.broadcastSecretaryStatusUpdate("secretary.autostart_timeout")
+				return
+			case <-poll.C:
+			}
+		}
+	}()
+
+	return true, "STARTING"
 }
 
 func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[string]any {

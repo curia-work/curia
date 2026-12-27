@@ -16,6 +16,7 @@ import {
   formatShortServerName,
   getSessionPromptDialog,
   isRemoteServerProfile,
+  resolveEffectiveSessionStatus,
   sessionCacheKey,
   useWorkbenchStore,
   type ViewTab,
@@ -111,6 +112,9 @@ export const MainWorkspace: React.FC = React.memo(() => {
     (s) => s.name === activeSessionName,
   );
   const tui = turnsResp?.tui_state;
+  const effectiveSessionStatus = sessionMeta
+    ? resolveEffectiveSessionStatus(sessionMeta, turnsResp)
+    : undefined;
   const activeDialog = sessionMeta
     ? getSessionPromptDialog(sessionMeta, turnsResp)
     : (tui?.prompt_dialog ?? null);
@@ -134,7 +138,15 @@ export const MainWorkspace: React.FC = React.memo(() => {
       selectedServerId
     : '';
 
+  const tuiCapsuleClass = (() => {
+    if (effectiveSessionStatus === 'exited') return 'exited';
+    if (effectiveSessionStatus === 'starting') return 'starting';
+    return tui?.status || 'idle';
+  })();
+
   const tuiStatusLabel = (() => {
+    if (effectiveSessionStatus === 'exited') return t('status.exited');
+    if (effectiveSessionStatus === 'starting') return t('status.starting');
     if (!tui) return t('topbar.tuiIdle');
     if (tui.status === 'waiting_permission') return t('topbar.tuiWaitingPermission');
     if (tui.status === 'thinking') return t('topbar.tuiThinking');
@@ -145,6 +157,9 @@ export const MainWorkspace: React.FC = React.memo(() => {
   })();
 
   const tuiTooltip = (() => {
+    if (effectiveSessionStatus === 'exited' || effectiveSessionStatus === 'starting') {
+      return tuiStatusLabel;
+    }
     const parts: string[] = [tuiStatusLabel];
     if (tui?.active_tool) parts.push(t('topbar.tuiToolDetail', { tool: tui.active_tool }));
     if (tui?.spinner_text) parts.push(tui.spinner_text);
@@ -280,7 +295,9 @@ export const MainWorkspace: React.FC = React.memo(() => {
 
           {/* Compact single-line status indicator */}
           <div
-            className={`tui-capsule ${tui?.status || 'idle'}`}
+            className={`tui-capsule ${tuiCapsuleClass}`}
+            data-testid="topbar-status-capsule"
+            data-status={tuiCapsuleClass}
             title={tuiTooltip}
           >
             <span className="tui-dot" aria-hidden="true" />

@@ -307,6 +307,8 @@ export interface DaemonClient {
     reply?: string;
     reason?: string;
     error?: string;
+    secretary_autostart?: boolean;
+    secretary_status?: string;
   }>;
   getSessionCommands?(sessionName: string): Promise<SessionCommandsResponse>;
   triggerSessionVoice?(
@@ -349,6 +351,8 @@ export interface DaemonClient {
     review_id?: string;
     formatted_text?: string;
     full_markdown?: string;
+    secretary_autostart?: boolean;
+    secretary_status?: string;
   }>;
   uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment>;
   getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse>;
@@ -402,12 +406,49 @@ export function normalizeSessionStatus(session: SessionSummary): SessionSummary 
     : Boolean(session.pending_dialog || session.prompt_dialog);
   const needsUser = isAutoHandledDialog ? false : Boolean(session.needs_user);
 
+  const canonicalStatus = ((): SessionSummary['status'] => {
+    switch (statusStr) {
+      case 'exited':
+      case 'archived':
+        return 'exited';
+      case 'shelved':
+      case 'closed':
+        return 'shelved';
+      case 'starting':
+        return 'starting';
+      case 'waiting_permission':
+        return 'waiting_permission';
+      case 'blocked':
+        return 'blocked';
+      case 'need_decision':
+      case 'api_error':
+      case 'failed':
+      case 'error':
+      case 'stuck':
+      case 'needs_attention':
+        return 'needs_attention';
+      case 'discussing':
+        return 'discussing';
+      case 'running':
+      case 'working':
+      case 'progress':
+      case 'busy':
+        return 'running';
+      case 'done':
+        return 'done';
+      case 'idle':
+        return 'idle';
+      default:
+        return session.status;
+    }
+  })();
+
   if (isAutoHandledDialog) {
-    const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
+    const isTerminal = canonicalStatus === 'shelved' || canonicalStatus === 'exited';
     const nextStatus: SessionSummary['status'] = isTerminal
-      ? session.status
-      : statusStr === 'waiting_permission' ||
-          (statusStr === 'needs_attention' &&
+      ? canonicalStatus
+      : canonicalStatus === 'waiting_permission' ||
+          (canonicalStatus === 'needs_attention' &&
             (rawUpper === '' ||
               rawUpper === 'STARTING' ||
               rawUpper === 'WORKING' ||
@@ -417,7 +458,7 @@ export function normalizeSessionStatus(session: SessionSummary): SessionSummary 
         ? session.discuss
           ? 'discussing'
           : 'running'
-        : session.status;
+        : canonicalStatus;
     return {
       ...session,
       pending_dialog: false,
@@ -428,7 +469,7 @@ export function normalizeSessionStatus(session: SessionSummary): SessionSummary 
 
   if (
     (statusStr === 'waiting' ||
-      (statusStr === 'needs_attention' && rawUpper === 'WAITING')) &&
+      (canonicalStatus === 'needs_attention' && rawUpper === 'WAITING')) &&
     !hasDialog &&
     !needsUser
   ) {
@@ -437,15 +478,21 @@ export function normalizeSessionStatus(session: SessionSummary): SessionSummary 
       status: session.discuss ? 'discussing' : 'running',
     };
   }
-  const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
+  const isTerminal = canonicalStatus === 'shelved' || canonicalStatus === 'exited';
   const isAttention =
-    statusStr === 'waiting_permission' ||
-    statusStr === 'needs_attention' ||
-    statusStr === 'blocked';
+    canonicalStatus === 'waiting_permission' ||
+    canonicalStatus === 'needs_attention' ||
+    canonicalStatus === 'blocked';
   if (!isTerminal && !isAttention && (hasDialog || needsUser)) {
     return {
       ...session,
       status: hasDialog ? 'waiting_permission' : 'needs_attention',
+    };
+  }
+  if (canonicalStatus !== session.status) {
+    return {
+      ...session,
+      status: canonicalStatus,
     };
   }
   return session;
@@ -685,6 +732,8 @@ export class HttpDaemonClient implements DaemonClient {
       reply?: string;
       reason?: string;
       error?: string;
+      secretary_autostart?: boolean;
+      secretary_status?: string;
     }>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/send`,
@@ -816,6 +865,8 @@ export class HttpDaemonClient implements DaemonClient {
     review_id?: string;
     formatted_text?: string;
     full_markdown?: string;
+    secretary_autostart?: boolean;
+    secretary_status?: string;
   }> {
     return this.request<{
       ok: boolean;
@@ -823,6 +874,8 @@ export class HttpDaemonClient implements DaemonClient {
       review_id?: string;
       formatted_text?: string;
       full_markdown?: string;
+      secretary_autostart?: boolean;
+      secretary_status?: string;
     }>(
       'POST',
       '/api/reviews/submit',

@@ -1031,6 +1031,14 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			return
 		}
 		routedTo := strVal(res, "effective_target")
+		if delivery, ok := res["delivery"].(map[string]any); ok {
+			if auto, ok := delivery["secretary_autostart"].(bool); ok && auto {
+				res["secretary_autostart"] = true
+				if st, ok := delivery["secretary_status"].(string); ok && st != "" {
+					res["secretary_status"] = st
+				}
+			}
+		}
 		d.Events.Broadcast("review.submitted", map[string]any{
 			"review_id":        res["review_id"],
 			"target_session":   res["target_session"],
@@ -1468,6 +1476,26 @@ func (d *Daemon) deliverToSession(name, text string, submit, force bool, source,
 	return d.deliverToSessionPrepared(name, finalText, submit, force, source, kind, resolvedAtts, warnings)
 }
 
+func isUserInteractiveSecretaryMessage(name, source, kind string) bool {
+	if name != "secretary" {
+		return false
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if strings.HasPrefix(src, "system:") || strings.HasPrefix(src, "worker:") || src == "plugin" || src == "lifecycle" || src == "heartbeat" {
+		return false
+	}
+	if strings.HasPrefix(src, "user:") || src == "user" {
+		return true
+	}
+	switch k {
+	case "user_message", "review_bundle", "review":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool, source, kind string, attachments, warnings []string) (map[string]any, *GuardConflict) {
 	_, eng := d.sessionMetaAndEngine(name)
 	if attachments == nil {
@@ -1526,19 +1554,32 @@ func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool,
 	if name != "secretary" {
 		umbTarget = "worker:" + name
 	}
-	ev, _, _ := d.UMB.Publish(text, umb.PublishOptions{
+	ev, _, pubErr := d.UMB.Publish(text, umb.PublishOptions{
 		Source:     source,
 		Target:     umbTarget,
 		Kind:       kind,
 		WakePolicy: "immediate",
 		Ring:       true,
 	})
-	return attachResult(map[string]any{
-		"ok":      true,
+	res := map[string]any{
+		"ok":      pubErr == nil,
 		"via":     "umb",
 		"session": name,
 		"event":   ev,
-	}), nil
+	}
+	if pubErr != nil {
+		res["error"] = pubErr.Error()
+		return attachResult(res), nil
+	}
+	if isUserInteractiveSecretaryMessage(name, source, kind) {
+		if autostarted, secStatus := d.maybeAutoStartSecretary(); autostarted {
+			res["secretary_autostart"] = true
+			if secStatus != "" {
+				res["secretary_status"] = secStatus
+			}
+		}
+	}
+	return attachResult(res), nil
 }
 
 func (d *Daemon) sendKeysToSession(name string, keys []string) (string, error) {

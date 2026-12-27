@@ -31,6 +31,7 @@ export const STATUS_LABELS: Record<SessionStatus, string> = {
   needs_attention: '等你处理',
   waiting_permission: '等待审批',
   blocked: '阻塞中',
+  starting: '启动中',
   running: '运行中',
   discussing: '讨论中',
   done: '已完结',
@@ -43,6 +44,7 @@ export const STATUS_ORDER: SessionStatus[] = [
   'waiting_permission',
   'blocked',
   'needs_attention',
+  'starting',
   'running',
   'discussing',
   'done',
@@ -501,6 +503,22 @@ export const SessionSidebar: React.FC = React.memo(() => {
             <span className="tag warn session-badge" title={t('sidebar.approvalTitle')}>
               <ShieldAlert size={11} style={{ flexShrink: 0 }} />
               <span>{t('sidebar.approvalTag')}</span>
+            </span>
+          ) : effectiveStatus === 'starting' ? (
+            <span
+              className="tag starting session-badge"
+              data-testid="session-status-badge"
+              title={t('status.starting')}
+            >
+              {t('status.starting')}
+            </span>
+          ) : effectiveStatus === 'exited' ? (
+            <span
+              className="tag exited session-badge"
+              data-testid="session-status-badge"
+              title={t('status.exited')}
+            >
+              {t('status.exited')}
             </span>
           ) : item.session.status === 'done' ||
             item.session.raw_state?.toUpperCase() === 'DONE' ? (

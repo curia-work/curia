@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/curia-work/curia/internal/config"
@@ -21,6 +22,7 @@ import (
 	"github.com/curia-work/curia/internal/statusline"
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/util"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -784,33 +786,59 @@ func (s *Service) reportDigest(name, text, typ string, r map[string]string, zh b
 
 func pidAlive(pid int) bool { return util.PIDAlive(pid) }
 
-func (s *Service) secretaryAlive() bool {
-	if s.HasActiveWatcher != nil && s.HasActiveWatcher("secretary") {
+func flockHeld(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	return false
+}
+
+// CheckSecretaryHomeAlive performs filesystem & process-level liveness detection for
+// the secretary under home: active events-watch.lock / watch.lock flock, live PIDs in
+// agy-secretary-state.json / secretary-agy.json, or live PIDs in watch.pid / run.pid.
+// Empty or stale state files without a live PID are never treated as alive.
+func CheckSecretaryHomeAlive(home string) bool {
+	if statusline.WatchLockHeld(home, "", "") {
 		return true
 	}
-	if statusline.WatchLockHeld(s.Home, "", "") {
+	if flockHeld(filepath.Join(home, "watch.lock")) {
 		return true
 	}
-	// Check agy secretary runtime metadata (secretary-agy.json).
-	if b, err := os.ReadFile(filepath.Join(s.Home, "secretary-agy.json")); err == nil {
-		var m map[string]any
-		if json.Unmarshal(b, &m) == nil {
-			for _, k := range []string{"pid", "run_pid"} {
-				if f, ok := m[k].(float64); ok && pidAlive(int(f)) {
-					return true
+	// Check agy secretary runtime metadata (agy-secretary-state.json & secretary-agy.json).
+	for _, fname := range []string{"agy-secretary-state.json", "secretary-agy.json"} {
+		if b, err := os.ReadFile(filepath.Join(home, fname)); err == nil {
+			var m map[string]any
+			if json.Unmarshal(b, &m) == nil {
+				for _, k := range []string{"pid", "run_pid"} {
+					if f, ok := m[k].(float64); ok && int(f) > 0 && pidAlive(int(f)) {
+						return true
+					}
 				}
 			}
 		}
 	}
 	// Check Claude Code watcher PID (watch.pid) and secretary run PID (run.pid).
 	for _, fname := range []string{"watch.pid", "run.pid"} {
-		if b, err := os.ReadFile(filepath.Join(s.Home, fname)); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pidAlive(pid) {
+		if b, err := os.ReadFile(filepath.Join(home, fname)); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && pidAlive(pid) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func (s *Service) secretaryAlive() bool {
+	if s.HasActiveWatcher != nil && s.HasActiveWatcher("secretary") {
+		return true
+	}
+	return CheckSecretaryHomeAlive(s.Home)
 }
 
 func isClaudeWorker(w registry.Worker) bool {
