@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,10 +19,11 @@ import (
 )
 
 const (
-	dashRefreshInterval   = 2 * time.Second
-	dashSpendRefreshTTL   = 30 * time.Second
-	dashAliveRefreshTTL   = 9 * time.Second
-	dashPaneCheckInterval = 10 * time.Second
+	dashRefreshInterval     = 2 * time.Second
+	dashSpendRefreshTTL     = 60 * time.Second
+	dashAliveRefreshTTL     = 9 * time.Second
+	dashStatusAgeRefreshTTL = 20 * time.Second
+	dashPaneCheckInterval   = 10 * time.Second
 )
 
 func getTerminalSize(fd int) (cols, rows int) {
@@ -48,6 +52,226 @@ func enableCbreak(fd int) (*unix.Termios, bool) {
 func restoreTermios(fd int, orig *unix.Termios) {
 	if orig != nil {
 		_ = unix.IoctlSetTermios(fd, termiosSetReq, orig)
+	}
+}
+
+func appendFileStatSig(b *strings.Builder, path string) {
+	st, err := os.Stat(path)
+	if err != nil {
+		b.WriteString("0|")
+		return
+	}
+	b.WriteByte('1')
+	b.WriteByte(':')
+	b.WriteString(strconv.FormatInt(st.Size(), 10))
+	b.WriteByte(':')
+	b.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 10))
+	b.WriteByte('|')
+}
+
+// dashboardWatchSig computes a lightweight stat-only fingerprint of the files backing a dashboard pane.
+// When this signature (along with viewport size and interaction state) is unchanged, the loop skips
+// re-reading and re-parsing large markdown/JSON files.
+func dashboardWatchSig(home, what string) string {
+	var b strings.Builder
+	b.Grow(128)
+	appendFileStatSig(&b, filepath.Join(home, "config.json"))
+	switch what {
+	case "notices":
+		appendFileStatSig(&b, filepath.Join(home, "notices.md"))
+	case "queue":
+		appendFileStatSig(&b, filepath.Join(home, "queue.md"))
+	case "reminders":
+		appendFileStatSig(&b, filepath.Join(home, "reminders.json"))
+	default: // "status"
+		appendFileStatSig(&b, filepath.Join(home, "registry.json"))
+		workersDir := filepath.Join(home, "workers")
+		if entries, err := os.ReadDir(workersDir); err == nil {
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if e.IsDir() {
+					names = append(names, e.Name())
+				}
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				b.WriteString(name)
+				b.WriteByte('=')
+				appendFileStatSig(&b, filepath.Join(workersDir, name, "busy"))
+			}
+		}
+	}
+	return b.String()
+}
+
+func workerSidebarWatchSig(home, workerName string) string {
+	var b strings.Builder
+	b.Grow(128)
+	appendFileStatSig(&b, filepath.Join(home, "config.json"))
+	appendFileStatSig(&b, filepath.Join(home, "registry.json"))
+	appendFileStatSig(&b, filepath.Join(home, "workers", workerName, "busy"))
+	appendFileStatSig(&b, filepath.Join(home, "reports", workerName+".log"))
+	return b.String()
+}
+
+func openedMapSig(opened map[string]bool) string {
+	if len(opened) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(opened))
+	for k, v := range opened {
+		if v {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "\x00")
+}
+
+func equalBoolMap(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneBoolMap(m map[string]bool) map[string]bool {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]bool, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
+// dashLoopEngine encapsulates dirty-detection and TTL throttling for a dashboard pane loop
+// so unchanged backing files do not trigger full re-parse/re-render on every 2s tick.
+type dashLoopEngine struct {
+	home       string
+	what       string
+	noColor    bool
+	renderFn   func(what string, opts secretary.DashRenderOptions) secretary.DashViewResult
+	spendFn    func(now time.Time) string
+	aliveFn    func() map[string]bool
+	spendTTL   time.Duration
+	aliveTTL   time.Duration
+	statusAge  time.Duration
+
+	lastFileSig   string
+	lastCols      int
+	lastRows      int
+	lastTop       int
+	lastOpenedSig string
+	lastSpendLine string
+	lastAliveWins map[string]bool
+	lastRenderAt  time.Time
+	lastFrame     string
+	lastView      secretary.DashViewResult
+
+	spendLine   string
+	nextSpendAt time.Time
+	aliveWins   map[string]bool
+	nextAliveAt time.Time
+}
+
+func newDashLoopEngine(ctrl *secretary.Controller, what string, noColor bool) *dashLoopEngine {
+	return &dashLoopEngine{
+		home:      ctrl.Home,
+		what:      what,
+		noColor:   noColor,
+		renderFn:  ctrl.RenderDashboardFrame,
+		spendFn:   ctrl.SpendTodayLine,
+		aliveFn:   ctrl.Tmux.AliveWindows,
+		spendTTL:  dashSpendRefreshTTL,
+		aliveTTL:  dashAliveRefreshTTL,
+		statusAge: dashStatusAgeRefreshTTL,
+	}
+}
+
+type dashStepResult struct {
+	Rendered bool
+	WriteOut bool
+	Frame    string
+	Top      int
+	View     secretary.DashViewResult
+}
+
+func (e *dashLoopEngine) step(now time.Time, cols, rows, top int, opened map[string]bool, force bool) dashStepResult {
+	if e.what == "status" {
+		if e.spendFn != nil && (e.nextSpendAt.IsZero() || !now.Before(e.nextSpendAt)) {
+			e.spendLine = e.spendFn(now)
+			e.nextSpendAt = now.Add(e.spendTTL)
+		}
+		if e.aliveFn != nil && (e.nextAliveAt.IsZero() || !now.Before(e.nextAliveAt)) {
+			e.aliveWins = e.aliveFn()
+			e.nextAliveAt = now.Add(e.aliveTTL)
+		}
+	}
+
+	fileSig := dashboardWatchSig(e.home, e.what)
+	openedSig := openedMapSig(opened)
+	ageDue := e.what == "status" && !e.lastRenderAt.IsZero() && now.Sub(e.lastRenderAt) >= e.statusAge
+
+	dirty := force ||
+		e.lastRenderAt.IsZero() ||
+		fileSig != e.lastFileSig ||
+		cols != e.lastCols ||
+		rows != e.lastRows ||
+		top != e.lastTop ||
+		openedSig != e.lastOpenedSig ||
+		(e.what == "status" && (e.spendLine != e.lastSpendLine || !equalBoolMap(e.aliveWins, e.lastAliveWins) || ageDue))
+
+	if !dirty {
+		return dashStepResult{
+			Rendered: false,
+			WriteOut: false,
+			Top:      top,
+			View:     e.lastView,
+		}
+	}
+
+	res := e.renderFn(e.what, secretary.DashRenderOptions{
+		Width:     cols,
+		Height:    rows,
+		NoColor:   e.noColor,
+		Top:       top,
+		Opened:    opened,
+		Now:       now,
+		SpendLine: e.spendLine,
+		AliveWins: e.aliveWins,
+	})
+
+	writeOut := force || res.Frame != e.lastFrame || cols != e.lastCols || rows != e.lastRows
+	e.lastFileSig = fileSig
+	e.lastCols = cols
+	e.lastRows = rows
+	e.lastTop = res.Top
+	e.lastOpenedSig = openedSig
+	e.lastSpendLine = e.spendLine
+	e.lastAliveWins = cloneBoolMap(e.aliveWins)
+	e.lastRenderAt = now
+	e.lastFrame = res.Frame
+	e.lastView = res
+
+	return dashStepResult{
+		Rendered: true,
+		WriteOut: writeOut,
+		Frame:    res.Frame,
+		Top:      res.Top,
+		View:     res,
 	}
 }
 
@@ -98,17 +322,11 @@ func runDashboardPaneLoop(ctrl *secretary.Controller, what string, noColor bool)
 	nextPaneCheck := time.Time{}
 
 	var (
-		top           int
-		opened        = map[string]bool{}
-		lastFrame     string
-		lastCols      int
-		lastRows      int
-		lastView      secretary.DashViewResult
-		spendLine     string
-		nextSpendAt   time.Time
-		aliveWins     map[string]bool
-		nextAliveAt   time.Time
+		top      int
+		opened   = map[string]bool{}
+		lastView secretary.DashViewResult
 	)
+	engine := newDashLoopEngine(ctrl, what, noColor)
 
 	checkSecretaryAlive := func(now time.Time) bool {
 		if me == "" {
@@ -141,35 +359,11 @@ func runDashboardPaneLoop(ctrl *secretary.Controller, what string, noColor bool)
 			return false
 		}
 		cols, rows := getTerminalSize(outFD)
-		if what == "status" {
-			if nextSpendAt.IsZero() || !now.Before(nextSpendAt) {
-				spendLine = ctrl.SpendTodayLine(now)
-				nextSpendAt = now.Add(dashSpendRefreshTTL)
-			}
-			if nextAliveAt.IsZero() || !now.Before(nextAliveAt) {
-				aliveWins = ctrl.Tmux.AliveWindows()
-				nextAliveAt = now.Add(dashAliveRefreshTTL)
-			}
-		}
-
-		res := ctrl.RenderDashboardFrame(what, secretary.DashRenderOptions{
-			Width:     cols,
-			Height:    rows,
-			NoColor:   noColor,
-			Top:       top,
-			Opened:    opened,
-			Now:       now,
-			SpendLine: spendLine,
-			AliveWins: aliveWins,
-		})
-		top = res.Top
-		lastView = res
-
-		if force || res.Frame != lastFrame || cols != lastCols || rows != lastRows {
-			fmt.Print("\x1b[H" + res.Frame)
-			lastFrame = res.Frame
-			lastCols = cols
-			lastRows = rows
+		stepRes := engine.step(now, cols, rows, top, opened, force)
+		top = stepRes.Top
+		lastView = stepRes.View
+		if stepRes.WriteOut {
+			fmt.Print("\x1b[H" + stepRes.Frame)
 		}
 		return true
 	}
@@ -350,10 +544,13 @@ func runWorkerSidebarLoop(ctrl *secretary.Controller, workerName string, noColor
 	nextPaneCheck := time.Time{}
 
 	var (
-		top       int
-		lastFrame string
-		lastCols  int
-		lastRows  int
+		top          int
+		lastFrame    string
+		lastCols     int
+		lastRows     int
+		lastTop      int
+		lastFileSig  string
+		lastRenderAt time.Time
 	)
 
 	checkMainAlive := func(now time.Time) bool {
@@ -395,6 +592,11 @@ func runWorkerSidebarLoop(ctrl *secretary.Controller, workerName string, noColor
 			return false
 		}
 		cols, rows := getTerminalSize(outFD)
+		fileSig := workerSidebarWatchSig(ctrl.Home, workerName)
+		ageDue := !lastRenderAt.IsZero() && now.Sub(lastRenderAt) >= dashStatusAgeRefreshTTL
+		if !force && !lastRenderAt.IsZero() && fileSig == lastFileSig && cols == lastCols && rows == lastRows && top == lastTop && !ageDue {
+			return true
+		}
 		res := ctrl.RenderWorkerSidebarFrame(workerName, secretary.DashRenderOptions{
 			Width:   cols,
 			Height:  rows,
@@ -403,6 +605,9 @@ func runWorkerSidebarLoop(ctrl *secretary.Controller, workerName string, noColor
 			Now:     now,
 		})
 		top = res.Top
+		lastFileSig = fileSig
+		lastTop = top
+		lastRenderAt = now
 		if force || res.Frame != lastFrame || cols != lastCols || rows != lastRows {
 			fmt.Print("\x1b[H" + res.Frame)
 			lastFrame = res.Frame

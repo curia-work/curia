@@ -121,18 +121,18 @@ describe('Curia Workbench UI', () => {
     });
   });
 
-  it('switches sidebar grouping modes and opens .md Report view', async () => {
+  it('renders collapsible project tree sidebar and opens .md Report view', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Sidebar only exposes project & status grouping (no redundant multi-server grouping)
+    // Legacy Project / Status / Server segmented tabs are removed in favor of the unified project tree
     expect(screen.queryByRole('tab', { name: '服务器' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: '状态' })).not.toBeInTheDocument();
     expect(screen.getAllByText(/tokyo-build-02/).length).toBeGreaterThanOrEqual(1);
-
-    fireEvent.click(screen.getByRole('tab', { name: '状态' }));
-    expect(screen.getByText('等你处理')).toBeInTheDocument();
+    expect(screen.getByTestId('pinned-secretary-section')).toBeInTheDocument();
+    expect(screen.getByTestId('project-tree-section')).toBeInTheDocument();
 
     // Open .md Report tab
     fireEvent.click(screen.getByRole('tab', { name: /报告/ }));
