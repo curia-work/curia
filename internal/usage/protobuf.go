@@ -249,6 +249,15 @@ func (c *Collector) ReadAgyDB(dbPath string) *AgyDBRecord {
 	return c.readAgyDBWithStat(dbPath, st)
 }
 
+// agyDBEffectiveModTime returns the newer modification time between dbPath and its optional `-wal` sidecar.
+func agyDBEffectiveModTime(dbPath string, st os.FileInfo) time.Time {
+	mod := st.ModTime()
+	if wst, err := os.Stat(dbPath + "-wal"); err == nil && wst.ModTime().After(mod) {
+		mod = wst.ModTime()
+	}
+	return mod
+}
+
 func (c *Collector) readAgyDBWithStat(dbPath string, st os.FileInfo) *AgyDBRecord {
 	var walMtime, walSize int64
 	if wst, err := os.Stat(dbPath + "-wal"); err == nil {
@@ -265,9 +274,11 @@ func (c *Collector) readAgyDBWithStat(dbPath string, st os.FileInfo) *AgyDBRecor
 
 	c.mu.Lock()
 	if cached, ok := c.agyDBCache[dbPath]; ok && cached.sig == sig {
+		c.stats.CacheHits++
 		c.mu.Unlock()
 		return cloneAgyDBRecord(cached)
 	}
+	c.stats.DBOpens++
 	c.mu.Unlock()
 
 	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(500)", escapeSQLiteURIPath(dbPath))

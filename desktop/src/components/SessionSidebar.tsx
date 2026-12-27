@@ -12,6 +12,7 @@ import {
   PanelLeftClose,
   Search,
   ShieldAlert,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -23,7 +24,6 @@ import {
   resolveEffectiveSessionStatus,
   sessionCacheKey,
   useWorkbenchStore,
-  type GroupByMode,
 } from '../store/workbenchStore';
 import type { SessionStatus, SessionSummary } from '../types/protocol';
 
@@ -49,20 +49,18 @@ export const STATUS_ORDER: SessionStatus[] = [
   'discussing',
   'done',
   'idle',
-  'shelved',
   'exited',
+  'shelved',
 ];
 
-export const COLLAPSED_STATUS_GROUPS_STORAGE_KEY =
-  'curia.desktop.collapsed_status_groups';
+export const COLLAPSED_PROJECTS_STORAGE_KEY = 'curia.desktop.collapsed_projects';
+export const SHELVED_COLLAPSED_STORAGE_KEY = 'curia.desktop.shelved_collapsed';
 
-export const DEFAULT_COLLAPSED_STATUS_GROUPS: SessionStatus[] = ['shelved'];
-
-export function loadCollapsedStatusGroups(): Set<string> {
+export function loadCollapsedProjects(): Set<string> {
   try {
-    const raw = localStorage.getItem(COLLAPSED_STATUS_GROUPS_STORAGE_KEY);
+    const raw = localStorage.getItem(COLLAPSED_PROJECTS_STORAGE_KEY);
     if (raw === null) {
-      return new Set<string>(DEFAULT_COLLAPSED_STATUS_GROUPS);
+      return new Set<string>();
     }
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -71,17 +69,36 @@ export function loadCollapsedStatusGroups(): Set<string> {
       );
     }
   } catch {
-    // ignore storage errors and fall back to default
+    // ignore storage errors and fall back to default (expanded)
   }
-  return new Set<string>(DEFAULT_COLLAPSED_STATUS_GROUPS);
+  return new Set<string>();
 }
 
-export function saveCollapsedStatusGroups(collapsed: ReadonlySet<string>): void {
+export function saveCollapsedProjects(collapsed: ReadonlySet<string>): void {
   try {
     localStorage.setItem(
-      COLLAPSED_STATUS_GROUPS_STORAGE_KEY,
+      COLLAPSED_PROJECTS_STORAGE_KEY,
       JSON.stringify(Array.from(collapsed)),
     );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadShelvedCollapsed(): boolean {
+  try {
+    const raw = localStorage.getItem(SHELVED_COLLAPSED_STORAGE_KEY);
+    if (raw === 'false') return false;
+    if (raw === 'true') return true;
+  } catch {
+    // ignore storage errors
+  }
+  return true;
+}
+
+export function saveShelvedCollapsed(collapsed: boolean): void {
+  try {
+    localStorage.setItem(SHELVED_COLLAPSED_STORAGE_KEY, collapsed ? 'true' : 'false');
   } catch {
     // ignore storage errors
   }
@@ -92,33 +109,85 @@ export function statusPriorityIndex(status: string): number {
   return idx === -1 ? STATUS_ORDER.length : idx;
 }
 
+export function resolveProjectName(session: SessionSummary): string {
+  const repo = (session.repo_name || '').trim();
+  if (repo) return repo;
+  const rawPath = (session.repo_root || session.dir || '')
+    .trim()
+    .replace(/[\\/]+$/, '');
+  if (rawPath) {
+    const parts = rawPath.split(/[\\/]/).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
+  }
+  return 'workspace';
+}
+
 interface GroupedItem {
   serverId: string;
   serverName: string;
   session: SessionSummary;
+  effectiveStatus: SessionStatus;
   depth?: number;
 }
+
+interface ProjectTreeGroup {
+  id: string;
+  label: string;
+  items: GroupedItem[];
+  collapsed: boolean;
+  prefCollapsed: boolean;
+  topPriority: number;
+  attentionCount: number;
+  activeCount: number;
+}
+
+const ATTENTION_STATUSES = new Set<SessionStatus>([
+  'waiting_permission',
+  'blocked',
+  'needs_attention',
+]);
+
+const ACTIVE_STATUSES = new Set<SessionStatus>([
+  'starting',
+  'running',
+  'discussing',
+]);
 
 function getWorkerParentName(session: SessionSummary): string {
   const p = (session.delegated_by || '').trim();
   return p && p !== 'secretary' ? p : '';
 }
 
+function sortItemsByPriority(items: GroupedItem[]): GroupedItem[] {
+  return [...items].sort((a, b) => {
+    const pa = statusPriorityIndex(a.effectiveStatus);
+    const pb = statusPriorityIndex(b.effectiveStatus);
+    if (pa !== pb) return pa - pb;
+    const ta = a.session.last_activity_at || '';
+    const tb = b.session.last_activity_at || '';
+    if (ta && tb && ta !== tb) return tb.localeCompare(ta);
+    return a.session.name.localeCompare(b.session.name);
+  });
+}
+
 /**
- * Order items inside a non-status group so delegated sub-workers appear directly beneath
+ * Order items inside a project group so delegated sub-workers appear directly beneath
  * their parent worker with tree depth >= 1 (gracefully keeping orphans at depth 0).
  */
 function orderGroupHierarchy(items: GroupedItem[]): GroupedItem[] {
+  const sorted = sortItemsByPriority(items);
   const byKey = new Map<string, GroupedItem>();
   const childrenByParent = new Map<string, GroupedItem[]>();
-  for (const item of items) {
+  for (const item of sorted) {
     byKey.set(`${item.serverId}::${item.session.name}`, item);
   }
   const roots: GroupedItem[] = [];
-  for (const item of items) {
+  for (const item of sorted) {
     const parentName = getWorkerParentName(item.session);
     const parentKey = parentName ? `${item.serverId}::${parentName}` : '';
-    if (parentKey && byKey.has(parentKey)) {
+    if (parentKey && byKey.has(parentKey) && parentKey !== `${item.serverId}::${item.session.name}`) {
       const list = childrenByParent.get(parentKey) ?? [];
       list.push(item);
       childrenByParent.set(parentKey, list);
@@ -140,7 +209,7 @@ function orderGroupHierarchy(items: GroupedItem[]): GroupedItem[] {
   for (const root of roots) {
     visit(root, 0);
   }
-  for (const item of items) {
+  for (const item of sorted) {
     const k = `${item.serverId}::${item.session.name}`;
     if (!visited.has(k)) {
       visit(item, 0);
@@ -149,35 +218,29 @@ function orderGroupHierarchy(items: GroupedItem[]): GroupedItem[] {
   return ordered;
 }
 
-export interface RenderedSessionGroup {
-  id: string;
-  label: string;
-  status?: SessionStatus;
-  items: GroupedItem[];
-  collapsed: boolean;
-  prefCollapsed: boolean;
-}
-
 function matchesSidebarQuery(
   item: GroupedItem,
   normalizedQuery: string,
   translate: (key: string) => string,
-  effectiveStatus: SessionStatus,
 ): boolean {
   if (!normalizedQuery) return true;
   const s = item.session;
+  const effectiveStatus = item.effectiveStatus;
   const statusLabel =
     translate(`status.${effectiveStatus}`) ||
     STATUS_LABELS[effectiveStatus] ||
     effectiveStatus;
+  const projectLabel = resolveProjectName(s);
   const haystack = [
     s.name,
     s.summary || '',
     s.repo_name || '',
+    projectLabel,
     s.worktree_name || '',
     s.branch || '',
     s.host || '',
     s.engine || '',
+    s.model || '',
     s.delegated_by || '',
     item.serverName,
     statusLabel,
@@ -193,6 +256,57 @@ function isSecretarySession(session: SessionSummary): boolean {
   return session.role === 'secretary' || session.name === 'secretary';
 }
 
+function buildProjectTreeGroups(
+  workers: GroupedItem[],
+  collapsedProjects: ReadonlySet<string>,
+  hasActiveSearch: boolean,
+): ProjectTreeGroup[] {
+  const map = new Map<string, GroupedItem[]>();
+  for (const item of workers) {
+    const projectKey = resolveProjectName(item.session);
+    const list = map.get(projectKey) ?? [];
+    list.push(item);
+    map.set(projectKey, list);
+  }
+
+  const groups: ProjectTreeGroup[] = Array.from(map.entries()).map(([label, items]) => {
+    const ordered = orderGroupHierarchy(items);
+    let topPriority = STATUS_ORDER.length;
+    let attentionCount = 0;
+    let activeCount = 0;
+    for (const it of ordered) {
+      const p = statusPriorityIndex(it.effectiveStatus);
+      if (p < topPriority) topPriority = p;
+      if (ATTENTION_STATUSES.has(it.effectiveStatus) || it.session.pending_dialog) {
+        attentionCount += 1;
+      } else if (ACTIVE_STATUSES.has(it.effectiveStatus)) {
+        activeCount += 1;
+      }
+    }
+    const prefCollapsed = collapsedProjects.has(label);
+    const collapsed = hasActiveSearch ? false : prefCollapsed;
+    return {
+      id: label,
+      label,
+      items: ordered,
+      collapsed,
+      prefCollapsed,
+      topPriority,
+      attentionCount,
+      activeCount,
+    };
+  });
+
+  groups.sort((a, b) => {
+    if (a.topPriority !== b.topPriority) return a.topPriority - b.topPriority;
+    if (a.attentionCount !== b.attentionCount) return b.attentionCount - a.attentionCount;
+    if (a.activeCount !== b.activeCount) return b.activeCount - a.activeCount;
+    return a.label.toLowerCase().localeCompare(b.label.toLowerCase());
+  });
+
+  return groups;
+}
+
 export const SessionSidebar: React.FC = React.memo(() => {
   const { t } = useI18n();
   const {
@@ -202,11 +316,9 @@ export const SessionSidebar: React.FC = React.memo(() => {
     activeServerId,
     selectedServerId,
     activeSessionName,
-    groupBy,
     focusOnly,
     turnsCache,
     inspectorCache,
-    setGroupBy,
     toggleFocusOnly,
     toggleLeftSidebar,
     closeDoneWorkers,
@@ -220,11 +332,9 @@ export const SessionSidebar: React.FC = React.memo(() => {
       activeServerId: s.activeServerId,
       selectedServerId: s.selectedServerId,
       activeSessionName: s.activeSessionName,
-      groupBy: s.groupBy,
       focusOnly: s.focusOnly,
       turnsCache: s.turnsCache,
       inspectorCache: s.inspectorCache,
-      setGroupBy: s.setGroupBy,
       toggleFocusOnly: s.toggleFocusOnly,
       toggleLeftSidebar: s.toggleLeftSidebar,
       closeDoneWorkers: s.closeDoneWorkers,
@@ -236,22 +346,33 @@ export const SessionSidebar: React.FC = React.memo(() => {
   const [focusedIdx, setFocusedIdx] = useState<number>(-1);
   const [closingDone, setClosingDone] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
-  const [collapsedStatusGroups, setCollapsedStatusGroups] = useState<Set<string>>(() =>
-    loadCollapsedStatusGroups(),
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() =>
+    loadCollapsedProjects(),
+  );
+  const [shelvedPrefCollapsed, setShelvedPrefCollapsed] = useState<boolean>(() =>
+    loadShelvedCollapsed(),
   );
 
   const normalizedQuery = filterQuery.trim().toLowerCase();
   const hasActiveSearch = normalizedQuery.length > 0;
 
-  const toggleStatusGroup = useCallback((statusId: string) => {
-    setCollapsedStatusGroups((prev) => {
+  const toggleProjectGroup = useCallback((projectId: string) => {
+    setCollapsedProjects((prev) => {
       const next = new Set(prev);
-      if (next.has(statusId)) {
-        next.delete(statusId);
+      if (next.has(projectId)) {
+        next.delete(projectId);
       } else {
-        next.add(statusId);
+        next.add(projectId);
       }
-      saveCollapsedStatusGroups(next);
+      saveCollapsedProjects(next);
+      return next;
+    });
+  }, []);
+
+  const toggleShelvedSection = useCallback(() => {
+    setShelvedPrefCollapsed((prev) => {
+      const next = !prev;
+      saveShelvedCollapsed(next);
       return next;
     });
   }, []);
@@ -263,12 +384,23 @@ export const SessionSidebar: React.FC = React.memo(() => {
     '';
   const activeEntry = activeSid ? servers[activeSid] : undefined;
   const isRemote = isRemoteServerProfile(activeEntry?.profile);
-  const normalizedGroupBy: GroupByMode = groupBy === 'status' ? 'status' : 'project';
 
-  const allFlatSessions = useMemo(
-    () => getAllVisibleSessions(servers, serverOrder, activeSid),
-    [servers, serverOrder, activeSid],
-  );
+  const pendingDecisionsCount = useMemo(() => {
+    const decisions = activeEntry?.state?.decisions ?? [];
+    return decisions.filter(
+      (d) => String(d.status || '').toLowerCase() !== 'answered',
+    ).length;
+  }, [activeEntry?.state?.decisions]);
+
+  const allEnrichedSessions = useMemo<GroupedItem[]>(() => {
+    return getAllVisibleSessions(servers, serverOrder, activeSid).map((item) => {
+      const key = sessionCacheKey(item.serverId, item.session.name);
+      return {
+        ...item,
+        effectiveStatus: resolveEffectiveSessionStatus(item.session, turnsCache[key]),
+      };
+    });
+  }, [servers, serverOrder, activeSid, turnsCache]);
 
   const closableDoneCount = useMemo(() => {
     let count = 0;
@@ -289,8 +421,22 @@ export const SessionSidebar: React.FC = React.memo(() => {
     return count;
   }, [activeEntry?.state, activeSid, turnsCache]);
 
-  const flatSessions = useMemo(() => {
-    let list = allFlatSessions;
+  // Secretary is ALWAYS pinned at the top and NEVER filtered out by search or Focus mode.
+  const { pinnedSecretaries, allWorkerSessions } = useMemo(() => {
+    const secretaries: GroupedItem[] = [];
+    const workers: GroupedItem[] = [];
+    for (const item of allEnrichedSessions) {
+      if (isSecretarySession(item.session)) {
+        secretaries.push(item);
+      } else {
+        workers.push(item);
+      }
+    }
+    return { pinnedSecretaries: secretaries, allWorkerSessions: workers };
+  }, [allEnrichedSessions]);
+
+  const filteredWorkerSessions = useMemo(() => {
+    let list = allWorkerSessions;
     if (focusOnly) {
       list = list.filter((item) => {
         const key = sessionCacheKey(item.serverId, item.session.name);
@@ -302,106 +448,54 @@ export const SessionSidebar: React.FC = React.memo(() => {
       });
     }
     if (normalizedQuery) {
-      list = list.filter((item) => {
-        const key = sessionCacheKey(item.serverId, item.session.name);
-        const effStatus = resolveEffectiveSessionStatus(item.session, turnsCache[key]);
-        return matchesSidebarQuery(item, normalizedQuery, t, effStatus);
-      });
+      list = list.filter((item) => matchesSidebarQuery(item, normalizedQuery, t));
     }
     return list;
-  }, [allFlatSessions, focusOnly, normalizedQuery, turnsCache, servers, t]);
+  }, [allWorkerSessions, focusOnly, normalizedQuery, turnsCache, servers, t]);
 
-  const handleCloseDone = async () => {
-    if (closingDone || closableDoneCount === 0) return;
-    setClosingDone(true);
-    try {
-      await closeDoneWorkers();
-    } catch {
-      // toast handled in store
-    } finally {
-      setClosingDone(false);
-    }
-  };
-
-  const { pinnedSecretaries, workerSessions } = useMemo(() => {
-    const secretaries: GroupedItem[] = [];
-    const workers: GroupedItem[] = [];
-    for (const item of flatSessions) {
-      if (isSecretarySession(item.session)) {
-        secretaries.push(item);
+  const { activeWorkers, shelvedWorkers } = useMemo(() => {
+    const active: GroupedItem[] = [];
+    const shelved: GroupedItem[] = [];
+    for (const item of filteredWorkerSessions) {
+      if (item.effectiveStatus === 'shelved') {
+        shelved.push(item);
       } else {
-        workers.push(item);
+        active.push(item);
       }
     }
-    return { pinnedSecretaries: secretaries, workerSessions: workers };
-  }, [flatSessions]);
+    return { activeWorkers: active, shelvedWorkers: shelved };
+  }, [filteredWorkerSessions]);
 
-  const groups = useMemo<RenderedSessionGroup[]>(() => {
-    const map = new Map<string, GroupedItem[]>();
-    for (const item of workerSessions) {
-      let key = 'workspace';
-      if (normalizedGroupBy === 'project') {
-        key = item.session.repo_name || 'workspace';
-      } else {
-        const cacheKey = sessionCacheKey(item.serverId, item.session.name);
-        key = resolveEffectiveSessionStatus(item.session, turnsCache[cacheKey]);
-      }
-      const list = map.get(key) ?? [];
-      list.push(item);
-      map.set(key, list);
-    }
-
-    if (normalizedGroupBy !== 'status') {
-      return Array.from(map.entries()).map(([label, items]) => ({
-        id: label,
-        label,
-        items: orderGroupHierarchy(items),
-        collapsed: false,
-        prefCollapsed: false,
-      }));
-    }
-
-    const statusGroups: RenderedSessionGroup[] = Array.from(map.entries()).map(
-      ([statusKey, items]) => {
-        const prefCollapsed = collapsedStatusGroups.has(statusKey);
-        const collapsed = hasActiveSearch ? false : prefCollapsed;
-        const statusLabel =
-          statusKey in STATUS_LABELS ? t(`status.${statusKey}`) : statusKey;
-        return {
-          id: statusKey,
-          label: statusLabel,
-          status: statusKey as SessionStatus,
-          items,
-          collapsed,
-          prefCollapsed,
-        };
-      },
-    );
-
-    statusGroups.sort((a, b) => statusPriorityIndex(a.id) - statusPriorityIndex(b.id));
-
-    const expanded = statusGroups.filter((g) => !g.collapsed);
-    const collapsed = statusGroups.filter((g) => g.collapsed);
-    return [...expanded, ...collapsed];
-  }, [workerSessions, normalizedGroupBy, collapsedStatusGroups, hasActiveSearch, turnsCache, t]);
-
-  const expandedGroups = useMemo(
-    () => (normalizedGroupBy === 'status' ? groups.filter((g) => !g.collapsed) : groups),
-    [groups, normalizedGroupBy],
+  const activeProjectGroups = useMemo(
+    () => buildProjectTreeGroups(activeWorkers, collapsedProjects, hasActiveSearch),
+    [activeWorkers, collapsedProjects, hasActiveSearch],
   );
 
-  const collapsedGroups = useMemo(
-    () => (normalizedGroupBy === 'status' ? groups.filter((g) => g.collapsed) : []),
-    [groups, normalizedGroupBy],
+  const shelvedProjectGroups = useMemo(
+    () => buildProjectTreeGroups(shelvedWorkers, new Set<string>(), false),
+    [shelvedWorkers],
   );
 
-  const orderedFlat = useMemo(
+  const shelvedCollapsed = hasActiveSearch ? false : shelvedPrefCollapsed;
+
+  const shelvedVisibleItems = useMemo(
+    () => (shelvedCollapsed ? [] : shelvedProjectGroups.flatMap((g) => g.items)),
+    [shelvedCollapsed, shelvedProjectGroups],
+  );
+
+  const orderedFlat = useMemo<GroupedItem[]>(
     () => [
       ...pinnedSecretaries,
-      ...groups.flatMap((g) => (g.collapsed ? [] : g.items)),
+      ...activeProjectGroups.flatMap((g) => (g.collapsed ? [] : g.items)),
+      ...shelvedVisibleItems,
     ],
-    [pinnedSecretaries, groups],
+    [pinnedSecretaries, activeProjectGroups, shelvedVisibleItems],
   );
+
+  const focusedSessionKey =
+    focusedIdx >= 0 && orderedFlat[focusedIdx]
+      ? `${orderedFlat[focusedIdx].serverId}::${orderedFlat[focusedIdx].session.name}`
+      : '';
 
   useEffect(() => {
     setFocusedIdx((prev) =>
@@ -439,18 +533,163 @@ export const SessionSidebar: React.FC = React.memo(() => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [focusedIdx, orderedFlat, selectSession]);
 
-  const renderSessionCard = (item: GroupedItem) => {
+  const handleCloseDone = async () => {
+    if (closingDone || closableDoneCount === 0) return;
+    setClosingDone(true);
+    try {
+      await closeDoneWorkers();
+    } catch {
+      // toast handled in store
+    } finally {
+      setClosingDone(false);
+    }
+  };
+
+  const renderSecretaryHeroCard = (item: GroupedItem) => {
+    const itemKey = `${item.serverId}::${item.session.name}`;
     const isActive =
       item.serverId === selectedServerId && item.session.name === activeSessionName;
-    const flatIndex = orderedFlat.indexOf(item);
-    const isKeyboardFocused = flatIndex === focusedIdx;
+    const isKeyboardFocused = focusedSessionKey === itemKey;
+    const key = sessionCacheKey(item.serverId, item.session.name);
+    const turnsResp = turnsCache[key];
+    const tui = turnsResp?.tui_state;
+    const effectiveStatus = item.effectiveStatus;
+    const liveModel = (turnsResp?.live_model || item.session.model || '').trim();
+
+    const isAlertStatus =
+      effectiveStatus === 'starting' || effectiveStatus === 'exited';
+
+    let dotClass: string = effectiveStatus;
+    if (
+      !isAlertStatus &&
+      effectiveStatus !== 'waiting_permission' &&
+      effectiveStatus !== 'blocked' &&
+      effectiveStatus !== 'needs_attention' &&
+      (tui?.status === 'thinking' || tui?.status === 'tool' || tui?.status === 'streaming')
+    ) {
+      dotClass = 'running';
+    }
+
+    const liveStatusLabel = (() => {
+      if (tui?.status === 'waiting_permission') return t('topbar.tuiWaitingPermission');
+      if (tui?.status === 'thinking') return t('topbar.tuiThinking');
+      if (tui?.status === 'tool') return t('topbar.tuiTool');
+      if (tui?.status === 'streaming') return t('topbar.tuiStreaming');
+      if (tui?.status === 'error') return t('topbar.tuiError');
+      if (effectiveStatus in STATUS_LABELS) return t(`status.${effectiveStatus}`);
+      return t('status.idle');
+    })();
+
+    const isBusyTui =
+      !isAlertStatus &&
+      (tui?.status === 'thinking' || tui?.status === 'tool' || tui?.status === 'streaming');
+
+    return (
+      <button
+        key={itemKey}
+        type="button"
+        className={`secretary-hero-card ${isActive ? 'active' : ''}`}
+        data-testid="secretary-hero-card"
+        style={
+          isKeyboardFocused && !isActive
+            ? { borderColor: 'var(--accent)' }
+            : undefined
+        }
+        onClick={() =>
+          void selectSession(item.serverId, item.session.name, {
+            resetBreadcrumbs: true,
+          })
+        }
+      >
+        <div className="secretary-hero-top">
+          <span className="session-name">
+            <span className={`status-dot ${dotClass}`} />
+            <span className="session-name-text" title={item.session.name}>
+              {item.session.name}
+            </span>
+            <span
+              className="tag session-badge secretary-role-tag"
+              title={t('sidebar.secretaryTag')}
+            >
+              <Sparkles size={10} aria-hidden="true" />
+              <span>{t('sidebar.secretaryControlTag')}</span>
+            </span>
+          </span>
+
+          <span className="secretary-hero-badges">
+            {pendingDecisionsCount > 0 && (
+              <span
+                className="tag warn session-badge secretary-decisions-badge"
+                data-testid="secretary-decisions-badge"
+                title={t('sidebar.pendingDecisionsTitle', {
+                  count: pendingDecisionsCount,
+                })}
+              >
+                {t('sidebar.pendingDecisionsBadge', { count: pendingDecisionsCount })}
+              </span>
+            )}
+            {item.session.pending_dialog ? (
+              <span className="tag warn session-badge" title={t('sidebar.approvalTitle')}>
+                <ShieldAlert size={11} style={{ flexShrink: 0 }} />
+                <span>{t('sidebar.approvalTag')}</span>
+              </span>
+            ) : effectiveStatus === 'starting' ? (
+              <span
+                className="tag starting session-badge"
+                data-testid="session-status-badge"
+                title={t('status.starting')}
+              >
+                {t('status.starting')}
+              </span>
+            ) : effectiveStatus === 'exited' ? (
+              <span
+                className="tag exited session-badge"
+                data-testid="session-status-badge"
+                title={t('status.exited')}
+              >
+                {t('status.exited')}
+              </span>
+            ) : (
+              <span
+                className={`secretary-live-status ${isBusyTui ? 'busy' : effectiveStatus}`}
+                data-testid="secretary-live-status"
+              >
+                {liveStatusLabel}
+              </span>
+            )}
+          </span>
+        </div>
+
+        <div className="secretary-hero-meta">
+          <span className="secretary-engine-chip">{item.session.engine}</span>
+          {liveModel && (
+            <span className="secretary-model-text mono" title={liveModel}>
+              {liveModel}
+            </span>
+          )}
+          {item.session.host && (
+            <span className="tag host">--host {item.session.host}</span>
+          )}
+        </div>
+
+        {item.session.summary && (
+          <div className="session-summary secretary-hero-summary">
+            {item.session.summary}
+          </div>
+        )}
+      </button>
+    );
+  };
+
+  const renderWorkerNode = (item: GroupedItem, showProjectTag = false) => {
+    const itemKey = `${item.serverId}::${item.session.name}`;
+    const isActive =
+      item.serverId === selectedServerId && item.session.name === activeSessionName;
+    const isKeyboardFocused = focusedSessionKey === itemKey;
     const parentWorker = getWorkerParentName(item.session);
     const depth = item.depth ?? 0;
     const key = sessionCacheKey(item.serverId, item.session.name);
-    const effectiveStatus = resolveEffectiveSessionStatus(
-      item.session,
-      turnsCache[key],
-    );
+    const effectiveStatus = item.effectiveStatus;
     const insp = inspectorCache[key];
     const delegatedChildCount = item.session.children?.length ?? 0;
     const internalSubtaskCount = Math.max(
@@ -463,178 +702,200 @@ export const SessionSidebar: React.FC = React.memo(() => {
       (item.session.active_subtask_count ?? 0) > 0 ||
       Boolean(insp?.subtasks?.some((st) => st.status === 'running')) ||
       Boolean(turnsCache[key]?.live_subtasks?.some((st) => st.status === 'running'));
+    const projectLabel = showProjectTag ? resolveProjectName(item.session) : '';
 
     return (
-      <button
-        key={`${item.serverId}::${item.session.name}`}
-        type="button"
-        className={`session-item ${isActive ? 'active' : ''} ${
-          depth > 0 ? 'is-subtask' : ''
-        }`}
-        data-delegated-by={parentWorker || undefined}
-        style={{
-          ...(depth > 0 ? { marginLeft: depth * 14, width: `calc(100% - ${depth * 14}px)` } : {}),
-          ...(isKeyboardFocused && !isActive ? { borderColor: 'var(--accent)' } : {}),
-        }}
-        onClick={() =>
-          void selectSession(item.serverId, item.session.name, {
-            resetBreadcrumbs: true,
-          })
-        }
+      <div
+        key={itemKey}
+        className={`tree-node-row ${depth > 0 ? 'is-nested' : ''}`}
+        data-tree-depth={depth}
+        style={depth > 0 ? { paddingLeft: depth * 14 } : undefined}
       >
-        <div className="session-item-top">
-          <span className="session-name">
-            {depth > 0 && (
-              <CornerDownRight
-                size={11}
-                className="subtask-tree-icon"
-                aria-hidden="true"
-              />
-            )}
-            <span className={`status-dot ${effectiveStatus}`} />
-            <span className="session-name-text" title={item.session.name}>
-              {item.session.name}
-            </span>
-            {item.session.role === 'secretary' && (
-              <span className="tag session-badge">{t('sidebar.secretaryTag')}</span>
-            )}
-          </span>
-          {item.session.pending_dialog ? (
-            <span className="tag warn session-badge" title={t('sidebar.approvalTitle')}>
-              <ShieldAlert size={11} style={{ flexShrink: 0 }} />
-              <span>{t('sidebar.approvalTag')}</span>
-            </span>
-          ) : effectiveStatus === 'starting' ? (
-            <span
-              className="tag starting session-badge"
-              data-testid="session-status-badge"
-              title={t('status.starting')}
-            >
-              {t('status.starting')}
-            </span>
-          ) : effectiveStatus === 'exited' ? (
-            <span
-              className="tag exited session-badge"
-              data-testid="session-status-badge"
-              title={t('status.exited')}
-            >
-              {t('status.exited')}
-            </span>
-          ) : item.session.status === 'done' ||
-            item.session.raw_state?.toUpperCase() === 'DONE' ? (
-            <span className="tag ok session-badge" title={t('sidebar.doneTitle')}>
-              DONE
-            </span>
-          ) : null}
-        </div>
-
-        <div className="session-meta-row">
-          <span>{item.session.engine}</span>
-          {parentWorker && (
-            <span className="tag subtask-parent-tag">
-              <CornerDownRight size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
-              {t('sidebar.delegatedByTag', { parent: parentWorker })}
-            </span>
-          )}
-          {totalSubtaskCount > 0 && item.session.role !== 'secretary' && (
-            <span
-              className={`tag subtask-count-tag ${hasRunningSubtask ? 'running' : ''}`}
-              title={t('sidebar.subtasksTitle', { count: totalSubtaskCount })}
-            >
-              <GitFork size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
-              {t('sidebar.subtasksBadge', { count: totalSubtaskCount })}
-            </span>
-          )}
-          {item.session.worktree_name && (
-            <span className="tag mono">
-              <GitBranch size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
-              {item.session.worktree_name}
-            </span>
-          )}
-          {item.session.host && (
-            <span className="tag host">--host {item.session.host}</span>
-          )}
-        </div>
-
-        {item.session.summary && (
-          <div className="session-summary">{item.session.summary}</div>
-        )}
-      </button>
-    );
-  };
-
-  const renderGroup = (group: RenderedSessionGroup) => {
-    if (normalizedGroupBy === 'status') {
-      return (
-        <div
-          key={group.id}
-          className={`sidebar-group ${group.collapsed ? 'collapsed' : 'expanded'}`}
-          data-status-group={group.id}
-          data-collapsed={group.collapsed ? 'true' : 'false'}
+        <button
+          type="button"
+          className={`session-item tree-worker-item ${isActive ? 'active' : ''} ${
+            depth > 0 ? 'is-subtask' : ''
+          }`}
+          data-delegated-by={parentWorker || undefined}
+          style={
+            isKeyboardFocused && !isActive
+              ? { borderColor: 'var(--accent)' }
+              : undefined
+          }
+          onClick={() =>
+            void selectSession(item.serverId, item.session.name, {
+              resetBreadcrumbs: true,
+            })
+          }
         >
-          <button
-            type="button"
-            className={`group-heading group-heading-btn ${
-              group.collapsed ? 'collapsed' : 'expanded'
-            }`}
-            aria-expanded={!group.collapsed}
-            aria-label={`${group.label} ${group.items.length}`}
-            title={
-              group.collapsed
-                ? t('sidebar.groupExpandTitle', { label: group.label })
-                : t('sidebar.groupCollapseTitle', { label: group.label })
-            }
-            onClick={() => toggleStatusGroup(group.id)}
-          >
-            <span className="group-heading-left">
-              {group.collapsed ? (
-                <ChevronRight
-                  size={12}
-                  className="group-chevron"
-                  aria-hidden="true"
-                />
-              ) : (
-                <ChevronDown
-                  size={12}
-                  className="group-chevron"
+          <div className="session-item-top">
+            <span className="session-name">
+              {depth > 0 && (
+                <CornerDownRight
+                  size={11}
+                  className="subtask-tree-icon"
                   aria-hidden="true"
                 />
               )}
-              <span
-                className={`status-dot ${group.status || ''}`}
-                aria-hidden="true"
-              />
-              <span className="group-heading-label">{group.label}</span>
-              {hasActiveSearch && group.prefCollapsed && (
-                <span className="group-search-hint">{t('sidebar.searchHit')}</span>
-              )}
+              <span className={`status-dot ${effectiveStatus}`} />
+              <span className="session-name-text" title={item.session.name}>
+                {item.session.name}
+              </span>
             </span>
-            <span className="group-count-badge">{group.items.length}</span>
-          </button>
+            {item.session.pending_dialog ? (
+              <span className="tag warn session-badge" title={t('sidebar.approvalTitle')}>
+                <ShieldAlert size={11} style={{ flexShrink: 0 }} />
+                <span>{t('sidebar.approvalTag')}</span>
+              </span>
+            ) : effectiveStatus === 'blocked' ? (
+              <span
+                className="tag danger session-badge"
+                title={t('status.blocked')}
+              >
+                {t('status.blocked')}
+              </span>
+            ) : effectiveStatus === 'starting' ? (
+              <span
+                className="tag starting session-badge"
+                data-testid="session-status-badge"
+                title={t('status.starting')}
+              >
+                {t('status.starting')}
+              </span>
+            ) : effectiveStatus === 'exited' ? (
+              <span
+                className="tag exited session-badge"
+                data-testid="session-status-badge"
+                title={t('status.exited')}
+              >
+                {t('status.exited')}
+              </span>
+            ) : item.session.status === 'done' ||
+              item.session.raw_state?.toUpperCase() === 'DONE' ? (
+              <span className="tag ok session-badge" title={t('sidebar.doneTitle')}>
+                DONE
+              </span>
+            ) : null}
+          </div>
 
-          {!group.collapsed && group.items.map(renderSessionCard)}
-        </div>
-      );
-    }
+          <div className="session-meta-row">
+            <span>{item.session.engine}</span>
+            {projectLabel && (
+              <span className="tag tree-project-chip">
+                <FolderGit2 size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
+                {projectLabel}
+              </span>
+            )}
+            {parentWorker && (
+              <span className="tag subtask-parent-tag">
+                <CornerDownRight size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
+                {t('sidebar.delegatedByTag', { parent: parentWorker })}
+              </span>
+            )}
+            {totalSubtaskCount > 0 && (
+              <span
+                className={`tag subtask-count-tag ${hasRunningSubtask ? 'running' : ''}`}
+                title={t('sidebar.subtasksTitle', { count: totalSubtaskCount })}
+              >
+                <GitFork size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
+                {t('sidebar.subtasksBadge', { count: totalSubtaskCount })}
+              </span>
+            )}
+            {(item.session.worktree_name || item.session.branch) && (
+              <span className="tag mono">
+                <GitBranch size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+                {item.session.worktree_name || item.session.branch}
+              </span>
+            )}
+            {item.session.host && (
+              <span className="tag host">--host {item.session.host}</span>
+            )}
+          </div>
 
-    return (
-      <div key={group.id} className="sidebar-group">
-        <div className="group-heading">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <FolderGit2 size={12} />
-            <span>{group.label}</span>
-          </span>
-          <span>{group.items.length}</span>
-        </div>
-
-        {group.items.map(renderSessionCard)}
+          {item.session.summary && (
+            <div className="session-summary">{item.session.summary}</div>
+          )}
+        </button>
       </div>
     );
   };
 
+  const renderProjectGroup = (group: ProjectTreeGroup) => {
+    return (
+      <div
+        key={group.id}
+        className={`sidebar-group project-tree-group ${
+          group.collapsed ? 'collapsed' : 'expanded'
+        }`}
+        data-project-group={group.id}
+        data-collapsed={group.collapsed ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          className={`group-heading group-heading-btn project-tree-heading ${
+            group.collapsed ? 'collapsed' : 'expanded'
+          }`}
+          aria-expanded={!group.collapsed}
+          aria-label={`${group.label} ${group.items.length}`}
+          title={
+            group.collapsed
+              ? t('sidebar.projectExpandTitle', { label: group.label })
+              : t('sidebar.projectCollapseTitle', { label: group.label })
+          }
+          onClick={() => toggleProjectGroup(group.id)}
+        >
+          <span className="group-heading-left">
+            {group.collapsed ? (
+              <ChevronRight size={12} className="group-chevron" aria-hidden="true" />
+            ) : (
+              <ChevronDown size={12} className="group-chevron" aria-hidden="true" />
+            )}
+            <FolderGit2 size={12} className="project-folder-icon" aria-hidden="true" />
+            <span className="group-heading-label" title={group.label}>
+              {group.label}
+            </span>
+            {hasActiveSearch && group.prefCollapsed && (
+              <span className="group-search-hint">{t('sidebar.searchHit')}</span>
+            )}
+          </span>
+          <span className="project-heading-right">
+            {group.attentionCount > 0 ? (
+              <span
+                className="project-state-dot attention"
+                aria-hidden="true"
+              />
+            ) : group.activeCount > 0 ? (
+              <span
+                className="project-state-dot running"
+                aria-hidden="true"
+              />
+            ) : null}
+            <span className="group-count-badge">{group.items.length}</span>
+          </span>
+        </button>
+
+        {!group.collapsed && (
+          <div className="project-tree-children" role="group" aria-label={group.label}>
+            {group.items.map((item) => renderWorkerNode(item))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const hasEmptySearch =
+    hasActiveSearch && activeWorkers.length === 0 && shelvedWorkers.length === 0;
+  const hasEmptyFocus =
+    !hasActiveSearch &&
+    focusOnly &&
+    activeWorkers.length === 0 &&
+    shelvedWorkers.length === 0;
+  const hasEmptyActiveTree =
+    !hasActiveSearch && !focusOnly && activeProjectGroups.length === 0;
+
   return (
     <aside className="session-sidebar" aria-label={t('sidebar.ariaLabel')}>
-      <div className="sidebar-header">
+      <div className="sidebar-header-top">
         <div className="sidebar-title-row">
           <div className="sidebar-title">
             <span>
@@ -654,7 +915,19 @@ export const SessionSidebar: React.FC = React.memo(() => {
             <PanelLeftClose size={13} />
           </button>
         </div>
+      </div>
 
+      {pinnedSecretaries.length > 0 && (
+        <div
+          className="sidebar-pinned-secretary"
+          aria-label={t('sidebar.pinnedSecretaryAria')}
+          data-testid="pinned-secretary-section"
+        >
+          {pinnedSecretaries.map(renderSecretaryHeroCard)}
+        </div>
+      )}
+
+      <div className="sidebar-controls">
         <div className="sidebar-search-row">
           <Search size={13} className="sidebar-search-icon" aria-hidden="true" />
           <input
@@ -694,31 +967,6 @@ export const SessionSidebar: React.FC = React.memo(() => {
           )}
         </div>
 
-        <div
-          className="segmented"
-          style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}
-          role="tablist"
-          aria-label={t('sidebar.groupByAria')}
-        >
-          {(
-            [
-              ['project', t('sidebar.groupProject')],
-              ['status', t('sidebar.groupStatus')],
-            ] as Array<[GroupByMode, string]>
-          ).map(([val, label]) => (
-            <button
-              key={val}
-              type="button"
-              role="tab"
-              aria-selected={normalizedGroupBy === val}
-              className={normalizedGroupBy === val ? 'active' : ''}
-              onClick={() => setGroupBy(val)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
         <div className="sidebar-attention-controls">
           <button
             type="button"
@@ -749,7 +997,7 @@ export const SessionSidebar: React.FC = React.memo(() => {
       </div>
 
       <div className="sidebar-list">
-        {pinnedSecretaries.length === 0 && groups.length === 0 && hasActiveSearch && (
+        {hasEmptySearch && (
           <div className="sidebar-empty-focus">
             <div>{t('sidebar.emptySearch', { query: filterQuery.trim() })}</div>
             <button
@@ -761,46 +1009,113 @@ export const SessionSidebar: React.FC = React.memo(() => {
             </button>
           </div>
         )}
-        {pinnedSecretaries.length === 0 &&
-          groups.length === 0 &&
-          !hasActiveSearch &&
-          focusOnly && (
-            <div className="sidebar-empty-focus">
-              <div>{t('sidebar.emptyFocus')}</div>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={toggleFocusOnly}
-              >
-                {t('sidebar.showAllSessions')}
-              </button>
-            </div>
-          )}
 
-        {pinnedSecretaries.length > 0 && (
+        {hasEmptyFocus && (
+          <div className="sidebar-empty-focus">
+            <div>{t('sidebar.emptyFocus')}</div>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={toggleFocusOnly}
+            >
+              {t('sidebar.showAllSessions')}
+            </button>
+          </div>
+        )}
+
+        {hasEmptyActiveTree && (
           <div
-            className="sidebar-pinned-secretary"
-            aria-label={t('sidebar.pinnedSecretaryAria')}
-            data-testid="pinned-secretary-section"
+            className="sidebar-empty-active"
+            data-testid="sidebar-empty-active"
           >
-            {pinnedSecretaries.map(renderSessionCard)}
+            {t('sidebar.emptyActiveProjects')}
           </div>
         )}
 
-        {expandedGroups.length > 0 && (
-          <div className="sidebar-expanded-groups">
-            {expandedGroups.map(renderGroup)}
-          </div>
-        )}
-
-        {collapsedGroups.length > 0 && (
+        {activeProjectGroups.length > 0 && (
           <div
-            className={`sidebar-collapsed-groups ${
-              expandedGroups.length > 0 ? 'has-divider' : ''
+            className="sidebar-project-tree"
+            aria-label={t('sidebar.projectTreeAria')}
+            data-testid="project-tree-section"
+          >
+            {activeProjectGroups.map(renderProjectGroup)}
+          </div>
+        )}
+
+        {shelvedWorkers.length > 0 && (
+          <div
+            className={`sidebar-shelved-section ${
+              activeProjectGroups.length > 0 || hasEmptyActiveTree ? 'has-divider' : ''
             }`}
-            aria-label={t('sidebar.collapsedGroupsAria')}
+            aria-label={t('sidebar.shelvedSectionAria')}
+            data-testid="shelved-tree-section"
+            data-collapsed={shelvedCollapsed ? 'true' : 'false'}
           >
-            {collapsedGroups.map(renderGroup)}
+            <button
+              type="button"
+              className={`group-heading group-heading-btn shelved-tree-heading ${
+                shelvedCollapsed ? 'collapsed' : 'expanded'
+              }`}
+              aria-expanded={!shelvedCollapsed}
+              aria-label={`${t('status.shelved')} (${shelvedWorkers.length})`}
+              title={
+                shelvedCollapsed
+                  ? t('sidebar.shelvedExpandTitle')
+                  : t('sidebar.shelvedCollapseTitle')
+              }
+              onClick={toggleShelvedSection}
+            >
+              <span className="group-heading-left">
+                {shelvedCollapsed ? (
+                  <ChevronRight size={12} className="group-chevron" aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={12} className="group-chevron" aria-hidden="true" />
+                )}
+                <span className="status-dot shelved" aria-hidden="true" />
+                <span className="group-heading-label">{t('status.shelved')}</span>
+                {hasActiveSearch && shelvedPrefCollapsed && (
+                  <span className="group-search-hint">{t('sidebar.searchHit')}</span>
+                )}
+              </span>
+              <span className="group-count-badge">{shelvedWorkers.length}</span>
+            </button>
+
+            {!shelvedCollapsed && (
+              <div className="shelved-tree-body">
+                {shelvedProjectGroups.length > 1 ? (
+                  shelvedProjectGroups.map((subGroup) => (
+                    <div
+                      key={subGroup.id}
+                      className="shelved-subproject-group"
+                      data-shelved-project={subGroup.id}
+                    >
+                      <div className="shelved-subproject-heading">
+                        <FolderGit2
+                          size={11}
+                          className="project-folder-icon"
+                          aria-hidden="true"
+                        />
+                        <span className="group-heading-label" title={subGroup.label}>
+                          {subGroup.label}
+                        </span>
+                        <span className="shelved-subproject-count">
+                          {subGroup.items.length}
+                        </span>
+                      </div>
+                      <div className="project-tree-children">
+                        {subGroup.items.map((item) => renderWorkerNode(item))}
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="project-tree-children">
+                    {shelvedProjectGroups[0]?.items.map((item) =>
+                      renderWorkerNode(item, true),
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

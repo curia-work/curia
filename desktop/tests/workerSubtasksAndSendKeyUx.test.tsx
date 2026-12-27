@@ -225,8 +225,9 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-cc-parser');
     });
 
-    // 4. Switch to an empty worker (docs-cleanup) where RightInspector starts hidden,
+    // 4. Switch to an empty shelved worker (docs-cleanup) where RightInspector starts hidden,
     //    then receive live WS `inspector.updated` with Claude subagent + steps -> RightInspector opens immediately!
+    fireEvent.click(within(sidebar).getByRole('button', { name: /已搁置/ }));
     fireEvent.click(within(sidebar).getByRole('button', { name: /docs-cleanup/ }));
     await waitFor(() => {
       expect(useWorkbenchStore.getState().activeSessionName).toBe('docs-cleanup');
@@ -347,30 +348,23 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     expect(projectChildCards[0]).toHaveClass('is-subtask');
     expect(projectChildCards[0]).toHaveTextContent('为 as-tmux-core');
 
-    // Multi-server grouping tab is removed in single-secretary mode
+    // Legacy Server / Status grouping tabs are removed in favor of the unified project tree
     expect(within(sidebar).queryByRole('tab', { name: '服务器' })).not.toBeInTheDocument();
+    expect(within(sidebar).queryByRole('tab', { name: '状态' })).not.toBeInTheDocument();
 
-    // 2. Status grouping: delegated child appears once with parent tag, click navigates cleanly, and group collapse/expand works
-    fireEvent.click(within(sidebar).getByRole('tab', { name: '状态' }));
-    const statusChildCards = within(sidebar).getAllByRole('button', {
-      name: /^as-tmux-cc-parser\b/,
-    });
-    expect(statusChildCards).toHaveLength(1);
-    expect(statusChildCards[0]).toHaveTextContent('为 as-tmux-core');
-
-    fireEvent.click(statusChildCards[0]);
+    // 2. Clicking delegated child navigates cleanly, and collapsing/expanding its project node hides/restores it
+    fireEvent.click(projectChildCards[0]);
     await waitFor(() => {
       expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-cc-parser');
     });
 
-    // Collapse and re-expand the status group containing as-tmux-cc-parser
-    const runningGroup = sidebar.querySelector('[data-status-group="running"]') as HTMLElement;
-    expect(runningGroup).toBeTruthy();
-    const toggleBtn = within(runningGroup).getByRole('button', { expanded: true });
+    const curiaGroup = sidebar.querySelector('[data-project-group="curia"]') as HTMLElement;
+    expect(curiaGroup).toBeTruthy();
+    const toggleBtn = within(curiaGroup).getByRole('button', { expanded: true });
     fireEvent.click(toggleBtn);
     expect(within(sidebar).queryByRole('button', { name: /^as-tmux-cc-parser\b/ })).toBeNull();
     fireEvent.click(
-      within(sidebar.querySelector('[data-status-group="running"]') as HTMLElement).getByRole(
+      within(sidebar.querySelector('[data-project-group="curia"]') as HTMLElement).getByRole(
         'button',
         { expanded: false },
       ),

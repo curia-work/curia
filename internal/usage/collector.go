@@ -125,16 +125,41 @@ var (
 	histFileDateRe = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})(?:[^0-9]|$)`)
 )
 
+// CollectorStats tracks cache hits, parses, and stale-file skips on a Collector.
+type CollectorStats struct {
+	DBOpens      int64
+	JSONLReads   int64
+	CacheHits    int64
+	SkippedStale int64
+}
+
+const staleMtimeSkewMargin = 1 * time.Minute
+
+func staleSinceCutoff(since *time.Time) (time.Time, bool) {
+	if since == nil {
+		return time.Time{}, false
+	}
+	return since.Add(-staleMtimeSkewMargin), true
+}
+
 // Collector is a thread-safe incremental usage and context collector for agy, claude, codex, and cursor.
 type Collector struct {
-	mu              sync.Mutex
-	maxCache        int
-	todaySummaryTTL time.Duration
-	agyDBCache      map[string]*AgyDBRecord
-	agyJSONLCache   map[string]*jsonlCacheRec
+	mu               sync.Mutex
+	maxCache         int
+	todaySummaryTTL  time.Duration
+	agyDBCache       map[string]*AgyDBRecord
+	agyJSONLCache    map[string]*jsonlCacheRec
 	claudeJSONLCache map[string]*jsonlCacheRec
-	codexJSONLCache map[string]*jsonlCacheRec
-	todayCache      map[string]todayCacheEntry
+	codexJSONLCache  map[string]*jsonlCacheRec
+	todayCache       map[string]todayCacheEntry
+	stats            CollectorStats
+}
+
+// Stats returns a snapshot of cache hit / disk read / stale skip counters.
+func (c *Collector) Stats() CollectorStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stats
 }
 
 // NewCollector creates a new UsageMetricsCollector with sensible defaults.
@@ -353,6 +378,7 @@ func (c *Collector) readAgyJSONL(path string, st os.FileInfo) *jsonlCacheRec {
 	c.mu.Lock()
 	seen := c.agyJSONLCache[path]
 	if seen != nil && seen.ino == ino && seen.mtimeNS == mtime && seen.size == size {
+		c.stats.CacheHits++
 		c.mu.Unlock()
 		return seen
 	}
@@ -368,6 +394,7 @@ func (c *Collector) readAgyJSONL(path string, st os.FileInfo) *jsonlCacheRec {
 		latestCtx = seen.latestCtx
 		latestModel = seen.latestModel
 	}
+	c.stats.JSONLReads++
 	c.mu.Unlock()
 
 	raw, err := readFileRange(path, startOffset, size)
@@ -458,6 +485,7 @@ func (c *Collector) readClaudeJSONL(path string, st os.FileInfo) *jsonlCacheRec 
 	c.mu.Lock()
 	seen := c.claudeJSONLCache[path]
 	if seen != nil && seen.ino == ino && seen.mtimeNS == mtime && seen.size == size {
+		c.stats.CacheHits++
 		c.mu.Unlock()
 		return seen
 	}
@@ -476,6 +504,7 @@ func (c *Collector) readClaudeJSONL(path string, st os.FileInfo) *jsonlCacheRec 
 		latestCtx = seen.latestCtx
 		latestModel = seen.latestModel
 	}
+	c.stats.JSONLReads++
 	c.mu.Unlock()
 
 	raw, err := readFileRange(path, startOffset, size)
@@ -575,6 +604,7 @@ func (c *Collector) readCodexJSONL(path string, st os.FileInfo) *jsonlCacheRec {
 	c.mu.Lock()
 	seen := c.codexJSONLCache[path]
 	if seen != nil && seen.ino == ino && seen.mtimeNS == mtime && seen.size == size {
+		c.stats.CacheHits++
 		c.mu.Unlock()
 		return seen
 	}
@@ -599,6 +629,7 @@ func (c *Collector) readCodexJSONL(path string, st os.FileInfo) *jsonlCacheRec {
 			reportedWindow = &v
 		}
 	}
+	c.stats.JSONLReads++
 	c.mu.Unlock()
 
 	raw, err := readFileRange(path, startOffset, size)
@@ -798,15 +829,24 @@ func findCodexRollout(sid string, codexDirs []string) (string, os.FileInfo, bool
 }
 
 func (c *Collector) collectRawSession(engine, sid, transcriptPath, agyDir string, claudeDirs, codexDirs, extraRoots []string) *rawSessionUsage {
+	return c.collectRawSessionSince(engine, sid, transcriptPath, agyDir, claudeDirs, codexDirs, extraRoots, nil)
+}
+
+func (c *Collector) collectRawSessionSince(engine, sid, transcriptPath, agyDir string, claudeDirs, codexDirs, extraRoots []string, since *time.Time) *rawSessionUsage {
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	sid = strings.TrimSpace(sid)
+	cutoff, hasCutoff := staleSinceCutoff(since)
 
 	switch eng {
 	case "agy":
 		if isSafeSessionID(sid) && agyDir != "" {
 			cand := filepath.Join(agyDir, "conversations", sid+".db")
 			if sp, st, ok := safeFileInRoots(cand, []string{agyDir}); ok {
-				if rec := c.readAgyDBWithStat(sp, st); rec != nil && rec.HasUsage {
+				if hasCutoff && agyDBEffectiveModTime(sp, st).Before(cutoff) {
+					c.mu.Lock()
+					c.stats.SkippedStale++
+					c.mu.Unlock()
+				} else if rec := c.readAgyDBWithStat(sp, st); rec != nil && rec.HasUsage {
 					return &rawSessionUsage{
 						buckets:     rec.Buckets,
 						totals:      rec.Totals,
@@ -828,6 +868,12 @@ func (c *Collector) collectRawSession(engine, sid, transcriptPath, agyDir string
 			tpath, tst, ok = safeFileInRoots(cand, []string{agyDir})
 		}
 		if ok {
+			if hasCutoff && tst.ModTime().Before(cutoff) {
+				c.mu.Lock()
+				c.stats.SkippedStale++
+				c.mu.Unlock()
+				return nil
+			}
 			if rec := c.readAgyJSONL(tpath, tst); rec != nil && rec.hasUsage {
 				return &rawSessionUsage{
 					buckets:     rec.buckets,
@@ -853,6 +899,12 @@ func (c *Collector) collectRawSession(engine, sid, transcriptPath, agyDir string
 		if !ok {
 			return nil
 		}
+		if hasCutoff && mainSt.ModTime().Before(cutoff) {
+			c.mu.Lock()
+			c.stats.SkippedStale++
+			c.mu.Unlock()
+			return nil
+		}
 		mainRec := c.readClaudeJSONL(mainPath, mainSt)
 		if mainRec == nil {
 			return nil
@@ -875,6 +927,12 @@ func (c *Collector) collectRawSession(engine, sid, transcriptPath, agyDir string
 						continue
 					}
 					if sp, sst, ok := safeFileInRoots(filepath.Join(subDir, e.Name()), subRoots); ok {
+						if hasCutoff && sst.ModTime().Before(cutoff) {
+							c.mu.Lock()
+							c.stats.SkippedStale++
+							c.mu.Unlock()
+							continue
+						}
 						if srec := c.readClaudeJSONL(sp, sst); srec != nil {
 							for k, v := range srec.buckets {
 								cur := mergedBuckets[k]
@@ -913,6 +971,12 @@ func (c *Collector) collectRawSession(engine, sid, transcriptPath, agyDir string
 			rPath, rSt, ok = findCodexRollout(sid, codexDirs)
 		}
 		if !ok {
+			return nil
+		}
+		if hasCutoff && rSt.ModTime().Before(cutoff) {
+			c.mu.Lock()
+			c.stats.SkippedStale++
+			c.mu.Unlock()
 			return nil
 		}
 		crec := c.readCodexJSONL(rPath, rSt)
@@ -1174,10 +1238,10 @@ func (c *Collector) CollectTodaySummary(opts TodaySummaryOptions) TodaySummary {
 		var raw *rawSessionUsage
 		switch cd.engine {
 		case "agy", "claude", "codex":
-			raw = c.collectRawSession(cd.engine, cd.sid, cd.tpath, opts.AgyDir, opts.ClaudeDirs, cd.codexDirs, []string{opts.Home})
+			raw = c.collectRawSessionSince(cd.engine, cd.sid, cd.tpath, opts.AgyDir, opts.ClaudeDirs, cd.codexDirs, []string{opts.Home}, &today)
 		default:
 			for _, probe := range []string{"claude", "agy", "codex"} {
-				raw = c.collectRawSession(probe, cd.sid, cd.tpath, opts.AgyDir, opts.ClaudeDirs, cd.codexDirs, []string{opts.Home})
+				raw = c.collectRawSessionSince(probe, cd.sid, cd.tpath, opts.AgyDir, opts.ClaudeDirs, cd.codexDirs, []string{opts.Home}, &today)
 				if raw != nil {
 					break
 				}

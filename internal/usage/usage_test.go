@@ -308,3 +308,128 @@ func TestBudgetAndAgyQuota(t *testing.T) {
 		t.Fatalf("expected 7d=95%%, got %+v", q.Buckets[1])
 	}
 }
+
+func TestCollectorSkipsStaleFilesAndReusesCache(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "curia")
+	agyDir := filepath.Join(root, "agy")
+	claudeDir := filepath.Join(root, "claude")
+	if err := os.MkdirAll(filepath.Join(agyDir, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(claudeDir, "projects", "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Truncate(time.Minute)
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	staleTime := startOfDay.Add(-48 * time.Hour)
+
+	createAgyDB := func(sid string, ts time.Time) string {
+		dbPath := filepath.Join(agyDir, "conversations", sid+".db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = db.Exec("PRAGMA journal_mode=WAL")
+		_, _ = db.Exec("CREATE TABLE gen_metadata (data BLOB)")
+		_, _ = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")
+		genMeta := pbFieldBytes(1, append(pbFieldBytes(4, pbFieldVarint(1, 1)), pbFieldBytes(19, []byte("gemini-4-neon-high"))...))
+		_, _ = db.Exec("INSERT INTO gen_metadata (data) VALUES (?)", genMeta)
+		tsBlob := pbFieldVarint(1, uint64(ts.Unix()))
+		usageBlob := append(pbFieldVarint(1, 1), pbFieldVarint(2, 5000)...)
+		usageBlob = append(usageBlob, pbFieldVarint(3, 1000)...)
+		usageBlob = append(usageBlob, pbFieldVarint(5, 20000)...)
+		usageBlob = append(usageBlob, pbFieldBytes(7, []byte("resp-"+sid))...)
+		stepMeta := append(pbFieldBytes(1, tsBlob), pbFieldBytes(9, usageBlob)...)
+		_, _ = db.Exec("INSERT INTO steps (idx, metadata) VALUES (0, ?)", stepMeta)
+		_ = db.Close()
+		return dbPath
+	}
+
+	// 1. Stale agy DB (mtime 2 days before today) -> must be skipped without opening SQLite.
+	staleDB := createAgyDB("sid-stale", staleTime)
+	_ = os.Remove(staleDB + "-wal")
+	_ = os.Remove(staleDB + "-shm")
+	if err := os.Chtimes(staleDB, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Active agy DB whose main .db mtime is stale, but -wal sidecar was updated today -> must NOT be skipped!
+	walDB := createAgyDB("sid-wal-active", now)
+	if err := os.WriteFile(walDB+"-wal", []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(walDB, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(walDB+"-wal", now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Stale claude JSONL (mtime 2 days before today) -> must be skipped without reading.
+	staleClaude := filepath.Join(claudeDir, "projects", "demo", "claude-stale.jsonl")
+	staleLine := `{"type":"assistant","timestamp":"` + staleTime.Format(time.RFC3339) + `","message":{"id":"m-old","model":"claude-opus-4-7","usage":{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":100}}}` + "\n"
+	if err := os.WriteFile(staleClaude, []byte(staleLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(staleClaude, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Fresh claude JSONL from today -> parsed once, cached on subsequent calls.
+	freshClaude := filepath.Join(claudeDir, "projects", "demo", "claude-today.jsonl")
+	freshLine := `{"type":"assistant","timestamp":"` + now.Format(time.RFC3339) + `","message":{"id":"m-new","model":"claude-opus-4-7","usage":{"input_tokens":2000,"cache_creation_input_tokens":0,"cache_read_input_tokens":8000,"output_tokens":500}}}` + "\n"
+	if err := os.WriteFile(freshClaude, []byte(freshLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	col := NewCollector()
+	opts := OwnerUsageOptions{
+		Home:       home,
+		AgyDir:     agyDir,
+		ClaudeDirs: []string{claudeDir},
+		Since:      &startOfDay,
+		Sessions: []OwnerSession{
+			{Owner: "old-agy", Engine: "agy", SessionID: "sid-stale"},
+			{Owner: "wal-agy", Engine: "agy", SessionID: "sid-wal-active"},
+			{Owner: "old-claude", Engine: "claude", SessionID: "claude-stale"},
+			{Owner: "new-claude", Engine: "claude", SessionID: "claude-today"},
+		},
+	}
+
+	// First scan: stale files skipped, fresh files opened/read once.
+	res1 := col.CollectUsageByOwner(opts)
+	st1 := col.Stats()
+	if st1.DBOpens != 1 {
+		t.Fatalf("expected 1 SQLite DB open (only sid-wal-active), got %+v", st1)
+	}
+	if st1.JSONLReads != 1 {
+		t.Fatalf("expected 1 JSONL read (only claude-today), got %+v", st1)
+	}
+	if st1.SkippedStale < 2 {
+		t.Fatalf("expected >= 2 stale skips, got %+v", st1)
+	}
+	if len(res1["wal-agy"]) == 0 || len(res1["new-claude"]) == 0 {
+		t.Fatalf("expected today usage for wal-agy and new-claude, got %+v", res1)
+	}
+	if len(res1["old-agy"]) != 0 || len(res1["old-claude"]) != 0 {
+		t.Fatalf("expected no today usage for stale owners, got %+v", res1)
+	}
+
+	// Second scan on unchanged files: 0 additional DB opens, 0 additional JSONL reads, 2 cache hits.
+	_ = col.CollectUsageByOwner(opts)
+	st2 := col.Stats()
+	if st2.DBOpens != st1.DBOpens {
+		t.Fatalf("second scan re-opened SQLite DB despite unchanged mtime/size: before=%+v after=%+v", st1, st2)
+	}
+	if st2.JSONLReads != st1.JSONLReads {
+		t.Fatalf("second scan re-read JSONL despite unchanged mtime/size: before=%+v after=%+v", st1, st2)
+	}
+	if st2.CacheHits < 2 {
+		t.Fatalf("expected >= 2 cache hits on second scan, got %+v", st2)
+	}
+}

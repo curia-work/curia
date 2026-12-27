@@ -13,7 +13,8 @@ import {
 } from '../src/components/ReportView';
 import { RightInspector } from '../src/components/RightInspector';
 import {
-  COLLAPSED_STATUS_GROUPS_STORAGE_KEY,
+  COLLAPSED_PROJECTS_STORAGE_KEY,
+  SHELVED_COLLAPSED_STORAGE_KEY,
   SessionSidebar,
 } from '../src/components/SessionSidebar';
 import { useI18nStore } from '../src/i18n';
@@ -80,20 +81,20 @@ function createLiveBridge(overrides?: Partial<DesktopBridge>): DesktopBridge {
   };
 }
 
-function getRenderedStatusGroupOrder(container: HTMLElement): string[] {
-  return Array.from(container.querySelectorAll<HTMLElement>('[data-status-group]')).map(
-    (el) => el.dataset.statusGroup || '',
+function getRenderedProjectOrder(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('[data-project-group]')).map(
+    (el) => el.dataset.projectGroup || '',
   );
 }
 
-describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secretary Right Inspector', () => {
+describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Server Rename & Right Inspector', () => {
   beforeEach(() => {
     localStorage.clear();
     useI18nStore.getState().resetI18nState();
     useReviewStore.getState().resetAll();
     delete window.desktopBridge;
     useWorkbenchStore.setState({
-      groupBy: 'status',
+      groupBy: 'project',
       focusOnly: false,
       settingsModalOpen: false,
       settingsTab: 'appearance',
@@ -110,13 +111,14 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     delete window.desktopBridge;
   });
 
-  it('pins secretary at the very top outside status groups, omits empty idle group, supports collapsible bottom-pinned groups, persistence, and search auto-expand', () => {
+  it('pins secretary hero card above search/controls (immune to search & Focus), removes Project/Status tabs, renders collapsible persistent project tree with delegated sub-workers, and sinks shelved workers to bottom collapsed section', () => {
     useWorkbenchStore.setState({
       mode: 'live',
       activeServerId: 'srv-1',
       selectedServerId: 'srv-1',
       activeSessionName: 'secretary',
       serverOrder: ['srv-1'],
+      // Legacy 'status' value in store must gracefully degrade to project tree without error
       groupBy: 'status',
       servers: {
         'srv-1': {
@@ -135,159 +137,256 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
               home: '/home/dev/.curia',
             },
             sessions: [
-              // Secretary is idle and the ONLY idle session -> must NOT create "待命 0" group
               makeSession({
                 name: 'secretary',
                 role: 'secretary',
+                engine: 'agy',
+                model: 'gemini-4-neon-high',
                 status: 'idle',
                 summary: '主秘书在线待命',
               }),
-              makeSession({ name: 'w-perm', status: 'waiting_permission' }),
-              makeSession({ name: 'w-blocked', status: 'blocked' }),
-              makeSession({ name: 'w-attn', status: 'needs_attention' }),
-              makeSession({ name: 'w-run', status: 'running' }),
-              makeSession({ name: 'w-discuss', status: 'discussing' }),
-              makeSession({ name: 'w-done', status: 'done' }),
-              makeSession({ name: 'w-shelved-1', status: 'shelved', summary: 'ipad 草稿' }),
-              makeSession({ name: 'w-shelved-2', status: 'shelved', summary: 'ccsync 备忘' }),
-              makeSession({ name: 'w-exited', status: 'exited' }),
+              // Project: curia (has waiting_permission + running + delegated child + done)
+              makeSession({
+                name: 'w-done',
+                status: 'done',
+                repo_name: 'curia',
+              }),
+              makeSession({
+                name: 'w-run',
+                status: 'running',
+                repo_name: 'curia',
+              }),
+              makeSession({
+                name: 'w-sub',
+                status: 'running',
+                repo_name: 'curia',
+                delegated_by: 'w-run',
+                summary: '子 worker 测试',
+              }),
+              makeSession({
+                name: 'w-perm',
+                status: 'waiting_permission',
+                pending_dialog: true,
+                repo_name: 'curia',
+              }),
+              // Project: infra-ops (only idle/exited -> lower priority than curia)
+              makeSession({
+                name: 'w-ops-idle',
+                status: 'idle',
+                repo_name: 'infra-ops',
+              }),
+              // Shelved workers across 2 projects -> unified bottom collapsed section
+              makeSession({
+                name: 'w-shelved-1',
+                status: 'shelved',
+                repo_name: 'ipad',
+                summary: 'ipad 草稿',
+              }),
+              makeSession({
+                name: 'w-shelved-2',
+                status: 'shelved',
+                repo_name: 'ccsync',
+                summary: 'ccsync 备忘',
+              }),
             ],
-            decisions: [],
+            decisions: [
+              {
+                id: 'dec-1',
+                number: 1,
+                status: 'pending',
+                question: '是否合并 PR？',
+                details: [],
+                options: [],
+              },
+              {
+                id: 'dec-2',
+                number: 2,
+                status: 'todo',
+                question: '是否发布 Beta？',
+                details: [],
+                options: [],
+              },
+            ],
             todos: [],
             reminders: [],
             updated_at: '2026-12-23T15:00:00Z',
           },
         },
       },
+      turnsCache: {
+        'srv-1::secretary': {
+          session: 'secretary',
+          engine: 'agy',
+          turns: [],
+          tui_state: { status: 'thinking' },
+          live_model: 'gemini-4-neon-high',
+        },
+      },
     });
 
     const { container, unmount } = render(<SessionSidebar />);
 
-    // 1. Secretary is pinned at the very top outside status groups, and empty 待命 group is NOT rendered
+    // 1. No Project / Status segmented tablist remains
+    expect(screen.queryByRole('tablist', { name: '分组维度' })).not.toBeInTheDocument();
+
+    // 2. Secretary hero card is fixed ABOVE search/controls and OUTSIDE .sidebar-list
+    const sidebarAside = container.querySelector('aside.session-sidebar')!;
     const pinned = screen.getByTestId('pinned-secretary-section');
-    expect(within(pinned).getByText('secretary')).toBeInTheDocument();
-    expect(container.querySelector('[data-status-group="idle"]')).toBeNull();
+    const controls = container.querySelector('.sidebar-controls')!;
     const sidebarList = container.querySelector('.sidebar-list')!;
-    expect(sidebarList.firstElementChild).toBe(pinned);
+    expect(pinned.parentElement).toBe(sidebarAside);
+    expect(sidebarList.contains(pinned)).toBe(false);
+    expect(pinned.nextElementSibling).toBe(controls);
+    expect(controls.nextElementSibling).toBe(sidebarList);
 
-    // 2. Default state: shelved is collapsed & placed at the very bottom; all other status groups expanded in priority order
-    expect(getRenderedStatusGroupOrder(container)).toEqual([
-      'waiting_permission',
-      'blocked',
-      'needs_attention',
-      'running',
-      'discussing',
-      'done',
-      'exited',
-      'shelved',
-    ]);
-    const shelvedHeader = screen.getByRole('button', { name: /已搁置 2/ });
-    expect(shelvedHeader).toHaveAttribute('aria-expanded', 'false');
+    // Secretary hero card shows live thinking status, engine+model, and pending decisions badge
+    expect(within(pinned).getByText('secretary')).toBeInTheDocument();
+    expect(within(pinned).getByTestId('secretary-live-status')).toHaveTextContent('思考中');
+    expect(within(pinned).getByTestId('secretary-decisions-badge')).toHaveTextContent('2 待拍板');
+    expect(within(pinned).getByText('gemini-4-neon-high')).toBeInTheDocument();
+
+    // 3. Active project tree orders active/attention project first, sorts workers by priority, and nests delegated child
+    expect(getRenderedProjectOrder(container)).toEqual(['curia', 'infra-ops']);
+    const curiaGroup = container.querySelector('[data-project-group="curia"]') as HTMLElement;
+    const curiaWorkerNames = Array.from(
+      curiaGroup.querySelectorAll('.tree-worker-item .session-name-text'),
+    ).map((el) => el.textContent);
+    expect(curiaWorkerNames).toEqual(['w-perm', 'w-run', 'w-sub', 'w-done']);
+    const subNodeRow = curiaGroup.querySelector('[data-tree-depth="1"]') as HTMLElement;
+    expect(subNodeRow).toBeTruthy();
+    expect(within(subNodeRow).getByText('w-sub')).toBeInTheDocument();
+
+    // 4. Shelved workers are NOT in the active project tree; sunk to bottom & collapsed by default
+    const projectTree = screen.getByTestId('project-tree-section');
+    expect(within(projectTree).queryByText('w-shelved-1')).not.toBeInTheDocument();
+    expect(within(projectTree).queryByText('w-shelved-2')).not.toBeInTheDocument();
+
+    const shelvedSection = screen.getByTestId('shelved-tree-section');
+    expect(shelvedSection).toHaveAttribute('data-collapsed', 'true');
+    const shelvedBtn = within(shelvedSection).getByRole('button', { name: /已搁置 \(2\)/ });
+    expect(shelvedBtn).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('w-shelved-1')).not.toBeInTheDocument();
-    expect(screen.queryByText('w-shelved-2')).not.toBeInTheDocument();
 
-    // 3. Collapse 'running' and 'waiting_permission' -> both sink to the bottom in original relative priority order
-    fireEvent.click(screen.getByRole('button', { name: /运行中 1/ }));
-    expect(screen.queryByText('w-run')).not.toBeInTheDocument();
-    expect(getRenderedStatusGroupOrder(container)).toEqual([
-      'waiting_permission',
-      'blocked',
-      'needs_attention',
-      'discussing',
-      'done',
-      'exited',
-      'running',
-      'shelved',
-    ]);
-
-    fireEvent.click(screen.getByRole('button', { name: /等待审批 1/ }));
-    expect(screen.queryByText('w-perm')).not.toBeInTheDocument();
-    expect(getRenderedStatusGroupOrder(container)).toEqual([
-      'blocked',
-      'needs_attention',
-      'discussing',
-      'done',
-      'exited',
-      'waiting_permission',
-      'running',
-      'shelved',
-    ]);
-
-    // Every collapsed group sits inside the bottom collapsed container
-    const collapsedContainer = screen.getByLabelText('已折叠状态分组');
+    // 5. Collapse 'curia' project node -> hides its children & persists to localStorage
+    const curiaToggle = within(curiaGroup).getByRole('button', { name: /curia 4/ });
+    fireEvent.click(curiaToggle);
+    expect(curiaGroup).toHaveAttribute('data-collapsed', 'true');
+    expect(within(curiaGroup).queryByText('w-perm')).not.toBeInTheDocument();
     expect(
-      Array.from(
-        collapsedContainer.querySelectorAll<HTMLElement>('[data-status-group]'),
-      ).map((el) => el.dataset.statusGroup),
-    ).toEqual(['waiting_permission', 'running', 'shelved']);
+      JSON.parse(localStorage.getItem(COLLAPSED_PROJECTS_STORAGE_KEY) || '[]'),
+    ).toEqual(['curia']);
 
-    // 4. Search filter auto-expands matching collapsed group without losing persisted preference
+    // 6. Search hitting collapsed project OR collapsed shelved auto-expands temporarily, while secretary stays visible
     const filterInput = screen.getByLabelText('筛选会话');
     fireEvent.change(filterInput, { target: { value: 'ipad' } });
+    expect(within(pinned).getByText('secretary')).toBeInTheDocument();
     expect(screen.getByText('w-shelved-1')).toBeInTheDocument();
-    expect(screen.getByText('搜索命中')).toBeInTheDocument();
-    expect(screen.queryByText('w-blocked')).not.toBeInTheDocument();
+    expect(within(shelvedSection).getByText('搜索命中')).toBeInTheDocument();
+    expect(screen.queryByText('w-ops-idle')).not.toBeInTheDocument();
 
-    // Clear search -> shelved returns to collapsed at the bottom
-    fireEvent.click(screen.getByRole('button', { name: '清空筛选' }));
+    // Non-matching search query still keeps secretary visible!
+    fireEvent.change(filterInput, { target: { value: 'zzz-nothing-matches' } });
+    expect(within(pinned).getByText('secretary')).toBeInTheDocument();
+    expect(screen.getByText(/未找到匹配/)).toBeInTheDocument();
+
+    // Clear search -> curia and shelved return to their persisted collapsed state
+    fireEvent.click(within(controls as HTMLElement).getByRole('button', { name: '清空筛选' }));
     expect(screen.queryByText('w-shelved-1')).not.toBeInTheDocument();
-    expect(getRenderedStatusGroupOrder(container)).toEqual([
-      'blocked',
-      'needs_attention',
-      'discussing',
-      'done',
-      'exited',
-      'waiting_permission',
-      'running',
-      'shelved',
-    ]);
+    expect(container.querySelector('[data-project-group="curia"]')).toHaveAttribute(
+      'data-collapsed',
+      'true',
+    );
 
-    // 5. Expand 'running' from bottom -> returns to its exact original priority position (between needs_attention & discussing)
-    fireEvent.click(screen.getByRole('button', { name: /运行中 1/ }));
-    expect(screen.getByText('w-run')).toBeInTheDocument();
-    expect(getRenderedStatusGroupOrder(container)).toEqual([
-      'blocked',
-      'needs_attention',
-      'running',
-      'discussing',
-      'done',
-      'exited',
-      'waiting_permission',
-      'shelved',
-    ]);
+    // 7. Focus-only filter keeps secretary pinned & visible, hides non-attention workers
+    fireEvent.click(screen.getByRole('button', { name: /仅看需我介入/ }));
+    expect(within(pinned).getByText('secretary')).toBeInTheDocument();
+    expect(container.querySelector('[data-project-group="infra-ops"]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /仅看需我介入/ }));
 
-    // Also expand 'shelved' so localStorage explicitly records it as NOT collapsed
-    fireEvent.click(screen.getByRole('button', { name: /已搁置 2/ }));
+    // 8. Expand shelved section manually -> groups multi-project shelved workers by sub-project & persists
+    const currentShelvedSection = screen.getByTestId('shelved-tree-section');
+    fireEvent.click(
+      within(currentShelvedSection).getByRole('button', { name: /已搁置 \(2\)/ }),
+    );
+    expect(currentShelvedSection).toHaveAttribute('data-collapsed', 'false');
+    expect(currentShelvedSection.querySelector('[data-shelved-project="ipad"]')).toBeTruthy();
+    expect(currentShelvedSection.querySelector('[data-shelved-project="ccsync"]')).toBeTruthy();
     expect(screen.getByText('w-shelved-1')).toBeInTheDocument();
-    expect(getRenderedStatusGroupOrder(container)).toEqual([
-      'blocked',
-      'needs_attention',
-      'running',
-      'discussing',
-      'done',
-      'shelved',
-      'exited',
-      'waiting_permission',
-    ]);
-    expect(
-      JSON.parse(localStorage.getItem(COLLAPSED_STATUS_GROUPS_STORAGE_KEY) || '[]'),
-    ).toEqual(['waiting_permission']);
+    expect(localStorage.getItem(SHELVED_COLLAPSED_STORAGE_KEY)).toBe('false');
 
-    // 6. Simulate desktop reload (unmount + remount) -> persisted collapse preferences restored cleanly
+    // 9. Keyboard navigation (j / k / Enter) skips collapsed curia workers, hits visible infra-ops & expanded shelved
+    fireEvent.keyDown(window, { key: 'j' }); // idx 0 -> secretary
+    fireEvent.keyDown(window, { key: 'j' }); // idx 1 -> w-ops-idle (curia collapsed -> skipped!)
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(useWorkbenchStore.getState().activeSessionName).toBe('w-ops-idle');
+
+    // 10. Simulate reload (unmount + remount) -> persisted project & shelved collapse states restored cleanly
     unmount();
-    const { container: reloadedContainer } = render(<SessionSidebar />);
-    expect(getRenderedStatusGroupOrder(reloadedContainer)).toEqual([
-      'blocked',
-      'needs_attention',
-      'running',
-      'discussing',
-      'done',
-      'shelved',
-      'exited',
-      'waiting_permission',
-    ]);
+    const { container: reloaded } = render(<SessionSidebar />);
+    expect(
+      reloaded.querySelector('[data-project-group="curia"]'),
+    ).toHaveAttribute('data-collapsed', 'true');
+    expect(screen.getByTestId('shelved-tree-section')).toHaveAttribute(
+      'data-collapsed',
+      'false',
+    );
     expect(screen.getByText('w-shelved-1')).toBeInTheDocument();
-    expect(screen.queryByText('w-perm')).not.toBeInTheDocument();
+  });
+
+  it('renders calm empty active-tree notice alongside pinned secretary and bottom collapsed shelved section when 0 active workers and 7 shelved workers exist', () => {
+    const shelvedSeven = Array.from({ length: 7 }, (_, i) =>
+      makeSession({
+        name: `shelved-worker-${i + 1}`,
+        status: 'shelved',
+        repo_name: i < 4 ? 'curia' : 'other-repo',
+      }),
+    );
+
+    useWorkbenchStore.setState({
+      mode: 'live',
+      activeServerId: 'srv-1',
+      selectedServerId: 'srv-1',
+      activeSessionName: 'secretary',
+      serverOrder: ['srv-1'],
+      servers: {
+        'srv-1': {
+          profile: { id: 'srv-1', name: 'syd', kind: 'local' },
+          connectionStatus: 'connected',
+          state: {
+            server: {
+              server_id: 'srv-1',
+              hostname: 'syd-box',
+              platform: 'linux',
+              version: 'v1',
+              home: '/home/dev/.curia',
+            },
+            sessions: [
+              makeSession({
+                name: 'secretary',
+                role: 'secretary',
+                status: 'idle',
+              }),
+              ...shelvedSeven,
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+            updated_at: '2026-12-28T00:00:00Z',
+          },
+        },
+      },
+    });
+
+    render(<SessionSidebar />);
+
+    expect(within(screen.getByTestId('pinned-secretary-section')).getByText('secretary')).toBeInTheDocument();
+    expect(screen.getByTestId('sidebar-empty-active')).toHaveTextContent('暂无进行中的项目任务');
+    expect(screen.queryByTestId('project-tree-section')).not.toBeInTheDocument();
+
+    const shelvedSection = screen.getByTestId('shelved-tree-section');
+    expect(shelvedSection).toHaveAttribute('data-collapsed', 'true');
+    expect(within(shelvedSection).getByRole('button', { name: /已搁置 \(7\)/ })).toBeInTheDocument();
+    expect(screen.queryByText('shelved-worker-1')).not.toBeInTheDocument();
   });
 
   it('hides Decision Queue, Reminders, Todos, and Cost in RightInspector on non-secretary workers and collapses empty worker inspector cleanly', async () => {
@@ -323,8 +422,8 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(screen.getByText('步骤与子 Worker 树')).toBeInTheDocument();
     expect(screen.getByText(/封装 tmux -CC 控制通道状态机/)).toBeInTheDocument();
 
-    // Switch to worker WITHOUT any steps/children/leftovers -> RightInspector collapses cleanly (no empty shell!)
-    fireEvent.click(within(sidebar).getByRole('tab', { name: '项目仓库' }));
+    // Switch to shelved worker WITHOUT any steps/children/leftovers -> RightInspector collapses cleanly (no empty shell!)
+    fireEvent.click(within(sidebar).getByRole('button', { name: /已搁置/ }));
     fireEvent.click(within(sidebar).getByRole('button', { name: /docs-cleanup/ }));
     await waitFor(() => {
       expect(useWorkbenchStore.getState().activeSessionName).toBe('docs-cleanup');
@@ -961,17 +1060,26 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       </>,
     );
 
-    // Status grouping: BOTH normal WAITING workers land inside `running` (运行中), NOT `needs_attention` (等你处理)
-    const runningGroup = container.querySelector('[data-status-group="running"]') as HTMLElement;
-    const attentionGroup = container.querySelector('[data-status-group="needs_attention"]') as HTMLElement;
-    const blockedGroup = container.querySelector('[data-status-group="blocked"]') as HTMLElement;
-    expect(runningGroup).toBeTruthy();
-    expect(within(runningGroup).getByText('install-wowtype')).toBeInTheDocument();
-    expect(within(runningGroup).getByText('ci-watch-worker')).toBeInTheDocument();
-    expect(within(attentionGroup).queryByText('install-wowtype')).not.toBeInTheDocument();
-    expect(within(attentionGroup).queryByText('ci-watch-worker')).not.toBeInTheDocument();
-    expect(within(attentionGroup).getByText('waiting-needs-user')).toBeInTheDocument();
-    expect(within(blockedGroup).getByText('blocked-worker')).toBeInTheDocument();
+    // Project tree: BOTH normal WAITING workers render with `running` status dot (sorted after blocked & needs_attention)
+    const curiaTree = container.querySelector('[data-project-group="curia"]') as HTMLElement;
+    expect(curiaTree).toBeTruthy();
+    const wowBtn = within(curiaTree).getByRole('button', { name: /install-wowtype/ });
+    const ciBtn = within(curiaTree).getByRole('button', { name: /ci-watch-worker/ });
+    const needsUserBtn = within(curiaTree).getByRole('button', { name: /waiting-needs-user/ });
+    const blockedBtn = within(curiaTree).getByRole('button', { name: /blocked-worker/ });
+    expect(wowBtn.querySelector('.status-dot.running')).not.toBeNull();
+    expect(ciBtn.querySelector('.status-dot.running')).not.toBeNull();
+    expect(needsUserBtn.querySelector('.status-dot.needs_attention')).not.toBeNull();
+    expect(blockedBtn.querySelector('.status-dot.blocked')).not.toBeNull();
+    const renderedNames = Array.from(
+      curiaTree.querySelectorAll('.tree-worker-item .session-name-text'),
+    ).map((el) => el.textContent);
+    expect(renderedNames.indexOf('blocked-worker')).toBeLessThan(
+      renderedNames.indexOf('install-wowtype'),
+    );
+    expect(renderedNames.indexOf('waiting-needs-user')).toBeLessThan(
+      renderedNames.indexOf('ci-watch-worker'),
+    );
 
     // BottomStatusBar counts the 2 WAITING workers under 运行中 (2) and only blocked + waitingNeedsUser under 待处理 (2)
     expect(screen.getByTestId('statusbar-workers-status')).toHaveTextContent('2 运行中');

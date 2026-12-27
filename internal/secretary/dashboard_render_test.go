@@ -304,3 +304,93 @@ func TestRenderWorkerSidebarFrame(t *testing.T) {
 		}
 	}
 }
+
+func TestSpendTodayLineReusesCollectorAndSkipsStale(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "curia")
+	claudeDir := filepath.Join(root, "claude")
+	projDir := filepath.Join(claudeDir, "projects", "curia")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "history", "2020-01-01"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"language":"zh","secretary_agent":"claude"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Truncate(time.Minute)
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	staleTime := startOfDay.Add(-72 * time.Hour)
+
+	// Ancient archived history worker (should be skipped by ManagedOwnerSessionsSince cutoff)
+	oldHist := "---\nworker: \"ancient-w\"\nagent: \"claude\"\nsession: \"sid-ancient\"\n---\n"
+	if err := os.WriteFile(filepath.Join(home, "history", "2020-01-01", "2020-01-01-ancient.md"), []byte(oldHist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ancientJSONL := filepath.Join(projDir, "sid-ancient.jsonl")
+	if err := os.WriteFile(ancientJSONL, []byte(`{"type":"assistant","timestamp":"2020-01-01T10:00:00Z","message":{"id":"m0","model":"claude-opus-4-7","usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":100}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(ancientJSONL, staleTime, staleTime)
+
+	// Stale shelved worker in registry.json (skipped by mtime < startOfDay - 1m)
+	staleJSONL := filepath.Join(projDir, "sid-shelved.jsonl")
+	if err := os.WriteFile(staleJSONL, []byte(`{"type":"assistant","timestamp":"`+staleTime.Format(time.RFC3339)+`","message":{"id":"m1","model":"claude-opus-4-7","usage":{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":200}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(staleJSONL, staleTime, staleTime)
+
+	// Active secretary session with usage today
+	if err := os.WriteFile(filepath.Join(home, "secretary.session"), []byte("sid-sec-today\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	todayJSONL := filepath.Join(projDir, "sid-sec-today.jsonl")
+	if err := os.WriteFile(todayJSONL, []byte(`{"type":"assistant","timestamp":"`+now.Format(time.RFC3339)+`","message":{"id":"m2","model":"claude-opus-4-7","usage":{"input_tokens":10000,"cache_creation_input_tokens":0,"cache_read_input_tokens":40000,"output_tokens":1000}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := registry.New(home)
+	if err := reg.Update(func(d *registry.Registry) error {
+		d.Workers["w-shelved"] = registry.Worker{
+			"status":  "SHELVED",
+			"agent":   "claude",
+			"session": "sid-shelved",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+	t.Setenv("AGY_DATA_DIR", filepath.Join(root, "agy-empty"))
+	t.Setenv("CODEX_HOME", filepath.Join(root, "codex-empty"))
+
+	ctrl := NewController(home)
+	line1 := ctrl.SpendTodayLine(now)
+	if !strings.Contains(line1, "今日花费") {
+		t.Fatalf("expected non-empty SpendTodayLine, got %q", line1)
+	}
+	st1 := ctrl.UsageCollector().Stats()
+	if st1.JSONLReads != 1 {
+		t.Fatalf("expected exactly 1 JSONL read on first SpendTodayLine, got %+v", st1)
+	}
+	if st1.SkippedStale < 1 {
+		t.Fatalf("expected stale shelved session to be skipped, got %+v", st1)
+	}
+
+	// Second and third calls on same Controller MUST hit Collector cache with zero extra reads.
+	line2 := ctrl.SpendTodayLine(now.Add(60 * time.Second))
+	line3 := ctrl.SpendTodayLine(now.Add(120 * time.Second))
+	if line2 != line1 || line3 != line1 {
+		t.Fatalf("expected identical spend line across cached calls: %q / %q / %q", line1, line2, line3)
+	}
+	st3 := ctrl.UsageCollector().Stats()
+	if st3.JSONLReads != 1 {
+		t.Fatalf("SpendTodayLine re-read unchanged JSONL across calls: before=%+v after=%+v", st1, st3)
+	}
+	if st3.CacheHits < 2 {
+		t.Fatalf("expected >= 2 cache hits across 3 SpendTodayLine calls, got %+v", st3)
+	}
+}

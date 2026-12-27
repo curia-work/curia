@@ -3116,9 +3116,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     });
   },
 
-  setGroupBy(mode) {
-    const normalized: GroupByMode = mode === 'status' ? 'status' : 'project';
-    set({ groupBy: normalized });
+  setGroupBy(_mode) {
+    // Project tree is the sole sidebar layout; coerce legacy 'status'/'server' values safely.
+    set({ groupBy: 'project' });
   },
 
   setViewTab(tab) {

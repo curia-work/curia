@@ -27,6 +27,7 @@ import (
 	"github.com/curia-work/curia/internal/queue"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/usage"
 	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/sys/unix"
 )
@@ -116,6 +117,20 @@ type Controller struct {
 	trustMu       sync.Mutex
 	trustSentAt   map[string]time.Time
 	trustAttempts map[string]int
+
+	usageMu  sync.Mutex
+	usageCol *usage.Collector
+}
+
+// UsageCollector returns the Controller's persistent incremental usage.Collector,
+// lazily initialized so repeated spend queries reuse parsed file caches across ticks.
+func (c *Controller) UsageCollector() *usage.Collector {
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
+	if c.usageCol == nil {
+		c.usageCol = usage.NewCollector()
+	}
+	return c.usageCol
 }
 
 // NewController constructs a Controller rooted at home.

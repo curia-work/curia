@@ -126,6 +126,13 @@ func SessionCountable(engine string) bool {
 // ManagedOwnerSessions collects all managed session IDs -> owners from history archives,
 // active/shelved registry.json workers, and secretary.session.
 func ManagedOwnerSessions(home, secretaryName, secretaryAgent string) []OwnerSession {
+	return ManagedOwnerSessionsSince(home, secretaryName, secretaryAgent, nil)
+}
+
+// ManagedOwnerSessionsSince collects managed session IDs -> owners from history archives
+// (skipping history dirs/files strictly older than since-1d when since is non-nil),
+// active/shelved registry.json workers, and secretary.session.
+func ManagedOwnerSessionsSince(home, secretaryName, secretaryAgent string, since *time.Time) []OwnerSession {
 	if secretaryName == "" {
 		secretaryName = "secretary"
 	}
@@ -134,12 +141,23 @@ func ManagedOwnerSessions(home, secretaryName, secretaryAgent string) []OwnerSes
 	}
 	bySID := make(map[string]OwnerSession)
 
-	// 1. Archived history sessions (all time; filtered later by Since/Until).
+	var histCutoff time.Time
+	hasHistCutoff := false
+	if since != nil {
+		sl := since.In(time.Local)
+		histCutoff = time.Date(sl.Year(), sl.Month(), sl.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -1)
+		hasHistCutoff = true
+	}
+
+	// 1. Archived history sessions (filtered by history cutoff when since != nil).
 	histRoot := filepath.Join(home, "history")
 	if realHist, err := filepath.EvalSymlinks(histRoot); err == nil {
 		if dayEntries, err := os.ReadDir(realHist); err == nil {
 			for _, de := range dayEntries {
 				if !de.IsDir() || blockedSecretDirNames[strings.ToLower(de.Name())] {
+					continue
+				}
+				if hasHistCutoff && historyDirBeforeCutoff(de.Name(), histCutoff) {
 					continue
 				}
 				dayDir := filepath.Join(realHist, de.Name())
@@ -149,6 +167,9 @@ func ManagedOwnerSessions(home, secretaryName, secretaryAgent string) []OwnerSes
 				}
 				for _, fe := range files {
 					if fe.IsDir() || !strings.HasSuffix(fe.Name(), ".md") || fe.Name() == "INDEX.md" {
+						continue
+					}
+					if hasHistCutoff && historyFileBeforeCutoff(fe.Name(), histCutoff) {
 						continue
 					}
 					sp, _, ok := safeFileInRoots(filepath.Join(dayDir, fe.Name()), []string{realHist})
@@ -268,10 +289,10 @@ func (c *Collector) CollectUsageByOwner(opts OwnerUsageOptions) map[string]map[s
 		var raw *rawSessionUsage
 		switch eng {
 		case "agy", "claude", "codex":
-			raw = c.collectRawSession(eng, sid, tp, agyDir, claudeDirs, codexDirs, extraRoots)
+			raw = c.collectRawSessionSince(eng, sid, tp, agyDir, claudeDirs, codexDirs, extraRoots, opts.Since)
 		default:
 			for _, probe := range []string{"claude", "agy", "codex"} {
-				raw = c.collectRawSession(probe, sid, tp, agyDir, claudeDirs, codexDirs, extraRoots)
+				raw = c.collectRawSessionSince(probe, sid, tp, agyDir, claudeDirs, codexDirs, extraRoots, opts.Since)
 				if raw != nil {
 					break
 				}

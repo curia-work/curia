@@ -395,7 +395,8 @@ func priorityStyle(p string) string {
 	}
 }
 
-// SpendTodayLine computes a compact one-line summary of today's spend across managed sessions.
+// SpendTodayLine computes a compact one-line summary of today's spend across managed sessions,
+// reusing the Controller's persistent usage.Collector cache so stale or unchanged files are not rescanned.
 func (c *Controller) SpendTodayLine(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
@@ -403,8 +404,8 @@ func (c *Controller) SpendTodayLine(now time.Time) string {
 	cfg := c.cfg()
 	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	customPrices := usage.CustomPricesFromRaw(cfg.Raw)
-	sessions := usage.ManagedOwnerSessions(c.Home, cfg.SecretaryName, cfg.SecretaryAgent)
-	collector := usage.NewCollector()
+	sessions := usage.ManagedOwnerSessionsSince(c.Home, cfg.SecretaryName, cfg.SecretaryAgent, &startOfDay)
+	collector := c.UsageCollector()
 	byOwner := collector.CollectUsageByOwner(usage.OwnerUsageOptions{
 		Home:         c.Home,
 		Sessions:     sessions,
