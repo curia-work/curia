@@ -122,6 +122,9 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
     expect(THEME_CSS).toMatch(
       /\.content-column:has\(\.terminal-drawer\.bottom\)\s+\.ask-question-dialog\s*\{[^}]*max-height:\s*min\(32vh,\s*260px\);/s,
     );
+    expect(THEME_CSS).toMatch(
+      /\.content-column:has\(\.shell-drawer:not\(\.is-hidden\)\)\s+\.ask-question-dialog\s*\{[^}]*max-height:\s*min\(32vh,\s*260px\);/s,
+    );
   });
 
   it('[P1-2][P1-3] portals ModelPickerPopover with fixed viewport clamping for narrow windows and open terminal drawers', async () => {
@@ -279,12 +282,12 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
       expect(screen.getByRole('menu', { name: '更多操作与设置菜单' })).toBeInTheDocument();
     });
 
-    // Open bottom terminal drawer -> .content-column contains .terminal-drawer.bottom so AskQuestionDialog CSS rule matches
+    // Open unified bottom terminal drawer -> .content-column contains .shell-drawer.bottom so AskQuestionDialog CSS rule matches
     act(() => {
       useWorkbenchStore.getState().setTerminalMode('bottom');
     });
     await waitFor(() => {
-      expect(container.querySelector('.content-column .terminal-drawer.bottom')).not.toBeNull();
+      expect(container.querySelector('.content-column .shell-drawer.bottom')).not.toBeNull();
     });
   });
 

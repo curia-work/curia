@@ -14,7 +14,7 @@ import {
   useWorkbenchStore,
   type TerminalMode,
 } from '../store/workbenchStore';
-import { isShellToggleShortcut } from './ShellDrawer';
+import { isTerminalToggleShortcut } from './ShellDrawer';
 
 const HEIGHT_STORAGE_KEY = 'curia.desktop.terminal_height';
 const DEFAULT_DRAWER_HEIGHT = 320;
@@ -22,6 +22,9 @@ const MIN_DRAWER_HEIGHT = 180;
 const MAX_DRAWER_HEIGHT = 720;
 const MAX_IMMEDIATE_BATCH_CHARS = 65536;
 const RESIZE_SEND_DEBOUNCE_MS = 60;
+
+export type PtyConnState = 'connecting' | 'connected' | 'disconnected';
+export type PtyRendererKind = 'webgl2' | 'canvas';
 
 function readInitialDrawerHeight(): number {
   try {
@@ -49,45 +52,50 @@ function clampDrawerHeight(h: number): number {
   return Math.max(MIN_DRAWER_HEIGHT, Math.min(Math.min(MAX_DRAWER_HEIGHT, winCap), Math.round(h)));
 }
 
-interface TerminalDrawerProps {
+export interface SessionPtyPaneProps {
   serverId: string;
   sessionName: string;
-  mode: Exclude<TerminalMode, 'closed'>;
+  preferWebgl: boolean;
+  reconnectNonce: number;
+  layoutKey?: string | number;
+  autoFocus?: boolean;
+  onConnStateChange?: (state: PtyConnState) => void;
+  onRendererKindChange?: (kind: PtyRendererKind) => void;
+  onWebglFallback?: () => void;
 }
 
-export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
+export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
   serverId,
   sessionName,
-  mode,
+  preferWebgl,
+  reconnectNonce,
+  layoutKey,
+  autoFocus = true,
+  onConnStateChange,
+  onRendererKindChange,
+  onWebglFallback,
 }) => {
-  const { t } = useI18n();
-  const setTerminalMode = useWorkbenchStore((s) => s.setTerminalMode);
   const mountRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<import('@xterm/xterm').Terminal | null>(null);
   const webglRef = useRef<{ dispose(): void } | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-  const connStateRef = useRef<'connecting' | 'connected' | 'disconnected'>('connecting');
-  // Default to standard Canvas/DOM renderer to prevent Wayland/GPU WebGL2 black-screen quads;
-  // allow 1-click opt-in toggle to WebGL2 in header (hot-swapped without reconnecting PTY).
-  const [preferWebgl, setPreferWebgl] = useState(false);
-  const [rendererKind, setRendererKind] = useState<'webgl2' | 'canvas'>('canvas');
-  const [connState, setConnState] = useState<'connecting' | 'connected' | 'disconnected'>(
-    'connecting',
-  );
-  const [reconnectNonce, setReconnectNonce] = useState(0);
-  const [termReadyNonce, setTermReadyNonce] = useState(0);
-  const [drawerHeight, setDrawerHeight] = useState<number>(readInitialDrawerHeight);
+  const focusRef = useRef<(() => void) | null>(null);
+  const connStateRef = useRef<PtyConnState>('connecting');
+  const onConnStateChangeRef = useRef(onConnStateChange);
+  const onRendererKindChangeRef = useRef(onRendererKindChange);
+  const onWebglFallbackRef = useRef(onWebglFallback);
+  onConnStateChangeRef.current = onConnStateChange;
+  onRendererKindChangeRef.current = onRendererKindChange;
+  onWebglFallbackRef.current = onWebglFallback;
 
-  const updateConnState = useCallback(
-    (next: 'connecting' | 'connected' | 'disconnected') => {
-      if (connStateRef.current !== next) {
-        connStateRef.current = next;
-        setConnState(next);
-      }
-    },
-    [],
-  );
+  const [termReadyNonce, setTermReadyNonce] = useState(0);
+
+  const updateConnState = useCallback((next: PtyConnState) => {
+    if (connStateRef.current !== next) {
+      connStateRef.current = next;
+      onConnStateChangeRef.current?.(next);
+    }
+  }, []);
 
   const triggerFit = useCallback(() => {
     fitRef.current?.();
@@ -100,7 +108,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
 
     let cancelled = false;
     let cleanupFn: (() => void) | null = null;
-    updateConnState('connecting');
+    connStateRef.current = 'connecting';
+    onConnStateChangeRef.current?.('connecting');
 
     void (async () => {
       const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
@@ -164,8 +173,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
           runFitNow();
         });
       };
+      const safeFocus = () => {
+        if (cancelled || !autoFocus) return;
+        try {
+          term.focus();
+        } catch {
+          // jsdom guard
+        }
+      };
       fitRef.current = scheduleFit;
+      focusRef.current = safeFocus;
       runFitNow();
+      safeFocus();
 
       const cols = term.cols || 110;
       const rows = term.rows || 24;
@@ -173,7 +192,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
 
       if (typeof term.attachCustomKeyEventHandler === 'function') {
         term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
-          if (isShellToggleShortcut(ev)) {
+          if (isTerminalToggleShortcut(ev)) {
             return false;
           }
           if (
@@ -268,6 +287,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
             if (!cancelled) {
               updateConnState('connected');
               scheduleFit();
+              safeFocus();
             }
           })
         : () => {};
@@ -312,7 +332,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
       });
 
       // Second-pass layout fit after flex/grid geometry & fonts settle
-      const settleTimer = setTimeout(() => scheduleFit(), 60);
+      const settleTimer = setTimeout(() => {
+        scheduleFit();
+        safeFocus();
+      }, 60);
 
       let resizeObserver: ResizeObserver | null = null;
       if (typeof ResizeObserver !== 'undefined') {
@@ -348,6 +371,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
 
       cleanupFn = () => {
         fitRef.current = null;
+        focusRef.current = null;
         if (termRef.current === term) {
           termRef.current = null;
         }
@@ -389,19 +413,19 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
       cancelled = true;
       cleanupFn?.();
     };
-  }, [serverId, sessionName, reconnectNonce, updateConnState]);
+  }, [serverId, sessionName, reconnectNonce, autoFocus, updateConnState]);
 
   // Hot-swap WebGL2 addon on the live Terminal without tearing down /ws/pty or scrollback
   useEffect(() => {
     const term = termRef.current;
     if (!term) {
-      setRendererKind('canvas');
+      onRendererKindChangeRef.current?.('canvas');
       return;
     }
     if (!preferWebgl) {
       webglRef.current?.dispose();
       webglRef.current = null;
-      setRendererKind('canvas');
+      onRendererKindChangeRef.current?.('canvas');
       return;
     }
     let cancelled = false;
@@ -419,12 +443,12 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
           if (webglRef.current === webgl) {
             webglRef.current = null;
           }
-          setRendererKind('canvas');
-          setPreferWebgl(false);
+          onRendererKindChangeRef.current?.('canvas');
+          onWebglFallbackRef.current?.();
         });
         term.loadAddon(webgl);
         webglRef.current = webgl;
-        setRendererKind('webgl2');
+        onRendererKindChangeRef.current?.('webgl2');
       } catch {
         if (createdWebgl) {
           try {
@@ -434,8 +458,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
           }
         }
         if (!cancelled) {
-          setRendererKind('canvas');
-          setPreferWebgl(false);
+          onRendererKindChangeRef.current?.('canvas');
+          onWebglFallbackRef.current?.();
         }
       }
     })();
@@ -444,12 +468,48 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
     };
   }, [preferWebgl, termReadyNonce]);
 
-  // Refit terminal immediately whenever drawer switches between bottom & split or changes height
+  // Refit terminal immediately whenever container layout changes
   useEffect(() => {
     triggerFit();
     const timer = setTimeout(() => triggerFit(), 40);
     return () => clearTimeout(timer);
-  }, [mode, drawerHeight, triggerFit]);
+  }, [layoutKey, triggerFit]);
+
+  return (
+    <div
+      ref={mountRef}
+      className="terminal-mount"
+      onMouseDown={() => focusRef.current?.()}
+    />
+  );
+});
+SessionPtyPane.displayName = 'SessionPtyPane';
+
+interface TerminalDrawerProps {
+  serverId: string;
+  sessionName: string;
+  mode: Exclude<TerminalMode, 'closed'>;
+}
+
+export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
+  serverId,
+  sessionName,
+  mode,
+}) => {
+  const { t } = useI18n();
+  const setTerminalMode = useWorkbenchStore((s) => s.setTerminalMode);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  // Default to standard Canvas/DOM renderer to prevent Wayland/GPU WebGL2 black-screen quads;
+  // allow 1-click opt-in toggle to WebGL2 in header (hot-swapped without reconnecting PTY).
+  const [preferWebgl, setPreferWebgl] = useState(false);
+  const [rendererKind, setRendererKind] = useState<PtyRendererKind>('canvas');
+  const [connState, setConnState] = useState<PtyConnState>('connecting');
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [drawerHeight, setDrawerHeight] = useState<number>(readInitialDrawerHeight);
+
+  const handleWebglFallback = useCallback(() => {
+    setPreferWebgl(false);
+  }, []);
 
   // Clean up any active window resize-drag listeners on unmount
   useEffect(() => {
@@ -502,7 +562,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
       } catch {
         // ignore
       }
-      triggerFit();
     };
 
     dragCleanupRef.current = cleanupDrag;
@@ -604,7 +663,16 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
         </div>
       </div>
 
-      <div ref={mountRef} className="terminal-mount" />
+      <SessionPtyPane
+        serverId={serverId}
+        sessionName={sessionName}
+        preferWebgl={preferWebgl}
+        reconnectNonce={reconnectNonce}
+        layoutKey={`${mode}:${drawerHeight}`}
+        onConnStateChange={setConnState}
+        onRendererKindChange={setRendererKind}
+        onWebglFallback={handleWebglFallback}
+      />
     </section>
   );
 });

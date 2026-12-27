@@ -212,6 +212,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     loadingModels,
     modelPickerOpen,
     terminalMode,
+    shellDrawerOpen,
+    shellDrawerMaximized,
     anyModalOverlayOpen,
     replyTarget,
     composerFocusNonce,
@@ -239,6 +241,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
         loadingModels: s.loadingModels,
         modelPickerOpen: s.modelPickerOpen,
         terminalMode: s.terminalMode,
+        shellDrawerOpen: s.shellDrawerOpen,
+        shellDrawerMaximized: s.shellDrawerMaximized,
         anyModalOverlayOpen:
           s.memoryInsightsOpen ||
           s.settingsModalOpen ||
@@ -542,7 +546,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
       window.removeEventListener('scroll', updatePosition, true);
       observer?.disconnect();
     };
-  }, [modelPickerOpen, terminalMode]);
+  }, [modelPickerOpen, terminalMode, shellDrawerOpen, shellDrawerMaximized]);
 
   useLayoutEffect(() => {
     if (!slashMenuOpen) {

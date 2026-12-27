@@ -4,7 +4,6 @@ import {
   Activity,
   Brain,
   Check,
-  Columns2,
   Copy,
   Cpu,
   FileText,
@@ -39,7 +38,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
 }) => {
   const { t } = useI18n();
   const {
-    terminalMode,
+    shellDrawerOpen,
     themePreference,
     outlineOpen,
     focusOnly,
@@ -48,7 +47,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     remoteServerName,
     sessionDiscuss,
     sessionStatus,
-    setTerminalMode,
+    toggleShellDrawer,
     setThemePreference,
     toggleOutline,
     toggleFocusOnly,
@@ -70,7 +69,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
       );
       const isRemote = isRemoteServerProfile(serverEntry?.profile);
       return {
-        terminalMode: s.terminalMode,
+        shellDrawerOpen: s.shellDrawerOpen,
         themePreference: s.themePreference,
         outlineOpen: s.outlineOpen,
         focusOnly: s.focusOnly,
@@ -95,7 +94,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
           : '',
         sessionDiscuss: Boolean(sessionMeta?.discuss),
         sessionStatus: sessionMeta?.status,
-        setTerminalMode: s.setTerminalMode,
+        toggleShellDrawer: s.toggleShellDrawer,
         setThemePreference: s.setThemePreference,
         toggleOutline: s.toggleOutline,
         toggleFocusOnly: s.toggleFocusOnly,
@@ -221,37 +220,16 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             type="button"
             role="menuitem"
             className="chrome-menu-item"
-            onClick={() =>
-              runMenuAction(() =>
-                setTerminalMode(terminalMode === 'bottom' ? 'closed' : 'bottom'),
-              )
-            }
+            onClick={() => runMenuAction(() => void toggleShellDrawer())}
           >
             <span className="chrome-menu-left">
               <Terminal size={13} />
               <span>{t('topbar.menuBottomTerminal')}</span>
             </span>
             <span className="chrome-menu-right">
-              {terminalMode === 'bottom' && <Check size={13} />}
+              {shellDrawerOpen && <Check size={13} />}
               <span className="kbd">⌘J</span>
             </span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="chrome-menu-item"
-            onClick={() =>
-              runMenuAction(() =>
-                setTerminalMode(terminalMode === 'split' ? 'closed' : 'split'),
-              )
-            }
-          >
-            <span className="chrome-menu-left">
-              <Columns2 size={13} />
-              <span>{t('topbar.menuSplitTerminal')}</span>
-            </span>
-            {terminalMode === 'split' && <Check size={13} />}
           </button>
 
           <button

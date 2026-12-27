@@ -117,7 +117,6 @@ export const SettingsModal: React.FC = () => {
     rightInspectorOpen,
     outlineOpen,
     focusOnly,
-    preferredTerminalMode,
     sendShortcut,
     voiceSettings,
     savedProfiles,
@@ -132,7 +131,6 @@ export const SettingsModal: React.FC = () => {
     setRightInspectorOpen,
     setOutlineOpen,
     setFocusOnly,
-    setPreferredTerminalMode,
     setSendShortcut,
     loadVoiceSettings,
     updateVoiceSettings,
@@ -153,7 +151,6 @@ export const SettingsModal: React.FC = () => {
       rightInspectorOpen: s.rightInspectorOpen,
       outlineOpen: s.outlineOpen,
       focusOnly: s.focusOnly,
-      preferredTerminalMode: s.preferredTerminalMode,
       sendShortcut: s.sendShortcut,
       voiceSettings: s.voiceSettings,
       savedProfiles: s.settingsModalOpen ? s.savedProfiles : EMPTY_PROFILES,
@@ -168,7 +165,6 @@ export const SettingsModal: React.FC = () => {
       setRightInspectorOpen: s.setRightInspectorOpen,
       setOutlineOpen: s.setOutlineOpen,
       setFocusOnly: s.setFocusOnly,
-      setPreferredTerminalMode: s.setPreferredTerminalMode,
       setSendShortcut: s.setSendShortcut,
       loadVoiceSettings: s.loadVoiceSettings,
       updateVoiceSettings: s.updateVoiceSettings,
@@ -222,8 +218,7 @@ export const SettingsModal: React.FC = () => {
         items: [
           { keys: 'Ctrl / ⌘ + ,', desc: t('shortcuts.globalSettings') },
           { keys: 'Ctrl / ⌘ + K', desc: t('shortcuts.globalPalette') },
-          { keys: 'Ctrl + `', desc: t('shortcuts.globalShell') },
-          { keys: 'Ctrl / ⌘ + J', desc: t('shortcuts.globalTerminal') },
+          { keys: 'Ctrl + ` / Ctrl / ⌘ + J', desc: t('shortcuts.globalTerminal') },
           { keys: 'Ctrl / ⌘ + B', desc: t('shortcuts.globalLeftSidebar') },
           { keys: 'Ctrl / ⌘ + Shift + B', desc: t('shortcuts.globalRightInspector') },
           { keys: 'F1', desc: t('shortcuts.globalF1') },
@@ -1043,37 +1038,6 @@ export const SettingsModal: React.FC = () => {
                       />
                       <span>{t('settings.toggleFocusOnly')}</span>
                     </label>
-                  </div>
-                </section>
-
-                <section className="settings-section">
-                  <div className="settings-section-title">
-                    {t('settings.terminalTitle')}
-                  </div>
-                  <div
-                    className="segmented"
-                    style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}
-                    role="radiogroup"
-                    aria-label={t('settings.terminalGroupAria')}
-                  >
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={preferredTerminalMode === 'bottom'}
-                      className={preferredTerminalMode === 'bottom' ? 'active' : ''}
-                      onClick={() => setPreferredTerminalMode('bottom')}
-                    >
-                      {t('settings.terminalBottom')}
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={preferredTerminalMode === 'split'}
-                      className={preferredTerminalMode === 'split' ? 'active' : ''}
-                      onClick={() => setPreferredTerminalMode('split')}
-                    >
-                      {t('settings.terminalSplit')}
-                    </button>
                   </div>
                 </section>
 

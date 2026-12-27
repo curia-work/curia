@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { DaemonClient } from '../src/api/client';
 import { App } from '../src/App';
-import { isShellToggleShortcut } from '../src/components/ShellDrawer';
+import {
+  isShellToggleShortcut,
+  isTerminalToggleShortcut,
+} from '../src/components/ShellDrawer';
 import { BUILTIN_MESSAGES, type BuiltinLocaleId } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
 import { getDaemonClient, useWorkbenchStore } from '../src/store/workbenchStore';
@@ -84,7 +87,7 @@ vi.mock('@xterm/addon-webgl', () => ({
   },
 }));
 
-describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive & 4-Locale)', () => {
+describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-Demand OS Shells)', () => {
   beforeEach(() => {
     localStorage.clear();
     terminalRecords.length = 0;
@@ -96,7 +99,7 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     vi.restoreAllMocks();
   });
 
-  it('matches only exact Ctrl+` shortcut and rejects Alt/Meta/plain backquote', () => {
+  it('matches exact Ctrl+` and Cmd/Ctrl+J shortcuts while rejecting Alt/Shift/plain keys', () => {
     expect(
       isShellToggleShortcut({
         ctrlKey: true,
@@ -142,25 +145,130 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
         key: '`',
       }),
     ).toBe(false);
+
+    // Unified toggle accepts Ctrl+`, Ctrl+J, and Cmd+J
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        key: 'j',
+      }),
+    ).toBe(true);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: false,
+        altKey: false,
+        metaKey: true,
+        key: 'j',
+      }),
+    ).toBe(true);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        shiftKey: true,
+        key: 'J',
+      }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        key: 'j',
+      }),
+    ).toBe(false);
+    // Reject simultaneous Ctrl+Meta+J and IME composing events (P2-5)
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: true,
+        key: 'j',
+      }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        isComposing: true,
+        key: 'j',
+      }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        keyCode: 229,
+        code: 'Backquote',
+        key: '`',
+      }),
+    ).toBe(false);
+    expect(
+      isShellToggleShortcut({
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        isComposing: true,
+        code: 'Backquote',
+        key: '`',
+      }),
+    ).toBe(false);
   });
 
-  it('opens on Ctrl+`, auto-creates first shell in current session dir/host, focuses xterm, and keeps alive when hidden', async () => {
+  it('removes duplicate topbar terminal button, opens Tab 0 (current session PTY) by default on Ctrl+` / Cmd+J without auto-creating OS Shell, and follows session switching', async () => {
     render(<App />);
     await screen.findByRole('heading', { name: '并行战线总览' });
 
+    // Topbar MUST NOT have the old duplicate >_ terminal toggle button
+    const topbar = document.querySelector('.topbar') as HTMLElement;
+    expect(topbar).toBeTruthy();
+    expect(within(topbar).queryByLabelText('切换终端面板')).not.toBeInTheDocument();
+
+    // Bottom statusbar shows single unified "终端" button
+    const statusbarBtn = screen.getByTestId('statusbar-shell-btn');
+    expect(statusbarBtn).toHaveTextContent('终端');
+
     const serverId = useWorkbenchStore.getState().selectedServerId;
     const client = getDaemonClient(serverId)!;
-    const createSpy = vi.spyOn(client, 'createShell');
-    const deleteSpy = vi.spyOn(client, 'deleteShell');
+    const createShellSpy = vi.spyOn(client, 'createShell');
+    const openedPtySessions: string[] = [];
+    const closedPtySessions: string[] = [];
+    const origOpenPty = client.openPtyStream.bind(client);
+    vi.spyOn(client, 'openPtyStream').mockImplementation((session, cols, rows) => {
+      openedPtySessions.push(session);
+      const handle = origOpenPty(session, cols, rows);
+      const origClose = handle.close.bind(handle);
+      handle.close = () => {
+        closedPtySessions.push(session);
+        origClose();
+      };
+      return handle;
+    });
 
     // Initially closed and not mounted
     expect(screen.queryByTestId('shell-drawer')).not.toBeInTheDocument();
     expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
 
-    // Press Ctrl+` while focus is inside the composer textarea
     const textarea = document.querySelector('textarea');
     expect(textarea).toBeTruthy();
     textarea!.focus();
+
+    // Verify IME composing Ctrl+` / Ctrl+J does NOT toggle drawer open
+    const composingEvt = new KeyboardEvent('keydown', {
+      key: 'j',
+      ctrlKey: true,
+      isComposing: true,
+      cancelable: true,
+    });
+    textarea!.dispatchEvent(composingEvt);
+    expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
+
+    // Press Ctrl+` while focus is inside the composer textarea -> opens on Tab 0 (current session PTY)
     fireEvent.keyDown(textarea!, {
       key: '`',
       code: 'Backquote',
@@ -171,39 +279,52 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
 
     await waitFor(() => {
       expect(screen.getByTestId('shell-drawer')).toBeInTheDocument();
-      expect(useWorkbenchStore.getState().shellTabs.length).toBe(1);
+      expect(openedPtySessions).toEqual(['secretary']);
     });
 
-    expect(createSpy).toHaveBeenCalledTimes(1);
-    const firstTab = useWorkbenchStore.getState().shellTabs[0];
-    expect(screen.getByTestId(`shell-tab-${firstTab.id}`)).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    // MUST NOT auto-create an empty standalone OS shell
+    expect(createShellSpy).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().shellTabs.length).toBe(0);
 
-    // Wait for xterm instance to mount, configure dark theme & blinking cursor, and receive focus
+    // Tab 0 is pinned (no close button) and selected
+    const sessionTab = screen.getByTestId('terminal-session-tab');
+    expect(sessionTab).toHaveAttribute('aria-selected', 'true');
+    expect(sessionTab).toHaveTextContent('当前会话 · secretary');
+    expect(within(sessionTab).queryByRole('button')).not.toBeInTheDocument();
+
     await waitFor(() => {
       expect(terminalRecords.length).toBe(1);
       expect(terminalRecords[0].focusCalls).toBeGreaterThanOrEqual(1);
     });
-    expect(terminalRecords[0].options.cursorBlink).toBe(true);
-    expect((terminalRecords[0].options.theme as Record<string, string>).background).toBe(
-      '#0a0c10',
-    );
-    // xterm custom key handler lets Ctrl+` pass through without sending NUL
+    // xterm custom key handler lets both Ctrl+` and Cmd/Ctrl+J pass through
     expect(
       terminalRecords[0].customKeyHandler?.(
         new KeyboardEvent('keydown', { key: '`', code: 'Backquote', ctrlKey: true }),
       ),
     ).toBe(false);
+    expect(
+      terminalRecords[0].customKeyHandler?.(
+        new KeyboardEvent('keydown', { key: 'j', metaKey: true }),
+      ),
+    ).toBe(false);
 
-    // Repeated Ctrl+` keydown (holding key down) must be suppressed without flickering drawer
+    // Switch session in sidebar -> Tab 0 automatically disconnects secretary PTY and follows worker PTY
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    fireEvent.click(within(sidebar).getByRole('button', { name: /^as-tmux-core\b/ }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('terminal-session-tab')).toHaveTextContent(
+        '当前会话 · as-tmux-core',
+      );
+      expect(closedPtySessions).toContain('secretary');
+      expect(openedPtySessions).toEqual(['secretary', 'as-tmux-core']);
+    });
+
+    // Repeated Ctrl+` keydown must be suppressed without closing drawer
     const repeatEvent = new KeyboardEvent('keydown', {
       key: '`',
       code: 'Backquote',
       ctrlKey: true,
-      altKey: false,
-      metaKey: false,
       repeat: true,
       cancelable: true,
     });
@@ -211,66 +332,67 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     expect(repeatEvent.defaultPrevented).toBe(true);
     expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(true);
 
-    // Press Ctrl+` again -> hides panel WITHOUT calling deleteShell or disposing xterm!
-    fireEvent.keyDown(window, {
-      key: '`',
-      code: 'Backquote',
-      ctrlKey: true,
-      altKey: false,
-      metaKey: false,
-    });
-
+    // Press Cmd+J -> collapses drawer AND disconnects /ws/pty to free tmux window size!
+    fireEvent.keyDown(window, { key: 'j', metaKey: true });
     await waitFor(() => {
       expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
+      expect(closedPtySessions).toContain('as-tmux-core');
     });
-    const hiddenDrawer = screen.getByTestId('shell-drawer');
-    expect(hiddenDrawer).toHaveClass('is-hidden');
-    expect(hiddenDrawer).toHaveAttribute('aria-hidden', 'true');
-    expect(deleteSpy).not.toHaveBeenCalled();
-    expect(terminalRecords[0].disposed).toBe(false);
-    expect(useWorkbenchStore.getState().shellTabs.length).toBe(1);
+    expect(screen.queryByTestId('shell-drawer')).not.toBeInTheDocument();
 
-    // Press Ctrl+` a third time -> instantly re-shows SAME tab without creating a new shell!
-    const prevFocusCount = terminalRecords[0].focusCalls;
-    fireEvent.keyDown(window, {
-      key: '`',
-      code: 'Backquote',
-      ctrlKey: true,
-      altKey: false,
-      metaKey: false,
-    });
-
+    // Press Ctrl+J -> re-opens unified drawer directly on Tab 0 for current session
+    fireEvent.keyDown(window, { key: 'j', ctrlKey: true });
     await waitFor(() => {
       expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(true);
-      expect(terminalRecords[0].focusCalls).toBeGreaterThan(prevFocusCount);
+      expect(screen.getByTestId('terminal-session-tab')).toHaveAttribute('aria-selected', 'true');
+      expect(openedPtySessions).toEqual(['secretary', 'as-tmux-core', 'as-tmux-core']);
     });
-    expect(createSpy).toHaveBeenCalledTimes(1);
-    expect(terminalRecords.length).toBe(1);
-    expect(screen.getByTestId('shell-drawer')).not.toHaveClass('is-hidden');
+    expect(createShellSpy).not.toHaveBeenCalled();
   });
 
-  it('supports multi-tab creation, switching without disposal, maximize/restore, and DELETE cleanup on tab close', async () => {
+  it('creates standalone OS Shell tabs only on `+`, disconnects Tab 0 PTY when on Shell tab, keeps Shell tabs alive when hidden, and falls back to Tab 0 on close', async () => {
     render(<App />);
     await screen.findByRole('heading', { name: '并行战线总览' });
 
     const serverId = useWorkbenchStore.getState().selectedServerId;
     const client = getDaemonClient(serverId)!;
+    const createSpy = vi.spyOn(client, 'createShell');
     const deleteSpy = vi.spyOn(client, 'deleteShell');
+    const ptyCloseSpy = vi.fn();
+    const origOpenPty = client.openPtyStream.bind(client);
+    vi.spyOn(client, 'openPtyStream').mockImplementation((session, cols, rows) => {
+      const handle = origOpenPty(session, cols, rows);
+      const origClose = handle.close.bind(handle);
+      handle.close = () => {
+        ptyCloseSpy(session);
+        origClose();
+      };
+      return handle;
+    });
 
-    // Open via BottomStatusBar dedicated Shell button (distinct from Ctrl+J Agent TUI)
+    // Click bottom statusbar unified Terminal button -> opens on Tab 0 without creating any OS shell
     fireEvent.click(screen.getByTestId('statusbar-shell-btn'));
-
     await waitFor(() => {
-      expect(useWorkbenchStore.getState().shellTabs.length).toBe(1);
+      expect(screen.getByTestId('shell-drawer')).toBeInTheDocument();
+      expect(screen.getByTestId('terminal-session-pane')).toBeInTheDocument();
       expect(terminalRecords.length).toBe(1);
     });
-    expect(useWorkbenchStore.getState().terminalMode).toBe('closed');
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().shellTabs.length).toBe(0);
 
-    // Create a second Shell Tab via `+` button
+    // Click `+` -> creates first standalone OS shell tab and disconnects Tab 0 PTY!
+    fireEvent.click(screen.getByTestId('shell-new-tab-btn'));
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(useWorkbenchStore.getState().shellTabs.length).toBe(1);
+      expect(ptyCloseSpy).toHaveBeenCalledWith('secretary');
+      expect(screen.queryByTestId('terminal-session-pane')).not.toBeInTheDocument();
+    });
+
+    // Click `+` again -> creates second standalone OS shell tab
     fireEvent.click(screen.getByTestId('shell-new-tab-btn'));
     await waitFor(() => {
       expect(useWorkbenchStore.getState().shellTabs.length).toBe(2);
-      expect(terminalRecords.length).toBe(2);
     });
 
     const [tab1, tab2] = useWorkbenchStore.getState().shellTabs;
@@ -279,12 +401,32 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     expect(screen.getByTestId(`shell-pane-${tab1.id}`)).toHaveStyle({ display: 'none' });
 
     // Switch back to Tab 1 -> Tab 2 stays mounted and NOT disposed
+    const tab1Record = terminalRecords[1];
+    const tab2Record = terminalRecords[2];
     fireEvent.click(screen.getByTestId(`shell-tab-${tab1.id}`));
     expect(useWorkbenchStore.getState().activeShellTabId).toBe(tab1.id);
     expect(screen.getByTestId(`shell-pane-${tab1.id}`)).toHaveStyle({ display: 'flex' });
     expect(screen.getByTestId(`shell-pane-${tab2.id}`)).toHaveStyle({ display: 'none' });
-    expect(terminalRecords[0].disposed).toBe(false);
-    expect(terminalRecords[1].disposed).toBe(false);
+    expect(tab1Record.disposed).toBe(false);
+    expect(tab2Record.disposed).toBe(false);
+
+    // Hide drawer while on Tab 1 -> keeps Tab 1 & Tab 2 alive (no deleteShell, no dispose)
+    fireEvent.keyDown(window, { key: '`', code: 'Backquote', ctrlKey: true });
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
+    });
+    expect(screen.getByTestId('shell-drawer')).toHaveClass('is-hidden');
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(tab1Record.disposed).toBe(false);
+    expect(tab2Record.disposed).toBe(false);
+
+    // Reopen drawer -> restores previously active standalone Tab 1 without creating new shell
+    fireEvent.keyDown(window, { key: '`', code: 'Backquote', ctrlKey: true });
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(true);
+    });
+    expect(useWorkbenchStore.getState().activeShellTabId).toBe(tab1.id);
+    expect(createSpy).toHaveBeenCalledTimes(2);
 
     // Toggle maximize / restore
     fireEvent.click(screen.getByTestId('shell-maximize-btn'));
@@ -292,24 +434,38 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     fireEvent.click(screen.getByTestId('shell-maximize-btn'));
     expect(screen.getByTestId('shell-drawer')).not.toHaveClass('maximized');
 
+    // Drag resize handle persists height to localStorage ONLY on mouseup, not during mousemove (P2-6)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const resizeHandle = screen.getByRole('separator', { name: '拖拽调整终端面板高度' });
+    fireEvent.mouseDown(resizeHandle, { clientY: 500 });
+    fireEvent.mouseMove(window, { clientY: 460 });
+    fireEvent.mouseMove(window, { clientY: 420 });
+    expect(setItemSpy).not.toHaveBeenCalledWith('curia.desktop.shell_height', expect.any(String));
+    fireEvent.mouseUp(window, { clientY: 420 });
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(setItemSpy).toHaveBeenCalledWith('curia.desktop.shell_height', expect.any(String));
+    setItemSpy.mockRestore();
+
     // Close Tab 2 via `×` -> calls DELETE /api/shells/<tab2.id> & disposes only Tab 2
     fireEvent.click(screen.getByTestId(`shell-tab-close-${tab2.id}`));
     await waitFor(() => {
       expect(deleteSpy).toHaveBeenCalledWith(tab2.id);
       expect(useWorkbenchStore.getState().shellTabs.length).toBe(1);
     });
-    expect(terminalRecords[1].disposed).toBe(true);
-    expect(terminalRecords[0].disposed).toBe(false);
+    expect(tab2Record.disposed).toBe(true);
+    expect(tab1Record.disposed).toBe(false);
 
-    // Close last remaining Tab 1 -> calls DELETE and closes drawer cleanly
+    // Close last remaining OS Shell Tab 1 -> calls DELETE, keeps unified panel open and falls back to Tab 0!
     fireEvent.click(screen.getByTestId(`shell-tab-close-${tab1.id}`));
     await waitFor(() => {
       expect(deleteSpy).toHaveBeenCalledWith(tab1.id);
       expect(useWorkbenchStore.getState().shellTabs.length).toBe(0);
-      expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(false);
+      expect(useWorkbenchStore.getState().activeShellTabId).toBeNull();
+      expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(true);
+      expect(screen.getByTestId('terminal-session-tab')).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByTestId('terminal-session-pane')).toBeInTheDocument();
     });
-    expect(terminalRecords[0].disposed).toBe(true);
-    expect(screen.queryByTestId('shell-drawer')).not.toBeInTheDocument();
+    expect(tab1Record.disposed).toBe(true);
   });
 
   it('passes active session remote host and cwd when creating a shell on a --host worker', async () => {
@@ -327,7 +483,7 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     const createSpy = vi.spyOn(client, 'createShell');
 
     await act(async () => {
-      await useWorkbenchStore.getState().toggleShellDrawer();
+      await useWorkbenchStore.getState().createShellTab();
     });
 
     expect(createSpy).toHaveBeenCalledWith(
@@ -341,7 +497,7 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     expect(createdTab.host).toBe(remoteSession!.host);
   });
 
-  it('supports Ctrl+Shift+C / Ctrl+Shift+V clipboard copy/paste and keeps dark scrollbar CSS in Light theme', async () => {
+  it('supports Ctrl+Shift+C / Ctrl+Shift+V clipboard copy/paste on OS shell tabs and keeps dark scrollbar CSS in Light theme', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const readText = vi.fn().mockResolvedValue('echo copied');
     Object.defineProperty(navigator, 'clipboard', {
@@ -371,7 +527,7 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
       useWorkbenchStore.getState().setThemePreference('light');
     });
     await act(async () => {
-      await useWorkbenchStore.getState().toggleShellDrawer();
+      await useWorkbenchStore.getState().createShellTab();
     });
     await waitFor(() => {
       expect(terminalRecords.length).toBe(1);
@@ -400,8 +556,10 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     expect(css).toContain('background-color: #0a0c10 !important;');
   });
 
-  it('aligns all new integrated shell keys and placeholders across zh-CN, en, fr, and ru', () => {
-    const shellKeys = [
+  it('aligns all unified bottom terminal & shell keys and placeholders across zh-CN, en, fr, and ru', () => {
+    const unifiedKeys = [
+      'terminal.sessionTabLabel',
+      'terminal.sessionTabTitle',
       'shell.ariaLabel',
       'shell.resizeAria',
       'shell.resizeTitle',
@@ -424,8 +582,11 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
       'statusbar.shellLabel',
       'statusbar.shellOpenTitle',
       'statusbar.shellHideTitle',
+      'palette.cmdTerminalLabel',
+      'palette.cmdTerminalSub',
       'palette.cmdShellLabel',
       'palette.cmdShellSub',
+      'shortcuts.globalTerminal',
       'shortcuts.globalShell',
       'toast.shellUnavailable',
       'toast.shellCreateFailed',
@@ -433,7 +594,7 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
     const locales: BuiltinLocaleId[] = ['zh-CN', 'en', 'fr', 'ru'];
     const extractVars = (s: string) => (s.match(/\{[a-zA-Z0-9_]+\}/g) ?? []).sort();
 
-    for (const key of shellKeys) {
+    for (const key of unifiedKeys) {
       const baseVars = extractVars(BUILTIN_MESSAGES['zh-CN'][key]);
       for (const loc of locales) {
         const val = BUILTIN_MESSAGES[loc][key];
@@ -442,5 +603,10 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
         expect(extractVars(val), `${loc}:${key} placeholders`).toEqual(baseVars);
       }
     }
+
+    expect(BUILTIN_MESSAGES['zh-CN']['statusbar.shellLabel']).toBe('终端');
+    expect(BUILTIN_MESSAGES.en['statusbar.shellLabel']).toBe('Terminal');
+    expect(BUILTIN_MESSAGES.fr['statusbar.shellLabel']).toBe('Terminal');
+    expect(BUILTIN_MESSAGES.ru['statusbar.shellLabel']).toBe('Терминал');
   });
 });

@@ -240,13 +240,14 @@ describe('BottomStatusBar Single-Secretary Minimalist UX', () => {
     fireEvent.click(settingsBtn);
     expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
 
-    // Open Bottom Terminal Drawer via Ctrl+J -> renders inside workbench-shell ABOVE bottom-statusbar
+    // Open Unified Bottom Terminal Drawer via Ctrl+J -> renders inside workbench-shell ABOVE bottom-statusbar
     fireEvent.keyDown(window, { key: 'j', ctrlKey: true });
     await waitFor(() => {
-      expect(container.querySelector('.terminal-drawer')).not.toBeNull();
+      expect(screen.getByTestId('shell-drawer')).toBeInTheDocument();
+      expect(screen.getByTestId('terminal-session-tab')).toHaveAttribute('aria-selected', 'true');
     });
     const shell = container.querySelector('.workbench-shell') as HTMLElement;
-    const termDrawer = container.querySelector('.terminal-drawer') as HTMLElement;
+    const termDrawer = screen.getByTestId('shell-drawer');
     expect(shell.contains(termDrawer)).toBe(true);
     expect(statusbar.contains(termDrawer)).toBe(false);
     expect(

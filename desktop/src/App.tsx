@@ -13,7 +13,7 @@ import {
 } from './components/RightInspector';
 import { SessionSidebar } from './components/SessionSidebar';
 import { SettingsModal } from './components/SettingsModal';
-import { isShellToggleShortcut } from './components/ShellDrawer';
+import { isTerminalToggleShortcut } from './components/ShellDrawer';
 import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 import { useI18nStore } from './i18n';
@@ -51,7 +51,6 @@ export const App: React.FC = () => {
     setAddServerModalOpen,
     openSettingsModal,
     setSettingsModalOpen,
-    toggleTerminalDrawer,
     toggleShellDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
@@ -68,7 +67,6 @@ export const App: React.FC = () => {
       setAddServerModalOpen: s.setAddServerModalOpen,
       openSettingsModal: s.openSettingsModal,
       setSettingsModalOpen: s.setSettingsModalOpen,
-      toggleTerminalDrawer: s.toggleTerminalDrawer,
       toggleShellDrawer: s.toggleShellDrawer,
       toggleLeftSidebar: s.toggleLeftSidebar,
       toggleRightInspector: s.toggleRightInspector,
@@ -214,8 +212,8 @@ export const App: React.FC = () => {
   }, [themePreference, setThemePreference]);
 
   useEffect(() => {
-    const onShellShortcutCapture = (e: KeyboardEvent) => {
-      if (isShellToggleShortcut(e)) {
+    const onTerminalShortcutCapture = (e: KeyboardEvent) => {
+      if (isTerminalToggleShortcut(e)) {
         e.preventDefault();
         e.stopPropagation();
         if (!e.repeat) {
@@ -223,8 +221,8 @@ export const App: React.FC = () => {
         }
       }
     };
-    window.addEventListener('keydown', onShellShortcutCapture, true);
-    return () => window.removeEventListener('keydown', onShellShortcutCapture, true);
+    window.addEventListener('keydown', onTerminalShortcutCapture, true);
+    return () => window.removeEventListener('keydown', onTerminalShortcutCapture, true);
   }, [toggleShellDrawer]);
 
   useEffect(() => {
@@ -243,11 +241,6 @@ export const App: React.FC = () => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen(!st.commandPaletteOpen);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
-        e.preventDefault();
-        toggleTerminalDrawer();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
@@ -311,7 +304,6 @@ export const App: React.FC = () => {
     setAddServerModalOpen,
     openSettingsModal,
     setSettingsModalOpen,
-    toggleTerminalDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
     popBreadcrumb,

@@ -8,7 +8,6 @@ import {
   MessageSquare,
   PanelLeftOpen,
   PanelRightOpen,
-  Terminal,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
@@ -44,7 +43,6 @@ import { ReviewDraftTray } from './ReviewDraftTray';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import { ShellDrawer } from './ShellDrawer';
 import { StreamView } from './StreamView';
-import { TerminalDrawer } from './TerminalDrawer';
 import type { ReportFileMeta, SessionSummary, Turn } from '../types/protocol';
 
 export { formatCompactModelChip };
@@ -62,7 +60,6 @@ export const MainWorkspace: React.FC = React.memo(() => {
     activeSessionName,
     navStack,
     viewTab,
-    terminalMode,
     shellDrawerOpen,
     shellDrawerMaximized,
     leftSidebarOpen,
@@ -73,7 +70,6 @@ export const MainWorkspace: React.FC = React.memo(() => {
     popBreadcrumb,
     jumpBreadcrumb,
     setViewTab,
-    toggleTerminalDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
     openSettingsModal,
@@ -87,7 +83,6 @@ export const MainWorkspace: React.FC = React.memo(() => {
         activeSessionName: s.activeSessionName,
         navStack: s.navStack,
         viewTab: s.viewTab,
-        terminalMode: s.terminalMode,
         shellDrawerOpen: s.shellDrawerOpen,
         shellDrawerMaximized: s.shellDrawerMaximized,
         leftSidebarOpen: s.leftSidebarOpen,
@@ -98,7 +93,6 @@ export const MainWorkspace: React.FC = React.memo(() => {
         popBreadcrumb: s.popBreadcrumb,
         jumpBreadcrumb: s.jumpBreadcrumb,
         setViewTab: s.setViewTab,
-        toggleTerminalDrawer: s.toggleTerminalDrawer,
         toggleLeftSidebar: s.toggleLeftSidebar,
         toggleRightInspector: s.toggleRightInspector,
         openSettingsModal: s.openSettingsModal,
@@ -363,19 +357,6 @@ export const MainWorkspace: React.FC = React.memo(() => {
             ))}
           </div>
 
-          {/* Single compact terminal icon toggle */}
-          <button
-            type="button"
-            className={`btn btn-sm icon-only-btn ${
-              terminalMode !== 'closed' ? 'btn-primary' : 'btn-ghost'
-            }`}
-            aria-label={t('topbar.terminalToggleAria')}
-            title={t('topbar.terminalToggleTitle')}
-            onClick={toggleTerminalDrawer}
-          >
-            <Terminal size={14} />
-          </button>
-
           {canShowRightInspector && !rightInspectorOpen && (
             <button
               type="button"
@@ -398,8 +379,8 @@ export const MainWorkspace: React.FC = React.memo(() => {
       {/* Restrained single-row urgent permission bar (hidden when 0 blocked) */}
       <AttentionTriageBar />
 
-      {/* Main Content + Optional Split Terminal */}
-      <div className={`workspace-body ${terminalMode === 'split' ? 'split' : ''}`}>
+      {/* Main Content + Unified Bottom Terminal Drawer */}
+      <div className="workspace-body">
         <div
           className={`content-column ${
             shellDrawerOpen && shellDrawerMaximized ? 'shell-maximized' : ''
@@ -453,24 +434,8 @@ export const MainWorkspace: React.FC = React.memo(() => {
             activeDialog={activeDialog}
           />
 
-          {terminalMode === 'bottom' && selectedServerId && (
-            <TerminalDrawer
-              serverId={selectedServerId}
-              sessionName={activeSessionName}
-              mode="bottom"
-            />
-          )}
-
           <ShellDrawer />
         </div>
-
-        {terminalMode === 'split' && selectedServerId && (
-          <TerminalDrawer
-            serverId={selectedServerId}
-            sessionName={activeSessionName}
-            mode="split"
-          />
-        )}
       </div>
     </main>
   );
