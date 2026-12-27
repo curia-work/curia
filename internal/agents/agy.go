@@ -71,7 +71,7 @@ func (a *AgyAgent) Spec() Spec {
 			"PreInvocation": "prompt",
 			"Stop":          "stop",
 		},
-		Nags:         1,
+		Nags:         2,
 		UpAfterSec:   2,
 		StartWaitSec: 8,
 		Source:       "builtin",

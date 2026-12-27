@@ -79,7 +79,7 @@ func (c *ClaudeAgent) Spec() Spec {
 			"Stop":              "stop",
 			"StopFailure":       "stop-failure",
 		},
-		Nags:         1,
+		Nags:         2,
 		UpAfterSec:   2,
 		StartWaitSec: 8,
 		Source:       "builtin",

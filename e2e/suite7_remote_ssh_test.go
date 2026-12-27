@@ -363,6 +363,9 @@ func TestSuite7RemoteHostZeroPythonE2E(t *testing.T) {
 	}
 
 	// 1. Register host alias via real `curia host add`.
+	t.Cleanup(func() {
+		_, _, _ = env.RunCuria("", nil, "daemon", "stop")
+	})
 	env.RunCuriaExpectOK("", nil,
 		"host", "add", "remotebox", srv.User+"@"+srv.Host,
 		"--port", strconv.Itoa(srv.Port),
@@ -379,9 +382,15 @@ func TestSuite7RemoteHostZeroPythonE2E(t *testing.T) {
 	var checkRes struct {
 		OK           bool `json:"ok"`
 		HomeWritable bool `json:"home_writable"`
-		Tools        map[string]struct {
+		Tools map[string]struct {
 			Found bool `json:"found"`
 		} `json:"tools"`
+		BridgeSock *struct {
+			Path   string `json:"path"`
+			Exists bool   `json:"exists"`
+			Live   bool   `json:"live"`
+			Ready  bool   `json:"ready"`
+		} `json:"bridge_sock"`
 		Dir struct {
 			Exists   bool `json:"exists"`
 			Writable bool `json:"writable"`
@@ -390,7 +399,7 @@ func TestSuite7RemoteHostZeroPythonE2E(t *testing.T) {
 	if err := json.Unmarshal([]byte(checkOut), &checkRes); err != nil {
 		t.Fatalf("parse host check --json: %v\n%s", err, checkOut)
 	}
-	if !checkRes.OK || !checkRes.HomeWritable || !checkRes.Tools["tmux"].Found || !checkRes.Tools["git"].Found || !checkRes.Dir.Exists || !checkRes.Dir.Writable {
+	if !checkRes.OK || !checkRes.HomeWritable || !checkRes.Tools["tmux"].Found || !checkRes.Tools["git"].Found || !checkRes.Dir.Exists || !checkRes.Dir.Writable || checkRes.BridgeSock == nil {
 		t.Fatalf("unexpected host check result: %+v\nraw:\n%s", checkRes, checkOut)
 	}
 

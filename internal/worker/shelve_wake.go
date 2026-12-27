@@ -679,7 +679,7 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 	mode := firstNonEmpty(w.String("mode"), "task")
 
 	if isRemote {
-		opCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		opCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
 		bridgeTok, err := m.ensureBridgeToken(name, true)
 		if err != nil {
@@ -719,7 +719,9 @@ func (m *Manager) wakeLocked(ctx context.Context, name string, opts WakeOptions)
 		if err != nil {
 			return nil, err
 		}
-		m.notifyDaemonRemoteSync(name, hc, bridgeTok, rpaths.CuriaBin, false)
+		if err := m.ensureRemoteBridgeReady(opCtx, sshCli, name, hc, bridgeTok, rpaths, cfg); err != nil {
+			return nil, err
+		}
 		winID, err := remoteSpawnTmuxWindow(opCtx, sshCli, hc.TmuxSession, name, cwd, cmdSpec.ShellCommand, cmdSpec.Env)
 		if err != nil {
 			return nil, err

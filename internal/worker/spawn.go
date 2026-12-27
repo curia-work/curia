@@ -364,7 +364,7 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 	rt := m.runtimeCtxFor(cfg)
 
 	if isRemote {
-		opCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		opCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
 		bridgeTok, err := m.ensureBridgeToken(name, true)
 		if err != nil {
@@ -414,7 +414,10 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 		if err := m.stageSpawningWorker(name, workerEntry); err == nil {
 			staged = true
 		}
-		m.notifyDaemonRemoteSync(name, hc, bridgeTok, rpaths.CuriaBin, false)
+		if err := m.ensureRemoteBridgeReady(opCtx, sshCli, name, hc, bridgeTok, rpaths, cfg); err != nil {
+			cleanupOnError()
+			return nil, err
+		}
 		windowID, err = remoteSpawnTmuxWindow(opCtx, sshCli, hc.TmuxSession, name, project, cmdSpec.SpawnCommand, cmdSpec.Env)
 		if err != nil {
 			cleanupOnError()
@@ -554,7 +557,7 @@ func (m *Manager) prepareWorker(name string, cfg *config.Config, initial, cwd st
 	if err := os.MkdirAll(wDir, 0o755); err != nil {
 		return "", err
 	}
-	for _, mark := range []string{"reported", "finish", AfterReport, "waiting-permission", "busy"} {
+	for _, mark := range []string{"reported", "finish", AfterReport, "waiting-permission", "busy", "stop-nag-count"} {
 		m.removeWorkerFile(name, mark)
 	}
 

@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	AfterReportFile = "after-report"
-	StartingMarker  = "starting"
-	ProgressInbox   = "progress-inbox.jsonl"
+	AfterReportFile  = "after-report"
+	StartingMarker   = "starting"
+	StopNagCountFile = "stop-nag-count"
+	ProgressInbox    = "progress-inbox.jsonl"
 	UserTurnFile    = "user-turn"
 	AskToldFile     = "ask-told"
 	IdleNudgesFile  = "idle-nudges.json"
@@ -531,6 +532,7 @@ func (e *Engine) recordReport(name, text string) {
 	_ = os.Remove(filepath.Join(wDir, StartingMarker))
 	if turnEndedTypes[typ] {
 		_ = os.WriteFile(filepath.Join(wDir, "reported"), []byte(typ), 0o644)
+		e.clearStopNagCount(name)
 	}
 	if typ == "DONE" {
 		_ = os.WriteFile(filepath.Join(e.Home, "stale-due"), []byte{}, 0o644)
@@ -643,6 +645,7 @@ func (e *Engine) BackAtWork(name string, newTurn bool) {
 			summary = cfg.Tr(fmt.Sprintf("在做新的一轮（上次 %s：%s）", was, old), fmt.Sprintf("on a new turn (last %s: %s)", was, old))
 		}
 		w["status"] = "PROGRESS"
+		w["resumed_at"] = e.nowISO()
 		w["pending_ask"] = nil
 		w["last_summary"] = truncateRunes(summary, 200)
 		if staged != nil {

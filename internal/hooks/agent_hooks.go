@@ -35,9 +35,9 @@ type agentProtocol struct {
 func resolveProtocol(proto string) (*agentProtocol, bool) {
 	switch strings.ToLower(strings.TrimSpace(proto)) {
 	case "agy":
-		return &agentProtocol{name: "agy", nags: 1}, true
+		return &agentProtocol{name: "agy", nags: 2}, true
 	case "codex":
-		return &agentProtocol{name: "codex", nags: 1}, true
+		return &agentProtocol{name: "codex", nags: 2}, true
 	case "cursor":
 		return &agentProtocol{name: "cursor", nags: 3}, true
 	default:
@@ -160,7 +160,7 @@ func (e *Engine) resolveProtocolAndWorker(arg string) (*agentProtocol, string, b
 			return proto, name, true
 		}
 	}
-	return &agentProtocol{name: "agy", nags: 1}, name, true
+	return &agentProtocol{name: "agy", nags: 2}, name, true
 }
 
 func (e *Engine) agyWorkerWatchRules(name string) bool {
@@ -260,6 +260,9 @@ func (e *Engine) hookAgentPrompt(arg string, data map[string]any) Result {
 	}
 
 	if firstTurn {
+		if !wasBusy {
+			e.clearStopNagCount(name)
+		}
 		e.clearScreenPermission(name)
 		e.BackAtWork(name, true)
 	}
@@ -410,7 +413,11 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 	}
 	cfg := e.cfg()
 	label := agentLabel(w.String("agent"))
-	status, nagged := proto.stopEvent(data)
+	status, payloadNagged := proto.stopEvent(data)
+	nagged := payloadNagged
+	if fileNagged := e.readStopNagCount(name); fileNagged > nagged {
+		nagged = fileNagged
+	}
 	if proto.name == "agy" {
 		isSub := w.String("session") != "" && conv != w.String("session")
 		switch status {
@@ -431,6 +438,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 	if fi, err := os.Stat(interrupted); err == nil {
 		if status != "completed" && e.now().Sub(fi.ModTime()).Seconds() < 30 {
 			idle()
+			e.clearStopNagCount(name)
 			_ = os.WriteFile(filepath.Join(d, "ended-unreported"), []byte(e.nowISO()), 0o644)
 			return jsonReply(proto.stopReply(""))
 		}
@@ -440,6 +448,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 	marker := filepath.Join(d, "reported")
 	if status == "error" && fileExists(marker) {
 		_ = os.Remove(marker)
+		e.clearStopNagCount(name)
 		idle()
 		e.appendLog(name, "api-error", fmt.Sprintf("%s: turn ended with status error after its final report; taken as the end", label))
 		if fileExists(filepath.Join(d, "finish")) {
@@ -450,6 +459,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 
 	if status == "error" {
 		idle()
+		e.clearStopNagCount(name)
 		_ = os.WriteFile(filepath.Join(d, "ended-error"), []byte(e.nowISO()), 0o644)
 		said := ""
 		if proto.name == "cursor" {
@@ -556,6 +566,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 
 	cli := e.workerCuriaCmd(name, w, false)
 	if status == "completed" && w.String("mode") != "discuss" && !nobody && !fileExists(marker) && !bgWaiting && nagged < proto.nags {
+		e.writeStopNagCount(name, nagged+1)
 		userNoteZh, userNoteEn := "", ""
 		if w.String("delegated_by") == "" {
 			userNoteZh = "若用户刚在你的窗口直接打字跟你说过话，汇报里注明。"
@@ -569,11 +580,9 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 
 	if !fileExists(marker) && !bgWaiting {
 		_ = os.WriteFile(filepath.Join(d, "ended-unreported"), []byte(e.nowISO()), 0o644)
-		if status == "completed" && nagged >= proto.nags && !nobody && w.String("delegated_by") == "" && w.String("mode") != "discuss" {
-			e.RaiseAlert(cfg.Tr(
-				fmt.Sprintf("%s worker %s 催了 %d 次仍没汇报就停下了；`curia peek %s` 看看。", label, name, proto.nags, name),
-				fmt.Sprintf("%s worker %s stopped without reporting after %d reminder(s); have a look with `curia peek %s`.", label, name, proto.nags, name),
-			), "")
+		e.clearStopNagCount(name)
+		if status == "completed" && nagged >= proto.nags && !nobody && w.String("mode") != "discuss" {
+			e.raiseUnreportedStopAlert(name, label, w, nagged, data)
 		}
 	}
 
@@ -592,6 +601,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 	if fileExists(afterPath) {
 		_ = os.WriteFile(afterPath, []byte("idle"), 0o644)
 	}
+	e.clearStopNagCount(name)
 	_ = os.Remove(marker)
 	idle()
 	if fileExists(filepath.Join(d, "finish")) && status == "completed" {

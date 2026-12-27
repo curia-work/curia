@@ -80,11 +80,15 @@ func TestStartingThreeMinuteStallVsProgressTwentyMinuteStall(t *testing.T) {
 		t.Fatalf("expected 0 new stalls at 10m, got %+v", s2.StalledWorkers)
 	}
 
-	// T+20m01s: PROGRESS worker crosses 20m threshold and alerts.
+	// T+20m01s: PROGRESS worker crosses 20m threshold AND STARTING worker triggers its 15m repeat escalation (17m after 3m alert).
 	clk.Advance(10 * time.Minute)
 	s3 := sched.Tick()
-	if len(s3.StalledWorkers) != 1 || s3.StalledWorkers[0] != "w-prog" {
-		t.Fatalf("expected w-prog stalled at 20m, got %+v", s3.StalledWorkers)
+	gotStalled := map[string]bool{}
+	for _, n := range s3.StalledWorkers {
+		gotStalled[n] = true
+	}
+	if len(s3.StalledWorkers) != 2 || !gotStalled["w-prog"] || !gotStalled["w-start"] {
+		t.Fatalf("expected w-prog (20m) and w-start (15m repeat) stalled at 20m, got %+v", s3.StalledWorkers)
 	}
 }
 

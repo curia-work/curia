@@ -93,6 +93,14 @@ type HostDirStatus struct {
 	Writable bool   `json:"writable"`
 }
 
+// HostBridgeSockStatus describes the remote `~/.curia-remote/agent.sock` bridge socket state.
+type HostBridgeSockStatus struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+	Live   bool   `json:"live"`
+	Ready  bool   `json:"ready"`
+}
+
 // HostCheckResult is the structured output of `curia host check` / `curia host-check`.
 type HostCheckResult struct {
 	OK           bool                      `json:"ok"`
@@ -106,6 +114,7 @@ type HostCheckResult struct {
 	OS           string                    `json:"os,omitempty"`
 	Arch         string                    `json:"arch,omitempty"`
 	Tools        map[string]HostToolStatus `json:"tools,omitempty"`
+	BridgeSock   *HostBridgeSockStatus     `json:"bridge_sock,omitempty"`
 	Dir          *HostDirStatus            `json:"dir,omitempty"`
 	Missing      []string                  `json:"missing,omitempty"`
 	Error        string                    `json:"error,omitempty"`
@@ -639,6 +648,20 @@ for t in tmux git claude codex agy agent curia; do
     printf 'CURIA_TOOL=%s\t0\t\t\n' "$t"
   fi
 done
+sock="$HOME/.curia-remote/agent.sock"
+if [ -S "$sock" ]; then
+  sock_exists=1
+  sock_live=0
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f '(^|/)curia[[:space:]]+remote-agent([[:space:]]|$)' >/dev/null 2>&1; then
+    sock_live=1
+  elif command -v ps >/dev/null 2>&1 && command -v grep >/dev/null 2>&1 && ps -eo args 2>/dev/null | grep -E '(^|/)curia[[:space:]]+remote-agent([[:space:]]|$)' | grep -v grep >/dev/null 2>&1; then
+    sock_live=1
+  fi
+else
+  sock_exists=0
+  sock_live=0
+fi
+printf 'CURIA_BRIDGE_SOCK=%s\t%s\t%s\n' "$sock" "$sock_exists" "$sock_live"
 if [ -n "$1" ]; then
   d="$1"
   case "$d" in
@@ -693,6 +716,18 @@ func parseHostProbeOutput(out string, alias, target, address, hostKey string) Ho
 					st.Version = strings.TrimSpace(parts[3])
 				}
 				res.Tools[parts[0]] = st
+			}
+		case strings.HasPrefix(line, "CURIA_BRIDGE_SOCK="):
+			parts := strings.SplitN(strings.TrimPrefix(line, "CURIA_BRIDGE_SOCK="), "\t", 3)
+			if len(parts) == 3 {
+				exists := parts[1] == "1"
+				live := parts[2] == "1"
+				res.BridgeSock = &HostBridgeSockStatus{
+					Path:   parts[0],
+					Exists: exists,
+					Live:   live,
+					Ready:  exists && live,
+				}
 			}
 		case strings.HasPrefix(line, "CURIA_DIR="):
 			parts := strings.SplitN(strings.TrimPrefix(line, "CURIA_DIR="), "\t", 3)
@@ -885,6 +920,15 @@ func emitHostCheckResult(res HostCheckResult, asJSON bool) int {
 			fmt.Printf("  [ok]      %s: %s%s\n", tool, info.Path, ver)
 		} else {
 			fmt.Printf("  [missing] %s\n", tool)
+		}
+	}
+	if res.BridgeSock != nil {
+		if res.BridgeSock.Ready {
+			fmt.Printf("  [ok]      bridge_sock: %s (ready)\n", res.BridgeSock.Path)
+		} else if res.BridgeSock.Exists {
+			fmt.Printf("  [warn]    bridge_sock: %s (stale socket; run `curia daemon start` locally)\n", res.BridgeSock.Path)
+		} else {
+			fmt.Printf("  [missing] bridge_sock: %s (not connected; run `curia daemon start` locally — auto-started on remote spawn)\n", res.BridgeSock.Path)
 		}
 	}
 	if res.Dir != nil {

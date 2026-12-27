@@ -410,16 +410,235 @@ func tryRemoteReport(name, body, convID string) (int, bool) {
 		worker = name
 	}
 	client := remote.NewAgentClient(env.SocketPath, worker, env.Token)
-	resp, err := client.Call("report", map[string]any{
+	params := map[string]any{
 		"name":    name,
 		"body":    body,
 		"conv_id": convID,
-	})
+	}
+	retryDelays := []time.Duration{500 * time.Millisecond, 1000 * time.Millisecond}
+	var (
+		resp *remote.MuxFrame
+		err  error
+	)
+	for attempt := 0; attempt <= len(retryDelays); attempt++ {
+		resp, err = client.Call("report", params)
+		if err == nil || !remote.IsDialError(err) {
+			break
+		}
+		if attempt < len(retryDelays) {
+			time.Sleep(retryDelays[attempt])
+		}
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "report (remote-agent): %v\n", err)
+		fmt.Fprintf(os.Stderr, "report (remote-agent): %v\nhint: remote bridge socket %s is unreachable (the local `curia daemon` / HostMux may not be running). Run `curia daemon start` on the local machine, then retry `curia report %s`.\n",
+			err, env.SocketPath, worker)
 		return 1, true
 	}
-	return emitMuxFrame(resp), true
+	rc := emitMuxFrame(resp)
+	if rc == 0 && resp != nil && resp.OK {
+		markRemoteTurnReported(env.SocketPath, worker, body)
+	}
+	return rc, true
+}
+
+func remoteWorkerStateDir(socketPath, worker string) string {
+	if strings.TrimSpace(socketPath) == "" || strings.TrimSpace(worker) == "" {
+		return ""
+	}
+	if err := remote.ValidateWorkerName(worker); err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(socketPath), "workers", worker)
+}
+
+func markRemoteTurnReported(socketPath, worker, body string) {
+	wDir := remoteWorkerStateDir(socketPath, worker)
+	if wDir == "" {
+		return
+	}
+	typ := uds.ReportType(uds.ParseReport(body))
+	switch typ {
+	case "DONE", "FAILED", "BLOCKED", "NEED_DECISION", "WAITING":
+		_ = os.MkdirAll(wDir, 0o700)
+		_ = os.WriteFile(filepath.Join(wDir, "reported"), []byte(typ+"\n"), 0o600)
+		_ = os.Remove(filepath.Join(wDir, "offline-stop-nags"))
+	}
+}
+
+func remoteOfflineStopFallback(env *remote.RemoteEnv, event, protoArg, worker string, rawStdin []byte, dialErr error) (int, bool) {
+	if env == nil || (event != "agent-stop" && event != "worker-stop" && event != "cursor-stop") {
+		return 0, false
+	}
+	wDir := remoteWorkerStateDir(env.SocketPath, worker)
+	if wDir != "" {
+		repPath := filepath.Join(wDir, "reported")
+		if _, err := os.Stat(repPath); err == nil {
+			_ = os.Remove(repPath)
+			_ = os.Remove(filepath.Join(wDir, "offline-stop-nags"))
+			fmt.Println("{}")
+			return 0, true
+		}
+	}
+
+	var payload map[string]any
+	if len(strings.TrimSpace(string(rawStdin))) > 0 {
+		_ = json.Unmarshal(rawStdin, &payload)
+	}
+	// Do not nag on subagents or explicit error/cancel stops.
+	if payload != nil {
+		cid, _ := payload["conversationId"].(string)
+		root, _ := payload["rootConversationId"].(string)
+		if cid != "" && root != "" && cid != root {
+			fmt.Println("{}")
+			return 0, true
+		}
+		if reason, _ := payload["terminationReason"].(string); reason == "ERROR" || reason == "USER_CANCELED" {
+			fmt.Println("{}")
+			return 0, true
+		}
+		if st, _ := payload["status"].(string); st != "" && st != "completed" {
+			fmt.Println("{}")
+			return 0, true
+		}
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(protoArg))
+	if event == "cursor-stop" {
+		proto = "cursor"
+	} else if event == "worker-stop" {
+		proto = "claude"
+	}
+	if proto == "" || proto == worker {
+		proto = "agy"
+	}
+
+	nagged := 0
+	if payload != nil {
+		switch v := payload["executionNum"].(type) {
+		case float64:
+			nagged = int(v)
+		case int:
+			nagged = v
+		}
+		if b, _ := payload["continuationActive"].(bool); b && nagged < 1 {
+			nagged = 1
+		}
+		if b, _ := payload["stop_hook_active"].(bool); b && nagged < 1 {
+			nagged = 1
+		}
+		switch v := payload["loop_count"].(type) {
+		case float64:
+			if int(v) > nagged {
+				nagged = int(v)
+			}
+		case int:
+			if v > nagged {
+				nagged = v
+			}
+		}
+	}
+	nagFile := ""
+	if wDir != "" {
+		nagFile = filepath.Join(wDir, "offline-stop-nags")
+		if b, err := os.ReadFile(nagFile); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > nagged {
+				nagged = n
+			}
+		}
+	}
+
+	// Allow at most 1 offline retry so we never loop when the bridge stays down.
+	if nagged >= 1 {
+		if nagFile != "" {
+			_ = os.Remove(nagFile)
+		}
+		fmt.Println("{}")
+		return 0, true
+	}
+	if nagFile != "" {
+		_ = os.MkdirAll(wDir, 0o700)
+		_ = os.WriteFile(nagFile, []byte(strconv.Itoa(nagged+1)), 0o600)
+	}
+
+	curiaBin := "curia"
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		curiaBin = exe
+	}
+	reason := fmt.Sprintf(
+		"结束本轮前必须执行 `%s report %s`（stdin 传入汇报正文，TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION / WAITING 之一）。当前检测到远端回传通道临时不可达（%v），请立即重试执行 `curia report %s`；若仍失败，请在最终回复中明确写明回传失败及任务结果。",
+		curiaBin, worker, dialErr, worker,
+	)
+	var reply map[string]any
+	switch proto {
+	case "agy":
+		reply = map[string]any{"decision": "continue", "reason": reason}
+	case "cursor":
+		reply = map[string]any{"followup_message": reason}
+	default:
+		reply = map[string]any{"decision": "block", "reason": reason}
+	}
+	if b, err := json.Marshal(reply); err == nil {
+		fmt.Println(string(b))
+	}
+	return 0, true
+}
+
+func clearRemoteTurnMarkers(socketPath, worker string) {
+	if wDir := remoteWorkerStateDir(socketPath, worker); wDir != "" {
+		_ = os.Remove(filepath.Join(wDir, "reported"))
+		_ = os.Remove(filepath.Join(wDir, "offline-stop-nags"))
+	}
+}
+
+func stopResponseAllowedTurnEnd(resp *remote.MuxFrame) bool {
+	if resp == nil || !resp.OK {
+		return false
+	}
+	trimmed := strings.TrimSpace(resp.Stdout)
+	if trimmed == "" || trimmed == "{}" {
+		return true
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil || parsed == nil {
+		return false
+	}
+	if d, _ := parsed["decision"].(string); d == "block" || d == "continue" {
+		return false
+	}
+	if fm, _ := parsed["followup_message"].(string); strings.TrimSpace(fm) != "" {
+		return false
+	}
+	return true
+}
+
+func shouldClearRemoteMarkersOnHook(event, protoArg string, rawStdin []byte, resp *remote.MuxFrame) bool {
+	switch event {
+	case "agent-start", "worker-session-start", "cursor-session-start", "cursor-prompt":
+		return true
+	case "agent-prompt":
+		p := strings.ToLower(strings.TrimSpace(protoArg))
+		if p == "codex" || p == "cursor" {
+			return true
+		}
+		// For agy PreInvocation, only clear on invocationNum == 0 (start of a fresh turn),
+		// never mid-turn (invocationNum >= 1) right after calling `curia report`.
+		var payload map[string]any
+		if len(strings.TrimSpace(string(rawStdin))) > 0 && json.Unmarshal(rawStdin, &payload) == nil && payload != nil {
+			if rawInv, exists := payload["invocationNum"]; exists {
+				switch v := rawInv.(type) {
+				case float64:
+					return int(v) == 0
+				case int:
+					return v == 0
+				}
+			}
+		}
+		return false
+	case "agent-stop", "worker-stop", "cursor-stop":
+		return stopResponseAllowedTurnEnd(resp)
+	default:
+		return false
+	}
 }
 
 func tryRemoteHook(event, name string, rawStdin []byte) (int, bool) {
@@ -452,8 +671,14 @@ func tryRemoteHook(event, name string, rawStdin []byte) (int, bool) {
 	client := remote.NewAgentClient(env.SocketPath, worker, env.Token)
 	resp, err := client.Call("hook", params)
 	if err != nil {
+		if code, handled := remoteOfflineStopFallback(env, event, name, worker, rawStdin, err); handled {
+			return code, true
+		}
 		fmt.Fprintf(os.Stderr, "hook (remote-agent): %v\n", err)
 		return 1, true
+	}
+	if shouldClearRemoteMarkersOnHook(event, name, rawStdin, resp) {
+		clearRemoteTurnMarkers(env.SocketPath, worker)
 	}
 	return emitMuxFrame(resp), true
 }
@@ -472,6 +697,7 @@ func tryRemoteWatch(timeoutSec int, once, batch bool, coalesceMs int, convID str
 		"coalesce_ms": coalesceMs,
 		"conv_id":     convID,
 	}, func(formatted string) error {
+		clearRemoteTurnMarkers(env.SocketPath, env.Worker)
 		_, werr := os.Stdout.WriteString(formatted)
 		return werr
 	})

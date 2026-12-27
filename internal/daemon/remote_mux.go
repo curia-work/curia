@@ -416,6 +416,39 @@ func (d *Daemon) acquireRemoteSSHClient(ctx context.Context, hostSpec, tmuxSess 
 	return bundle.Client, bundle.Close, nil
 }
 
+func runRemoteCapturePaneSSH(ctx context.Context, cli *ssh.Client, tmuxSock, target string, lines int) (string, error) {
+	if cli == nil || strings.TrimSpace(target) == "" {
+		return "", fmt.Errorf("ssh client or target empty")
+	}
+	if lines <= 0 || lines > 500 {
+		lines = 40
+	}
+	sess, err := cli.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer sess.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = sess.Close()
+	})
+	defer stopCancel()
+
+	qTarget := "'" + strings.ReplaceAll(strings.TrimSpace(target), "'", `'\''`) + "'"
+	sockArg := ""
+	if s := strings.TrimSpace(tmuxSock); s != "" {
+		sockArg = " -L '" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	cmd := fmt.Sprintf(`PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH" tmux%s capture-pane -p -J -S -%d -t %s`, sockArg, lines, qTarget)
+	out, err := sess.Output(cmd)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", err
+	}
+	return string(out), nil
+}
+
 // handleRemoteSyncAttachments handles the UDS `remote.sync_attachments` RPC used by
 // `curia send` and `curia remote-view` to upload local attachments via the daemon's reused
 // HostMux SSH connection (zero extra SSH handshakes when HostMux is connected).

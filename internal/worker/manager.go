@@ -105,26 +105,30 @@ type Options struct {
 	TmuxTmpDir  string
 	PTYHost     *ptyhost.Host
 	UMB         *umb.Store
-	Now         func() time.Time
-	Sleep       func(time.Duration)
-	SSHConfig   string // optional override path to ssh_config for tests
+	Now                func() time.Time
+	Sleep              func(time.Duration)
+	SSHConfig          string // optional override path to ssh_config for tests
+	StartDaemonFn      func(ctx context.Context) error
+	VerifyRemoteSockFn func(ctx context.Context, client any, sockPath string) error
 }
 
 // Manager orchestrates the complete Pure-Go worker lifecycle across local tmux,
 // embedded PTYHost, and remote SSH hosts using only the 4 built-in engines
 // (claude, codex, agy, cursor) plus external plugin agents.
 type Manager struct {
-	Home      string
-	CuriaBin  string
-	Registry  *registry.Store
-	Agents    *agents.Registry
-	History   *history.Store
-	Runtime   *agents.RuntimeContext
-	Tmux      *TmuxRunner
-	PTYHost   *ptyhost.Host
-	Now       func() time.Time
-	Sleep     func(time.Duration)
-	SSHConfig string
+	Home               string
+	CuriaBin           string
+	Registry           *registry.Store
+	Agents             *agents.Registry
+	History            *history.Store
+	Runtime            *agents.RuntimeContext
+	Tmux               *TmuxRunner
+	PTYHost            *ptyhost.Host
+	Now                func() time.Time
+	Sleep              func(time.Duration)
+	SSHConfig          string
+	StartDaemonFn      func(ctx context.Context) error
+	VerifyRemoteSockFn func(ctx context.Context, client any, sockPath string) error
 
 	umbMu      sync.Mutex
 	umbStore   *umb.Store
@@ -200,11 +204,13 @@ func NewManager(opts Options) *Manager {
 		History:    hist,
 		Runtime:    rt,
 		PTYHost:    opts.PTYHost,
-		Now:        nowFn,
-		Sleep:      sleepFn,
-		SSHConfig:  opts.SSHConfig,
-		umbStore:   opts.UMB,
-		tmuxBridge: opts.TmuxBridge,
+		Now:                nowFn,
+		Sleep:              sleepFn,
+		SSHConfig:          opts.SSHConfig,
+		StartDaemonFn:      opts.StartDaemonFn,
+		VerifyRemoteSockFn: opts.VerifyRemoteSockFn,
+		umbStore:           opts.UMB,
+		tmuxBridge:         opts.TmuxBridge,
 	}
 	m.Tmux = &TmuxRunner{
 		Socket:  sock,

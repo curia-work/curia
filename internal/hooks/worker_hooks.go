@@ -5,17 +5,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/util"
 )
 
 func (e *Engine) hookWorkerSessionStart(name string, data map[string]any) Result {
 	if name == "" {
 		return Result{Known: true}
 	}
+	e.clearStopNagCount(name)
 	sid := firstNonEmpty(asStr(data["session_id"]), asStr(data["conversation_id"]), asStr(data["conversationId"]))
 	_ = e.Registry.Update(func(reg *registry.Registry) error {
 		if staged := e.Registry.ReadSpawning(name); staged != nil {
@@ -239,6 +242,142 @@ func (e *Engine) hookWorkerReport(name string, data map[string]any) Result {
 	return Result{Known: true}
 }
 
+const defaultClaudeStopNags = 2
+
+func (e *Engine) readStopNagCount(name string) int {
+	if name == "" {
+		return 0
+	}
+	b, err := os.ReadFile(filepath.Join(e.workerDir(name), StopNagCountFile))
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func (e *Engine) writeStopNagCount(name string, count int) {
+	if name == "" {
+		return
+	}
+	if count <= 0 {
+		e.clearStopNagCount(name)
+		return
+	}
+	_ = atomicWriteFile(filepath.Join(e.workerDir(name), StopNagCountFile), []byte(strconv.Itoa(count)), 0o644)
+}
+
+func (e *Engine) clearStopNagCount(name string) {
+	if name == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(e.workerDir(name), StopNagCountFile))
+}
+
+var sensitiveTokenRE = regexp.MustCompile(`(?i)\b(?:CURIA_BRIDGE_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|Authorization)\s*[:=]\s*\S+|\bBearer\s+[A-Za-z0-9._\-+/=]{12,}|\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})`)
+
+func redactSummarySecrets(s string) string {
+	return sensitiveTokenRE.ReplaceAllString(s, "[REDACTED]")
+}
+
+func extractTailSummary(raw string, maxLines, maxRunes int) string {
+	clean := util.StripANSI(raw)
+	if strings.TrimSpace(clean) == "" {
+		return ""
+	}
+	if maxLines <= 0 {
+		maxLines = 8
+	}
+	if maxRunes <= 0 {
+		maxRunes = 600
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.ReplaceAll(clean, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(redactSummarySecrets(l))
+		if t == "" {
+			continue
+		}
+		// Skip pure horizontal separator rules.
+		if len([]rune(t)) >= 4 && strings.Trim(t, "─━═┄┈╌╍⎯-_=·• ") == "" {
+			continue
+		}
+		lines = append(lines, truncateRunes(t, 160))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return truncateRunes(strings.Join(lines, "\n"), maxRunes)
+}
+
+func (e *Engine) unreportedStopSummary(w registry.Worker, data map[string]any) string {
+	for _, key := range []string{"last_assistant_message", "finalResponse", "response", "message", "summary", "output"} {
+		if s := strings.TrimSpace(asStr(data[key])); s != "" {
+			if summary := extractTailSummary(s, 8, 600); summary != "" {
+				return summary
+			}
+		}
+	}
+	if w != nil && !isRemoteWorker(w) && strings.TrimSpace(w.String("window")) != "" {
+		if screen := e.paneText(w.String("window")); strings.TrimSpace(screen) != "" {
+			if summary := extractTailSummary(screen, 8, 600); summary != "" {
+				return summary
+			}
+		}
+	}
+	return ""
+}
+
+func workerHostTag(w registry.Worker) string {
+	if w == nil {
+		return ""
+	}
+	host := strings.TrimSpace(w.String("host_alias"))
+	if host == "" {
+		host = strings.TrimSpace(w.String("host"))
+	}
+	if host == "" {
+		return ""
+	}
+	return fmt.Sprintf(" [%s]", host)
+}
+
+func (e *Engine) raiseUnreportedStopAlert(name, label string, w registry.Worker, nags int, data map[string]any) {
+	cfg := e.cfg()
+	hostTag := workerHostTag(w)
+	status := "STARTING"
+	boss := ""
+	if w != nil {
+		if st := strings.TrimSpace(w.String("status")); st != "" {
+			status = st
+		}
+		boss = strings.TrimSpace(w.String("delegated_by"))
+	}
+	summary := e.unreportedStopSummary(w, data)
+	summaryBlockZh := ""
+	summaryBlockEn := ""
+	if summary != "" {
+		summaryBlockZh = "\n最近输出摘要：\n" + summary
+		summaryBlockEn = "\nRecent output summary:\n" + summary
+	}
+	if boss != "" {
+		e.receipt(cfg.Tr(
+			fmt.Sprintf("[curia 异常] %s worker %s%s（为 %s）结束本轮且催促 %d 次后仍未调用 curia report（当前状态 %s）；请 `curia peek %s` 确认。%s", label, name, hostTag, boss, nags, status, name, summaryBlockZh),
+			fmt.Sprintf("[curia error] %s worker %s%s (for %s) ended its turn without calling curia report after %d reminder(s) (status %s); check with `curia peek %s`.%s", label, name, hostTag, boss, nags, status, name, summaryBlockEn),
+		))
+		return
+	}
+	e.RaiseAlert(cfg.Tr(
+		fmt.Sprintf("[curia 异常] %s worker %s%s 结束本轮且催促 %d 次后仍未调用 curia report（当前状态 %s），已停在空闲提示符；请立即 `curia peek %s` 确认是否已完成或卡住。%s", label, name, hostTag, nags, status, name, summaryBlockZh),
+		fmt.Sprintf("[curia error] %s worker %s%s ended its turn without calling curia report after %d reminder(s) (status %s) and is now idle; check immediately with `curia peek %s`.%s", label, name, hostTag, nags, status, name, summaryBlockEn),
+	), "")
+}
+
 func (e *Engine) hookWorkerStop(name string, data map[string]any) Result {
 	if name == "" {
 		return Result{Known: true}
@@ -271,10 +410,12 @@ func (e *Engine) hookWorkerStop(name string, data map[string]any) Result {
 	})
 
 	if bg, ok := data["background_tasks"].([]any); ok && len(bg) > 0 {
+		e.clearStopNagCount(name)
 		return Result{Known: true}
 	}
 	w, _ := e.Registry.Lookup(name, true)
 	if w != nil && w.String("mode") == "discuss" {
+		e.clearStopNagCount(name)
 		return Result{Known: true}
 	}
 	boss := ""
@@ -282,13 +423,12 @@ func (e *Engine) hookWorkerStop(name string, data map[string]any) Result {
 		boss = w.String("delegated_by")
 	}
 	if boss == "" && !e.secretaryAlive() {
+		e.clearStopNagCount(name)
 		return Result{Known: true}
 	}
 	marker := filepath.Join(d, "reported")
-	if fileExists(marker) || boolField(data, "stop_hook_active") {
-		if !fileExists(marker) {
-			_ = os.WriteFile(filepath.Join(d, "ended-unreported"), []byte(e.nowISO()), 0o644)
-		}
+	if fileExists(marker) {
+		e.clearStopNagCount(name)
 		_ = os.Remove(marker)
 		if fileExists(filepath.Join(d, "finish")) {
 			e.finishLater(name)
@@ -296,6 +436,23 @@ func (e *Engine) hookWorkerStop(name string, data map[string]any) Result {
 		return Result{Known: true}
 	}
 
+	nagged := e.readStopNagCount(name)
+	if boolField(data, "stop_hook_active") && nagged == 0 {
+		// Backward compatibility for callers that invoke Stop once with stop_hook_active=true
+		// without a prior tracked nag count file.
+		nagged = defaultClaudeStopNags
+	}
+	if nagged >= defaultClaudeStopNags {
+		e.clearStopNagCount(name)
+		_ = os.WriteFile(filepath.Join(d, "ended-unreported"), []byte(e.nowISO()), 0o644)
+		e.raiseUnreportedStopAlert(name, "Claude Code", w, nagged, data)
+		if fileExists(filepath.Join(d, "finish")) {
+			e.finishLater(name)
+		}
+		return Result{Known: true}
+	}
+
+	e.writeStopNagCount(name, nagged+1)
 	cfg := e.cfg()
 	cli := e.workerCuriaCmd(name, w, false)
 	var reason string
@@ -365,6 +522,7 @@ func (e *Engine) hookWorkerStopFailure(name string, data map[string]any) Result 
 	if !found {
 		return Result{Known: true}
 	}
+	e.clearStopNagCount(name)
 	_ = os.WriteFile(filepath.Join(e.workerDir(name), "ended-error"), []byte(e.nowISO()), 0o644)
 	e.appendLog(name, "api-error", errText)
 	unread := e.deliveredUnread(name)

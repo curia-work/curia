@@ -83,12 +83,14 @@ func (m *Manager) Send(ctx context.Context, opts SendOptions) (*SendResult, erro
 		return nil, err
 	}
 
+	m.removeWorkerFile(name, "stop-nag-count")
 	m.markAnswered(name, trimmed)
 	_ = m.Registry.Update(func(reg *registry.Registry) error {
 		if by == "secretary" {
 			reg.Focus = name
 		}
 		if rw := reg.Workers[name]; rw != nil {
+			rw["last_sent_at"] = m.nowISO()
 			if rw.String("status") == "NEED_DECISION" || rw.String("status") == "WAITING_PERMISSION" {
 				rw["status"] = "PROGRESS"
 				rw["pending_ask"] = nil
