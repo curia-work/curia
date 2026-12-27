@@ -617,8 +617,11 @@ func TestBuildSecretaryAutostartCmdEnvAndGuards(t *testing.T) {
 	t.Setenv("CURIA_WORKER", "w-leak")
 	t.Setenv("CURIA_REMOTE", "1")
 	t.Setenv("CURIA_BRIDGE_SOCK", "/tmp/bridge.sock")
+	t.Setenv("CURIA_BRIDGE_TOKEN", "bridge-secret")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-leak")
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "root-conv-leak")
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "cc-leak")
+	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("CURIA_HOME", "/wrong/home")
 
 	// 1. Without CURIA_BIN under `go test`, refuses to execute the compiled `.test` binary.
@@ -652,8 +655,9 @@ func TestBuildSecretaryAutostartCmdEnvAndGuards(t *testing.T) {
 	}
 	for _, forbidden := range []string{
 		"TMUX", "TMUX_PANE", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
-		"CURIA_WORKER", "CURIA_REMOTE", "CURIA_BRIDGE_SOCK",
-		"ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+		"CURIA_WORKER", "CURIA_REMOTE", "CURIA_BRIDGE_SOCK", "CURIA_BRIDGE_TOKEN",
+		"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+		"CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
 	} {
 		if _, exists := envMap[forbidden]; exists {
 			t.Fatalf("expected %s stripped from autostart env", forbidden)
@@ -734,7 +738,17 @@ func TestSecretaryTmuxCCPaneLivenessDashboardAndDeadPaneFiltering(t *testing.T) 
 
 	// Respawn the dead secretary pane -> now live secretary pane exists -> IDLE & resolves to exact pane!
 	runTmux("respawn-pane", "-k", "-t", deadSecPane, "sleep 30")
+	d.secTmuxCacheMu.Lock()
+	genBefore := d.secTmuxCacheGen
+	d.secTmuxCacheMu.Unlock()
 	d.invalidateSecretaryTmuxCache()
+	d.secTmuxCacheMu.Lock()
+	genAfter := d.secTmuxCacheGen
+	cacheValidAfter := d.secTmuxCacheValid
+	d.secTmuxCacheMu.Unlock()
+	if genAfter != genBefore+1 || cacheValidAfter {
+		t.Fatalf("invalidateSecretaryTmuxCache should bump gen (%d->%d) and clear valid (%v)", genBefore, genAfter, cacheValidAfter)
+	}
 	if st := getSecretarySessionStatus(t, d); st != "IDLE" {
 		t.Fatalf("expected IDLE after respawning secretary pane, got %q", st)
 	}

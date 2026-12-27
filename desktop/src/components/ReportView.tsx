@@ -266,12 +266,14 @@ export const ReportView: React.FC<ReportViewProps> = ({
     }
   }, [activePath, contentObj, selectReport]);
 
+  const hasReports = reports.length > 0;
+
   // Extract outline headings directly from rendered DOM headings (excluding blockquote headings)
   // and bind exact HTMLElement refs so complex inline code, CJK emphasis, Setext, and duplicates
   // always map 1-to-1 with zero drift.
   useLayoutEffect(() => {
     const root = contentRef.current;
-    if (!root || !contentObj?.content) {
+    if (!hasReports || !root || !contentObj?.content) {
       headingElsRef.current = new Map();
       setOutlineHeadings([]);
       return;
@@ -292,7 +294,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
     }
     headingElsRef.current = nextMap;
     setOutlineHeadings(nextItems);
-  }, [activePath, contentObj?.content]);
+  }, [activePath, contentObj?.content, hasReports]);
 
   const hasMeaningfulOutline = useMemo(
     () => shouldDisplayReportOutline(outlineHeadings),

@@ -142,6 +142,7 @@ type Daemon struct {
 	secLivenessCh      chan struct{}
 
 	secTmuxCacheMu    sync.Mutex
+	secTmuxCacheGen   uint64
 	secTmuxCacheValid bool
 	secTmuxCacheVal   bool
 	secTmuxCacheAt    time.Time
@@ -1078,7 +1079,7 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 					d.triggerRemoteReconcile()
 				}
 				if batch.Has(fswatch.CategorySecretary) {
-					d.syncSecretaryLiveness("secretary.fswatch")
+					d.triggerSecretaryLivenessSync()
 				}
 				d.broadcastStateAsync(false, "fswatch", true)
 			})
@@ -1106,8 +1107,9 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 	}
 
 	// 6b. Record initial secretary liveness and start lightweight event+periodic liveness loop.
+	initSecStatus := d.secretaryMeta(nil).String("status")
 	d.secStatusMu.Lock()
-	d.secLastKnownStatus = d.secretaryMeta(nil).String("status")
+	d.secLastKnownStatus = initSecStatus
 	d.secStatusMu.Unlock()
 	d.wg.Add(1)
 	go d.secretaryLivenessLoop()
@@ -1602,6 +1604,7 @@ func effectiveTmuxPaneRole(role1, role2, startCmd string) string {
 
 func (d *Daemon) invalidateSecretaryTmuxCache() {
 	d.secTmuxCacheMu.Lock()
+	d.secTmuxCacheGen++
 	d.secTmuxCacheValid = false
 	d.secTmuxCacheMu.Unlock()
 }
@@ -1631,6 +1634,7 @@ func (d *Daemon) hasLiveTmuxCCSecretaryPane() bool {
 		d.secTmuxCacheMu.Unlock()
 		return val
 	}
+	gen := d.secTmuxCacheGen
 	d.secTmuxCacheMu.Unlock()
 
 	parentCtx := d.ctx
@@ -1670,9 +1674,11 @@ func (d *Daemon) hasLiveTmuxCCSecretaryPane() bool {
 	}
 
 	d.secTmuxCacheMu.Lock()
-	d.secTmuxCacheValid = true
-	d.secTmuxCacheVal = alive
-	d.secTmuxCacheAt = time.Now()
+	if d.secTmuxCacheGen == gen {
+		d.secTmuxCacheValid = true
+		d.secTmuxCacheVal = alive
+		d.secTmuxCacheAt = time.Now()
+	}
 	d.secTmuxCacheMu.Unlock()
 	return alive
 }
@@ -1749,8 +1755,9 @@ func (d *Daemon) broadcastSecretaryStatusUpdate(reason string) {
 		return
 	}
 	if d.Events.ClientCount() == 0 {
+		curStatus := d.secretaryMeta(nil).String("status")
 		d.secStatusMu.Lock()
-		d.secLastKnownStatus = d.secretaryMeta(nil).String("status")
+		d.secLastKnownStatus = curStatus
 		d.secStatusMu.Unlock()
 		return
 	}
@@ -1775,8 +1782,8 @@ func (d *Daemon) syncSecretaryLiveness(reason string) {
 	if d.isStopped() {
 		return
 	}
-	d.secStatusMu.Lock()
 	cur := d.secretaryMeta(nil).String("status")
+	d.secStatusMu.Lock()
 	changed := cur != d.secLastKnownStatus
 	if changed {
 		d.secLastKnownStatus = cur
@@ -1800,6 +1807,9 @@ func (d *Daemon) secretaryLivenessLoop() {
 		case <-d.ctx.Done():
 			return
 		case <-tickCh:
+			if d.Events.ClientCount() == 0 {
+				continue
+			}
 			d.syncSecretaryLiveness("secretary.liveness_check")
 		case <-d.secLivenessCh:
 			d.syncSecretaryLiveness("secretary.event")
@@ -1816,8 +1826,11 @@ var secretaryAutostartStripEnvPrefixes = []string{
 	"CURIA_WORKER=",
 	"CURIA_REMOTE=",
 	"CURIA_BRIDGE_SOCK=",
+	"CURIA_BRIDGE_TOKEN=",
 	"ANTIGRAVITY_CONVERSATION_ID=",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID=",
 	"CLAUDE_CODE_SESSION_ID=",
+	"CLAUDECODE=",
 }
 
 func buildSecretaryAutostartEnv(baseEnv []string, home string) []string {

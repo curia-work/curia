@@ -588,4 +588,21 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '展开章节目录' })).not.toBeInTheDocument();
   });
+
+  it('extracts TOC headings when reports transition from empty to non-empty with cached file content', () => {
+    const { rerender } = render(
+      <ReportView serverId="srv-1" sessionName="secretary" reports={[]} />,
+    );
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
+
+    rerender(
+      <ReportView serverId="srv-1" sessionName="secretary" reports={[reportA]} />,
+    );
+    const toc = screen.getByLabelText('章节大纲');
+    expect(toc).toBeInTheDocument();
+    const tocButtons = within(toc)
+      .getAllByRole('button')
+      .filter((b) => b.classList.contains('toc-link'));
+    expect(tocButtons).toHaveLength(6);
+  });
 });

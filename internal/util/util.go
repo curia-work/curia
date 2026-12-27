@@ -3,6 +3,7 @@ package util
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -148,7 +149,17 @@ func PIDMatchesProcess(pid int, expectedTokens ...string) bool {
 	}
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil {
-		// Non-/proc OS (e.g. macOS) or unreadable cmdline: fall back to PIDAlive.
+		// On /proc-equipped systems (Linux), ENOENT/ESRCH means the process vanished
+		// between PIDAlive and ReadFile (microsecond TOCTOU); also re-verify PIDAlive.
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			if _, statErr := os.Stat("/proc/self"); statErr == nil {
+				return false
+			}
+		}
+		if !PIDAlive(pid) {
+			return false
+		}
+		// Non-/proc OS (e.g. macOS) or unreadable cmdline (e.g. EACCES) for a live PID: fall back to PIDAlive.
 		return true
 	}
 	cmdline := strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " "))
