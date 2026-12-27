@@ -1370,8 +1370,7 @@ const PendingOutgoingBubble: React.FC<{
     item.status === 'queued' &&
     sessionName === 'secretary' &&
     (sessionStatus === 'starting' ||
-      (Boolean(item.autostarting) &&
-        (!sessionStatus || sessionStatus === 'exited')));
+      (!sessionStatus && Boolean(item.autostarting)));
 
   const statusLabel =
     item.status === 'sending'
@@ -2117,7 +2116,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const nextBatchCount = Math.min(hiddenTurnsCount, STREAM_LOAD_MORE_STEP);
 
   return (
-    <div className="stream-with-toc">
+    <div className="stream-container">
       <div
         ref={scrollPaneRef}
         className="scroll-pane chat-scroll-pane"

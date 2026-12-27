@@ -4632,12 +4632,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ...entry.state,
           sessions: normalizedSessions,
         });
-        if (reconciledState === entry.state) return s;
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        for (const sess of reconciledState.sessions ?? []) {
+          const skey = sessionCacheKey(serverId, sess.name);
+          const sessStatus = String(sess.status ?? '').trim().toLowerCase();
+          const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
+          if (
+            skey in nextPendingReplyBySession &&
+            (sess.pending_dialog ||
+              Boolean(sess.prompt_dialog) ||
+              NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
+              NON_THINKING_RAW_STATES.has(sessRaw))
+          ) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              nextPendingReplyBySession,
+              skey,
+            );
+          }
+        }
+        if (
+          reconciledState === entry.state &&
+          nextPendingReplyBySession === s.pendingReplyBySession
+        ) {
+          return s;
+        }
         return {
-          servers: {
-            ...s.servers,
-            [serverId]: { ...entry, state: reconciledState },
-          },
+          servers:
+            reconciledState === entry.state
+              ? s.servers
+              : {
+                  ...s.servers,
+                  [serverId]: { ...entry, state: reconciledState },
+                },
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       return;

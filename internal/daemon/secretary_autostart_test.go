@@ -42,6 +42,21 @@ func getSecretarySessionStatus(t *testing.T, d *Daemon) string {
 	return ""
 }
 
+func spawnTaggedDummyProc(t *testing.T, tag string) int {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", fmt.Sprintf("sleep 30 # %s", tag))
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start dummy proc (%s): %v", tag, err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	return cmd.Process.Pid
+}
+
 func waitForWSEventType(t *testing.T, ws *testWS, wantType string, pred func(map[string]any) bool, timeout time.Duration) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -93,7 +108,7 @@ func extractSecretaryStatusFromWSEvent(ev map[string]any) string {
 	return ""
 }
 
-func TestSecretaryLivenessAndStatusTransitions(t *testing.T) {
+func TestSecretaryLivenessAndStatusTransitionsAndPIDIdentity(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -129,26 +144,44 @@ func TestSecretaryLivenessAndStatusTransitions(t *testing.T) {
 	if st := getSecretarySessionStatus(t, d); st != "EXITED" {
 		t.Fatalf("expected EXITED for dead pids, got %q", st)
 	}
+
+	// 2b. PID reuse protection: a LIVE unrelated process (`sleep 30`) whose /proc/<pid>/cmdline
+	// does not match curia/agy/secretary-watch MUST STILL report EXITED.
+	unrelatedPID := spawnTaggedDummyProc(t, "unrelated-browser-helper")
+	if err := os.WriteFile(filepath.Join(home, "run.pid"), []byte(fmt.Sprintf("%d\n", unrelatedPID)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "watch.pid"), []byte(fmt.Sprintf("%d\n", unrelatedPID)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(fmt.Sprintf(`{"pid":%d,"run_pid":%d,"session_id":"stale-sid","status":"running"}`, unrelatedPID, unrelatedPID)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st := getSecretarySessionStatus(t, d); st != "EXITED" {
+		t.Fatalf("expected EXITED when PID was reused by unrelated live process, got %q", st)
+	}
 	_ = os.Remove(filepath.Join(home, "run.pid"))
+	_ = os.Remove(filepath.Join(home, "watch.pid"))
 
 	// 3. Connect WS client and verify live status transitions broadcast sessions_updated.
 	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
 	defer ws.Close()
 	waitForWSEventType(t, ws, "hello", nil, 3*time.Second)
 
-	// 4. Live PID in agy-secretary-state.json with status=running -> RUNNING + broadcasts sessions_updated.
-	if err := os.WriteFile(statePath, []byte(fmt.Sprintf(`{"pid":%d,"session_id":"live-sid","status":"running"}`, os.Getpid())), 0o600); err != nil {
+	// 4. Live agy-tagged PID in agy-secretary-state.json with status=running -> RUNNING + broadcasts sessions_updated.
+	liveAgyPID := spawnTaggedDummyProc(t, "agy-secretary")
+	if err := os.WriteFile(statePath, []byte(fmt.Sprintf(`{"pid":%d,"session_id":"live-sid","status":"running"}`, liveAgyPID)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	waitForWSEventType(t, ws, "sessions_updated", func(ev map[string]any) bool {
 		return extractSecretaryStatusFromWSEvent(ev) == "RUNNING"
 	}, 3*time.Second)
 	if st := getSecretarySessionStatus(t, d); st != "RUNNING" {
-		t.Fatalf("expected RUNNING with live pid, got %q", st)
+		t.Fatalf("expected RUNNING with live agy pid, got %q", st)
 	}
 
-	// 5. Updating status=waiting -> WAITING; status=idle -> IDLE.
-	if err := os.WriteFile(statePath, []byte(fmt.Sprintf(`{"pid":%d,"session_id":"live-sid","status":"waiting"}`, os.Getpid())), 0o600); err != nil {
+	// 5. Updating status=waiting -> WAITING; removing state file -> EXITED.
+	if err := os.WriteFile(statePath, []byte(fmt.Sprintf(`{"pid":%d,"session_id":"live-sid","status":"waiting"}`, liveAgyPID)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if st := getSecretarySessionStatus(t, d); st != "WAITING" {
@@ -298,9 +331,10 @@ func TestSecretaryOfflineAutostartSingleFlightZeroLossAndWatchDrain(t *testing.T
 		t.Fatalf("expected all %d offline messages persisted in UMB, got %d", burst, len(evs))
 	}
 
-	// Simulate `curia start -d` completing and secretary starting `curia watch` via UDS.
+	// Simulate `curia start -d` completing and secretary starting `curia run` + `curia watch` via UDS.
 	close(startGate)
-	if err := os.WriteFile(filepath.Join(home, "run.pid"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+	liveRunPID := spawnTaggedDummyProc(t, "curia run")
+	if err := os.WriteFile(filepath.Join(home, "run.pid"), []byte(fmt.Sprintf("%d\n", liveRunPID)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -334,7 +368,60 @@ func TestSecretaryOfflineAutostartSingleFlightZeroLossAndWatchDrain(t *testing.T
 	}
 }
 
-func TestSecretaryAutostartReviewAndGuardsAndFailureFallback(t *testing.T) {
+func TestClaudeSecretaryOfflineAutostartWritesAlertsWithoutDuplication(t *testing.T) {
+	home := t.TempDir()
+	// Default config (claude secretary).
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"claude"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var startCalls atomic.Int32
+	d := startTestDaemon(t, Options{
+		Home:                       home,
+		SecretaryAutostartCooldown: 100 * time.Millisecond,
+		SecretaryAutostartTimeout:  2 * time.Second,
+		SecretaryLivenessInterval:  80 * time.Millisecond,
+		StartSecretaryFn: func(context.Context, string) error {
+			startCalls.Add(1)
+			return nil
+		},
+	})
+
+	resp, raw := doHTTP(t, "POST", d.URL()+"/api/secretary/chat", d.Token, map[string]any{
+		"text": "hello offline claude secretary",
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST /api/secretary/chat: %d %s", resp.StatusCode, string(raw))
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if auto, _ := body["secretary_autostart"].(bool); !auto {
+		t.Fatalf("expected secretary_autostart=true for offline claude secretary, got %+v", body)
+	}
+
+	// Verify alert file was written for Claude's secretary-watch.
+	entries, err := os.ReadDir(filepath.Join(home, "alerts"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected exactly 1 alert file in <home>/alerts, got err=%v entries=%v", err, entries)
+	}
+	alertBytes, err := os.ReadFile(filepath.Join(home, "alerts", entries[0].Name()))
+	if err != nil || !strings.Contains(string(alertBytes), "hello offline claude secretary") {
+		t.Fatalf("unexpected alert content: err=%v text=%q", err, string(alertBytes))
+	}
+
+	// Verify the UMB row was marked acked so runClaudeSecretary's EventsToAlerts() will NOT duplicate it.
+	unacked, err := d.UMB.ListEvents("secretary", []string{"new", "delivered"}, 0, 50)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if len(unacked) != 0 {
+		t.Fatalf("expected 0 unacked secretary UMB events after Claude alert mirroring, got %d", len(unacked))
+	}
+}
+
+func TestSecretaryAutostartReviewGuardsCooldownTimeoutAndGeneration(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -346,8 +433,8 @@ func TestSecretaryAutostartReviewAndGuardsAndFailureFallback(t *testing.T) {
 
 	d := startTestDaemon(t, Options{
 		Home:                       home,
-		SecretaryAutostartCooldown: 120 * time.Millisecond,
-		SecretaryAutostartTimeout:  500 * time.Millisecond,
+		SecretaryAutostartCooldown: 250 * time.Millisecond,
+		SecretaryAutostartTimeout:  220 * time.Millisecond,
 		SecretaryLivenessInterval:  80 * time.Millisecond,
 		StartSecretaryFn: func(ctx context.Context, _ string) error {
 			startCalls.Add(1)
@@ -381,7 +468,8 @@ func TestSecretaryAutostartReviewAndGuardsAndFailureFallback(t *testing.T) {
 		t.Fatalf("expected 0 autostart calls for background/worker events, got %d", got)
 	}
 
-	// 2. Failing StartSecretaryFn must fall back to EXITED, log error, and broadcast EXITED.
+	// 2. Failing StartSecretaryFn must fall back to EXITED, log error, broadcast EXITED,
+	// and respect cooldown debounce on an immediate retry.
 	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
 	defer ws.Close()
 	waitForWSEventType(t, ws, "hello", nil, 3*time.Second)
@@ -392,8 +480,6 @@ func TestSecretaryAutostartReviewAndGuardsAndFailureFallback(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("POST send: %d %s", resp.StatusCode, string(raw))
 	}
-
-	// Must transition back to EXITED promptly (never stuck in STARTING).
 	waitForWSEventType(t, ws, "sessions_updated", func(ev map[string]any) bool {
 		return extractSecretaryStatusFromWSEvent(ev) == "EXITED"
 	}, 3*time.Second)
@@ -405,8 +491,21 @@ func TestSecretaryAutostartReviewAndGuardsAndFailureFallback(t *testing.T) {
 		t.Fatalf("expected autostart failure logged in lifecycle.log, got err=%v content=%q", err, string(logBytes))
 	}
 
-	// 3. Wait past cooldown and verify /api/reviews/submit routed to secretary triggers autostart.
-	time.Sleep(150 * time.Millisecond)
+	// Immediate retry within cooldown (250ms) must NOT re-invoke StartSecretaryFn.
+	callsBeforeCooldown := startCalls.Load()
+	resp, raw = doHTTP(t, "POST", d.URL()+"/api/sessions/secretary/send", d.Token, map[string]any{
+		"text": "during cooldown",
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST during cooldown: %d %s", resp.StatusCode, string(raw))
+	}
+	if startCalls.Load() != callsBeforeCooldown {
+		t.Fatalf("expected cooldown to suppress immediate retry, got %d calls (prev %d)", startCalls.Load(), callsBeforeCooldown)
+	}
+
+	// 3. Wait past cooldown -> review submit succeeds in StartSecretaryFn but secretary never
+	// becomes alive -> MUST time out after SecretaryAutostartTimeout (220ms) and fall back to EXITED!
+	time.Sleep(300 * time.Millisecond)
 	shouldFail.Store(false)
 	prevCalls := startCalls.Load()
 
@@ -436,16 +535,132 @@ func TestSecretaryAutostartReviewAndGuardsAndFailureFallback(t *testing.T) {
 	if auto, _ := revBody["secretary_autostart"].(bool); !auto {
 		t.Fatalf("expected secretary_autostart=true on offline review routed to secretary, got %+v", revBody)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && startCalls.Load() <= prevCalls {
-		time.Sleep(20 * time.Millisecond)
-	}
+
+	waitForWSEventType(t, ws, "sessions_updated", func(ev map[string]any) bool {
+		return extractSecretaryStatusFromWSEvent(ev) == "EXITED"
+	}, 3*time.Second)
 	if startCalls.Load() != prevCalls+1 {
 		t.Fatalf("expected StartSecretaryFn invoked on review submit, got %d calls (prev %d)", startCalls.Load(), prevCalls)
 	}
+	if st := getSecretarySessionStatus(t, d); st != "EXITED" {
+		t.Fatalf("expected EXITED after SecretaryAutostartTimeout, got %q", st)
+	}
 }
 
-func TestSecretaryTmuxCCPaneLivenessIsolated(t *testing.T) {
+func TestSecretaryAutostartGenerationPreventsStaleOverwrite(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gen1Release := make(chan struct{})
+	gen2Started := make(chan struct{}, 1)
+	gen2Release := make(chan struct{})
+	var callNum atomic.Int32
+
+	d := startTestDaemon(t, Options{
+		Home:                       home,
+		SecretaryAutostartCooldown: 20 * time.Millisecond,
+		SecretaryAutostartTimeout:  120 * time.Millisecond,
+		SecretaryLivenessInterval:  -1,
+		StartSecretaryFn: func(ctx context.Context, _ string) error {
+			n := callNum.Add(1)
+			if n == 1 {
+				// Ignore ctx so gen1 returns an error AFTER gen2 has already started!
+				<-gen1Release
+				return errors.New("late gen1 error")
+			}
+			select {
+			case gen2Started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-gen2Release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+
+	// Launch gen #1; let its timeout elapse (120ms) while gen1 goroutine is still blocked.
+	auto1, st1 := d.maybeAutoStartSecretary()
+	if !auto1 || st1 != "STARTING" {
+		t.Fatalf("gen1 expected (true, STARTING), got (%v, %q)", auto1, st1)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// Launch gen #2 cleanly (now active with a newer secStartGen).
+	auto2, st2 := d.maybeAutoStartSecretary()
+	if !auto2 || st2 != "STARTING" {
+		t.Fatalf("gen2 expected (true, STARTING), got (%v, %q)", auto2, st2)
+	}
+	<-gen2Started
+
+	// Release stale gen #1 error -> MUST NOT clobber gen #2's STARTING state!
+	close(gen1Release)
+	time.Sleep(30 * time.Millisecond)
+	if st := getSecretarySessionStatus(t, d); st != "STARTING" {
+		close(gen2Release)
+		t.Fatalf("stale gen1 error must not overwrite active gen2 STARTING state, got %q", st)
+	}
+	close(gen2Release)
+}
+
+func TestBuildSecretaryAutostartCmdEnvAndGuards(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TMUX", "/tmp/tmux-1001/default,123,0")
+	t.Setenv("TMUX_PANE", "%9")
+	t.Setenv("CURIA_SECRETARY", "1")
+	t.Setenv("CURIA_SECRETARY_AGENT", "agy")
+	t.Setenv("CURIA_WORKER", "w-leak")
+	t.Setenv("CURIA_REMOTE", "1")
+	t.Setenv("CURIA_BRIDGE_SOCK", "/tmp/bridge.sock")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-leak")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "cc-leak")
+	t.Setenv("CURIA_HOME", "/wrong/home")
+
+	// 1. Without CURIA_BIN under `go test`, refuses to execute the compiled `.test` binary.
+	t.Setenv("CURIA_BIN", "")
+	if _, err := buildSecretaryAutostartCmd(context.Background(), home); err == nil {
+		t.Fatalf("expected buildSecretaryAutostartCmd to refuse invoking go test binary when CURIA_BIN is unset")
+	}
+
+	// 2. With CURIA_BIN set, builds `curia start -d --host tmux` with sanitized env.
+	fakeCuria := filepath.Join(t.TempDir(), "curia")
+	t.Setenv("CURIA_BIN", fakeCuria)
+	cmd, err := buildSecretaryAutostartCmd(context.Background(), home)
+	if err != nil {
+		t.Fatalf("buildSecretaryAutostartCmd: %v", err)
+	}
+	if cmd.Path != fakeCuria {
+		t.Fatalf("expected cmd.Path=%q, got %q", fakeCuria, cmd.Path)
+	}
+	wantArgs := []string{fakeCuria, "start", "-d", "--host", "tmux"}
+	if strings.Join(cmd.Args, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("expected args %v, got %v", wantArgs, cmd.Args)
+	}
+	envMap := map[string]string{}
+	for _, kv := range cmd.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["CURIA_HOME"] != home {
+		t.Fatalf("expected CURIA_HOME=%q, got %q", home, envMap["CURIA_HOME"])
+	}
+	for _, forbidden := range []string{
+		"TMUX", "TMUX_PANE", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
+		"CURIA_WORKER", "CURIA_REMOTE", "CURIA_BRIDGE_SOCK",
+		"ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+	} {
+		if _, exists := envMap[forbidden]; exists {
+			t.Fatalf("expected %s stripped from autostart env", forbidden)
+		}
+	}
+}
+
+func TestSecretaryTmuxCCPaneLivenessDashboardAndDeadPaneFiltering(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}
@@ -461,21 +676,33 @@ func TestSecretaryTmuxCCPaneLivenessIsolated(t *testing.T) {
 
 	sock := fmt.Sprintf("curia-sec-%d", time.Now().UnixNano()%1000000)
 	sess := "curia-test-sec"
-	runTmux := func(args ...string) {
+	runTmux := func(args ...string) string {
 		cmd := exec.Command("tmux", append([]string{"-L", sock}, args...)...)
 		cmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmpDir)
 		out, rerr := cmd.CombinedOutput()
 		if rerr != nil {
 			t.Fatalf("tmux %v failed: %v (%s)", args, rerr, string(out))
 		}
+		return strings.TrimSpace(string(out))
 	}
-	runTmux("new-session", "-d", "-s", sess, "-n", "secretary", "sleep 30")
+	// Start secretary window with ONLY a dashboard pane (`@curia-role=notices`) and a dead secretary pane (`remain-on-exit`).
+	dashPane := runTmux("new-session", "-d", "-s", sess, "-n", "secretary", "-P", "-F", "#{pane_id}", "sleep 30")
 	t.Cleanup(func() {
 		cmd := exec.Command("tmux", "-L", sock, "kill-server")
 		cmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmpDir)
 		_ = cmd.Run()
 	})
-	runTmux("set-option", "-p", "-t", sess+":secretary", "@curia-role", "secretary")
+	runTmux("set-option", "-p", "-t", dashPane, "@curia-role", "notices")
+	runTmux("set-window-option", "-t", sess+":secretary", "remain-on-exit", "on")
+	deadSecPane := runTmux("split-window", "-d", "-t", sess+":secretary", "-P", "-F", "#{pane_id}", "true")
+	runTmux("set-option", "-p", "-t", deadSecPane, "@curia-role", "secretary")
+	// Wait briefly until `true` exits and tmux marks pane_dead=1.
+	for i := 0; i < 40; i++ {
+		if runTmux("display-message", "-p", "-t", deadSecPane, "#{pane_dead}") == "1" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 
 	client, err := tmuxcc.StartLocal(tmuxcc.LocalOptions{
 		Session:         sess,
@@ -495,8 +722,23 @@ func TestSecretaryTmuxCCPaneLivenessIsolated(t *testing.T) {
 		StartSecretaryFn:          func(context.Context, string) error { return nil },
 	})
 
+	// Dashboard pane (`notices`) + dead secretary pane (`pane_dead=1`) MUST report EXITED,
+	// and resolveTmuxCCBridge("secretary") MUST NOT return either pane!
+	if st := getSecretarySessionStatus(t, d); st != "EXITED" {
+		t.Fatalf("expected EXITED when only dashboard + dead secretary pane exist, got %q", st)
+	}
+	if _, paneID, _, ok := d.resolveTmuxCCBridge("secretary"); ok {
+		t.Fatalf("expected resolveTmuxCCBridge(\"secretary\") to ignore dashboard/dead panes, got pane=%q", paneID)
+	}
+
+	// Respawn the dead secretary pane -> now live secretary pane exists -> IDLE & resolves to exact pane!
+	runTmux("respawn-pane", "-k", "-t", deadSecPane, "sleep 30")
+	d.invalidateSecretaryTmuxCache()
 	if st := getSecretarySessionStatus(t, d); st != "IDLE" {
-		t.Fatalf("expected IDLE when isolated tmux -CC secretary pane is live, got %q", st)
+		t.Fatalf("expected IDLE after respawning secretary pane, got %q", st)
+	}
+	if _, paneID, _, ok := d.resolveTmuxCCBridge("secretary"); !ok || paneID != deadSecPane {
+		t.Fatalf("expected resolveTmuxCCBridge(\"secretary\") = %q, got (%q, ok=%v)", deadSecPane, paneID, ok)
 	}
 
 	// Kill the isolated tmux server -> daemon must detect EXITED.

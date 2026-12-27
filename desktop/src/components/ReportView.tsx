@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { FileText, ListTree, PanelLeftClose, PanelLeftOpen, X } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -52,24 +52,26 @@ function cleanHeadingInlineMarkdown(raw: string): string {
   // Strip optional CommonMark closing `#` sequence preceded by whitespace (or all `#`).
   let s = raw.trim().replace(/(?:^|[ \t]+)#+[ \t]*$/, '').trim();
   if (!s) return '';
+  // Protect inline code spans before stripping emphasis so identifiers like `foo__bar__baz` stay intact.
+  const codePlaceholders: string[] = [];
+  s = s.replace(/`+([^`]+?)`+/g, (_match, inner: string) => {
+    const idx = codePlaceholders.push(inner) - 1;
+    return `\u0000CODE${idx}\u0000`;
+  });
   // Images ![alt](url) -> alt, Links [text](url) -> text
   s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
   s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
-  // Inline code spans `` `code` `` -> `code`
-  s = s.replace(/`+([^`]+?)`+/g, '$1');
   // Emphasis / strikethrough wrappers (**text**, __text__, *text*, _text_, ~~text~~)
   s = s.replace(/\*\*([^*]+)\*\*/g, '$1');
   s = s.replace(/__([^_]+)__/g, '$1');
   s = s.replace(/~~([^~]+)~~/g, '$1');
-  s = s.replace(/(^|\s)\*([^*]+)\*(?=\s|$)/g, '$1$2');
+  s = s.replace(/\*([^*]+)\*/g, '$1');
   s = s.replace(/(^|\s)_([^_]+)_(?=\s|$)/g, '$1$2');
   // Backslash escapes
   s = s.replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1');
+  // Restore protected inline code spans verbatim
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, idxStr: string) => codePlaceholders[Number(idxStr)] ?? '');
   return s.replace(/\s+/g, ' ').trim();
-}
-
-function normalizeHeadingMatchText(text: string): string {
-  return String(text || '').replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -234,8 +236,10 @@ export const ReportView: React.FC<ReportViewProps> = ({
   );
   const scrollPaneRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const headingElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
+  const [outlineHeadings, setOutlineHeadings] = useState<ReportOutlineHeadingItem[]>([]);
   const [reportListOpen, setReportListOpen] = useState<boolean>(() =>
     loadReportListOpen(),
   );
@@ -248,8 +252,12 @@ export const ReportView: React.FC<ReportViewProps> = ({
     });
   }, []);
 
+  // Reset inline selection & scroll back to top when switching reports/sessions
   useEffect(() => {
     setPendingSelection(null);
+    if (scrollPaneRef.current) {
+      scrollPaneRef.current.scrollTop = 0;
+    }
   }, [serverId, sessionName, activePath]);
 
   useEffect(() => {
@@ -258,71 +266,62 @@ export const ReportView: React.FC<ReportViewProps> = ({
     }
   }, [activePath, contentObj, selectReport]);
 
-  const reportMarkdown = contentObj?.content ?? '';
-  const outlineHeadings = useMemo(
-    () => extractReportOutlineHeadings(reportMarkdown),
-    [reportMarkdown],
-  );
+  // Extract outline headings directly from rendered DOM headings (excluding blockquote headings)
+  // and bind exact HTMLElement refs so complex inline code, CJK emphasis, Setext, and duplicates
+  // always map 1-to-1 with zero drift.
+  useLayoutEffect(() => {
+    const root = contentRef.current;
+    if (!root || !contentObj?.content) {
+      headingElsRef.current = new Map();
+      setOutlineHeadings([]);
+      return;
+    }
+    const domNodes = Array.from(root.querySelectorAll<HTMLElement>('h1, h2, h3'));
+    const nextMap = new Map<string, HTMLElement>();
+    const nextItems: ReportOutlineHeadingItem[] = [];
+    for (const el of domNodes) {
+      if (el.closest('blockquote')) continue;
+      const label = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!label) continue;
+      const tag = el.tagName.toLowerCase();
+      const level: 1 | 2 | 3 = tag === 'h1' ? 1 : tag === 'h2' ? 2 : 3;
+      const headingIndex = nextItems.length;
+      const id = `report-heading-${headingIndex}`;
+      nextMap.set(id, el);
+      nextItems.push({ id, headingIndex, level, label });
+    }
+    headingElsRef.current = nextMap;
+    setOutlineHeadings(nextItems);
+  }, [activePath, contentObj?.content]);
+
   const hasMeaningfulOutline = useMemo(
     () => shouldDisplayReportOutline(outlineHeadings),
     [outlineHeadings],
   );
 
-  const handleTocClick = useCallback(
-    (item: ReportOutlineHeadingItem) => {
-      const root = contentRef.current;
-      if (!root) return;
-      const domHeadings = Array.from(root.querySelectorAll<HTMLElement>('h1, h2, h3'));
-      if (domHeadings.length === 0) return;
-
-      const targetLabelNorm = normalizeHeadingMatchText(item.label);
-      let targetEl: HTMLElement | undefined = domHeadings[item.headingIndex];
-
-      // Verify exact ordinal match (handles duplicates cleanly); if Setext/HTML headings shifted indices,
-      // fall back to the Nth DOM heading with the same normalized text.
-      if (
-        !targetEl ||
-        normalizeHeadingMatchText(targetEl.textContent || '') !== targetLabelNorm
-      ) {
-        let occurrenceIdx = 0;
-        for (let i = 0; i < item.headingIndex && i < outlineHeadings.length; i += 1) {
-          if (normalizeHeadingMatchText(outlineHeadings[i].label) === targetLabelNorm) {
-            occurrenceIdx += 1;
-          }
-        }
-        const matched = domHeadings.filter(
-          (el) => normalizeHeadingMatchText(el.textContent || '') === targetLabelNorm,
-        );
-        if (matched[occurrenceIdx]) {
-          targetEl = matched[occurrenceIdx];
-        } else if (matched[0]) {
-          targetEl = matched[0];
-        }
+  const handleTocClick = useCallback((item: ReportOutlineHeadingItem) => {
+    const targetEl = headingElsRef.current.get(item.id);
+    if (!targetEl || !targetEl.isConnected) return;
+    const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    const pane = scrollPaneRef.current;
+    if (
+      pane &&
+      typeof pane.scrollTo === 'function' &&
+      typeof pane.getBoundingClientRect === 'function' &&
+      typeof targetEl.getBoundingClientRect === 'function'
+    ) {
+      const paneRect = pane.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      if (paneRect.height > 0 || targetRect.top !== 0) {
+        const top = Math.max(0, pane.scrollTop + (targetRect.top - paneRect.top) - 12);
+        pane.scrollTo({ top, behavior });
+        return;
       }
-
-      if (!targetEl) return;
-      const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
-      const pane = scrollPaneRef.current;
-      if (
-        pane &&
-        typeof pane.scrollTo === 'function' &&
-        typeof pane.getBoundingClientRect === 'function' &&
-        typeof targetEl.getBoundingClientRect === 'function'
-      ) {
-        const paneRect = pane.getBoundingClientRect();
-        const targetRect = targetEl.getBoundingClientRect();
-        if (paneRect.height > 0 || targetRect.top !== 0) {
-          const top = Math.max(0, pane.scrollTop + (targetRect.top - paneRect.top) - 12);
-          pane.scrollTo({ top, behavior });
-          return;
-        }
-      }
-      if (typeof targetEl.scrollIntoView === 'function') {
-        targetEl.scrollIntoView({ behavior, block: 'start' });
-      }
-    },
-    [outlineHeadings],
-  );
+    }
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior, block: 'start' });
+    }
+  }, []);
 
   const reportItems = useMemo(
     () =>
@@ -454,6 +453,18 @@ export const ReportView: React.FC<ReportViewProps> = ({
             <span className="mono report-header-path" title={activePath}>
               {activePath}
             </span>
+            {!outlineOpen && hasMeaningfulOutline && (
+              <button
+                type="button"
+                className="btn btn-sm toc-expand-pill"
+                aria-label={t('stream.tocExpandAria')}
+                title={t('stream.tocExpandAria')}
+                onClick={toggleOutline}
+              >
+                <ListTree size={12} />
+                <span>{t('stream.tocExpandLabel', { count: outlineHeadings.length })}</span>
+              </button>
+            )}
           </div>
 
           <div ref={contentRef} style={{ maxWidth: reportListOpen ? 820 : 1040 }}>
@@ -478,19 +489,6 @@ export const ReportView: React.FC<ReportViewProps> = ({
             </div>
           )}
         </div>
-
-        {!outlineOpen && hasMeaningfulOutline && (
-          <button
-            type="button"
-            className="btn btn-sm toc-expand-pill"
-            aria-label={t('stream.tocExpandAria')}
-            title={t('stream.tocExpandAria')}
-            onClick={toggleOutline}
-          >
-            <ListTree size={12} />
-            <span>{t('stream.tocExpandLabel', { count: outlineHeadings.length })}</span>
-          </button>
-        )}
 
         {outlineOpen && hasMeaningfulOutline && (
           <aside className="toc-sidebar" aria-label={t('stream.tocAria')}>

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -39,6 +40,12 @@ const (
 	defaultSecretaryAutostartCooldown = 5 * time.Second
 	defaultSecretaryAutostartTimeout  = 30 * time.Second
 	defaultSecretaryLivenessInterval  = 3 * time.Second
+	secretaryTmuxPaneCacheTTL         = 500 * time.Millisecond
+)
+
+var (
+	reTmuxDashShowCmd    = regexp.MustCompile(`\bdashboard show(?:\s+(\w+))?`)
+	reTmuxSidebarShowCmd = regexp.MustCompile(`\bsidebar show\b`)
 )
 
 // Options configures a native Go Curia Daemon instance.
@@ -125,12 +132,19 @@ type Daemon struct {
 
 	secStartMu          sync.Mutex
 	secStarting         bool
+	secStartGen         uint64
 	secStartRequestedAt time.Time
 	secLastStartAttempt time.Time
 	secLastStartErr     string
 
 	secStatusMu        sync.Mutex
 	secLastKnownStatus string
+	secLivenessCh      chan struct{}
+
+	secTmuxCacheMu    sync.Mutex
+	secTmuxCacheValid bool
+	secTmuxCacheVal   bool
+	secTmuxCacheAt    time.Time
 
 	wsMu     sync.Mutex
 	activeWS map[*WSConn]struct{}
@@ -209,6 +223,7 @@ func New(opts Options) (*Daemon, error) {
 		Locales:           NewLocaleStore(home),
 		RemoteMux:         remote.NewManager(),
 		remoteReconcileCh: make(chan struct{}, 1),
+		secLivenessCh:     make(chan struct{}, 1),
 		opts:              opts,
 		tmuxBridge:    opts.TmuxBridge,
 		voiceState:    map[string]map[string]any{},
@@ -388,13 +403,15 @@ func (d *Daemon) AttachTmuxBridge(client *tmuxcc.Client, owned bool) {
 	}
 	d.tmuxBridge = client
 	d.tmuxOwned = owned
+	d.invalidateSecretaryTmuxCache()
 	if client != nil {
 		d.tmuxUnsub = client.OnEvent("*", func(ev tmuxcc.Event) {
 			switch ev.Type {
 			case "window-add", "window-close", "unlinked-window-add", "unlinked-window-close",
 				"window-renamed", "unlinked-window-renamed", "layout-change", "exit":
+				d.invalidateSecretaryTmuxCache()
 				d.broadcastStateAsync(false, "tmux."+ev.Type, true)
-				go d.syncSecretaryLiveness("tmux." + ev.Type)
+				d.triggerSecretaryLivenessSync()
 			}
 			// Immediately wake lifecycle scheduler when a tmux window closes or server exits
 			// so STARTING/PROGRESS workers never sit silently with a vanished window.
@@ -408,11 +425,12 @@ func (d *Daemon) AttachTmuxBridge(client *tmuxcc.Client, owned bool) {
 		go func(c *tmuxcc.Client, stopCh <-chan struct{}) {
 			select {
 			case <-c.Done():
+				d.invalidateSecretaryTmuxCache()
 				if !d.isStopped() {
 					if d.Lifecycle != nil {
 						d.Lifecycle.Wake()
 					}
-					d.syncSecretaryLiveness("tmux.disconnected")
+					d.triggerSecretaryLivenessSync()
 				}
 			case <-stopCh:
 			}
@@ -1014,7 +1032,7 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 		d.UDS = uds.NewServer(d.Home, sockPath)
 		d.UDS.OnWatcherChange = func(owner string, _ bool) {
 			if owner == "secretary" && !d.isStopped() {
-				go d.syncSecretaryLiveness("secretary.watcher")
+				d.triggerSecretaryLivenessSync()
 			}
 		}
 		if !d.opts.DisableRemoteMux {
@@ -1087,14 +1105,12 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 		d.Lifecycle.Start(d.ctx)
 	}
 
-	// 6b. Record initial secretary liveness and start lightweight periodic liveness check.
+	// 6b. Record initial secretary liveness and start lightweight event+periodic liveness loop.
 	d.secStatusMu.Lock()
 	d.secLastKnownStatus = d.secretaryMeta(nil).String("status")
 	d.secStatusMu.Unlock()
-	if d.opts.SecretaryLivenessInterval >= 0 {
-		d.wg.Add(1)
-		go d.secretaryLivenessLoop()
-	}
+	d.wg.Add(1)
+	go d.secretaryLivenessLoop()
 
 	// 7. Start HTTP/WS server.
 	d.httpSrv = &http.Server{
@@ -1556,43 +1572,109 @@ func (d *Daemon) secretaryMeta(cfg *config.Config) registry.Worker {
 	return meta
 }
 
+func isAuxiliaryTmuxPaneRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "sidebar", "worker-sidebar", "notices", "queue", "status", "reminders":
+		return true
+	default:
+		return false
+	}
+}
+
+func effectiveTmuxPaneRole(role1, role2, startCmd string) string {
+	role := strings.TrimSpace(role1)
+	if role == "" {
+		role = strings.TrimSpace(role2)
+	}
+	if role == "" && strings.TrimSpace(startCmd) != "" {
+		if m := reTmuxDashShowCmd.FindStringSubmatch(startCmd); len(m) >= 1 {
+			if len(m) > 1 && m[1] != "" {
+				return m[1]
+			}
+			return "status"
+		}
+		if reTmuxSidebarShowCmd.MatchString(startCmd) {
+			return "worker-sidebar"
+		}
+	}
+	return role
+}
+
+func (d *Daemon) invalidateSecretaryTmuxCache() {
+	d.secTmuxCacheMu.Lock()
+	d.secTmuxCacheValid = false
+	d.secTmuxCacheMu.Unlock()
+}
+
+func (d *Daemon) triggerSecretaryLivenessSync() {
+	if d.isStopped() || d.secLivenessCh == nil {
+		return
+	}
+	select {
+	case d.secLivenessCh <- struct{}{}:
+	default:
+	}
+}
+
 func (d *Daemon) hasLiveTmuxCCSecretaryPane() bool {
 	d.tmuxMu.RLock()
 	bridge := d.tmuxBridge
 	d.tmuxMu.RUnlock()
 	if bridge == nil || !bridge.Connected() {
+		d.invalidateSecretaryTmuxCache()
 		return false
 	}
+
+	d.secTmuxCacheMu.Lock()
+	if d.secTmuxCacheValid && time.Since(d.secTmuxCacheAt) < secretaryTmuxPaneCacheTTL {
+		val := d.secTmuxCacheVal
+		d.secTmuxCacheMu.Unlock()
+		return val
+	}
+	d.secTmuxCacheMu.Unlock()
+
 	parentCtx := d.ctx
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
 	defer cancel()
-	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_name}|#{@curia-worker}|#{@curia-role}|#{@curia_role}|#{pane_dead}")))
-	if err != nil {
-		return false
+	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_name}|#{@curia-worker}|#{@curia-role}|#{@curia_role}|#{pane_dead}|#{pane_start_command}")))
+	alive := false
+	if err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			parts := strings.SplitN(strings.TrimSpace(line), "|", 7)
+			if len(parts) < 6 || !strings.HasPrefix(parts[0], "%") {
+				continue
+			}
+			if strings.TrimSpace(parts[5]) == "1" {
+				continue
+			}
+			startCmd := ""
+			if len(parts) >= 7 {
+				startCmd = parts[6]
+			}
+			role := effectiveTmuxPaneRole(parts[3], parts[4], startCmd)
+			if isAuxiliaryTmuxPaneRole(role) {
+				continue
+			}
+			if role == "secretary" {
+				alive = true
+				break
+			}
+			if role == "" && (parts[1] == "secretary" || parts[2] == "secretary") {
+				alive = true
+				break
+			}
+		}
 	}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		parts := strings.Split(strings.TrimSpace(line), "|")
-		if len(parts) < 6 || !strings.HasPrefix(parts[0], "%") {
-			continue
-		}
-		if strings.TrimSpace(parts[5]) == "1" {
-			continue
-		}
-		role := strings.TrimSpace(parts[3])
-		if role == "" {
-			role = strings.TrimSpace(parts[4])
-		}
-		if role == "sidebar" {
-			continue
-		}
-		if role == "secretary" || parts[1] == "secretary" || parts[2] == "secretary" {
-			return true
-		}
-	}
-	return false
+
+	d.secTmuxCacheMu.Lock()
+	d.secTmuxCacheValid = true
+	d.secTmuxCacheVal = alive
+	d.secTmuxCacheAt = time.Now()
+	d.secTmuxCacheMu.Unlock()
+	return alive
 }
 
 // secretaryAlive checks real secretary liveness across live PTY, connected tmux -CC
@@ -1666,6 +1748,12 @@ func (d *Daemon) broadcastSecretaryStatusUpdate(reason string) {
 	if d.isStopped() {
 		return
 	}
+	if d.Events.ClientCount() == 0 {
+		d.secStatusMu.Lock()
+		d.secLastKnownStatus = d.secretaryMeta(nil).String("status")
+		d.secStatusMu.Unlock()
+		return
+	}
 	cfg := config.Load(d.Home)
 	reg, _ := d.Registry.Read()
 	sessions := d.listSessions(cfg, reg)
@@ -1687,8 +1775,8 @@ func (d *Daemon) syncSecretaryLiveness(reason string) {
 	if d.isStopped() {
 		return
 	}
-	cur := d.secretaryMeta(nil).String("status")
 	d.secStatusMu.Lock()
+	cur := d.secretaryMeta(nil).String("status")
 	changed := cur != d.secLastKnownStatus
 	if changed {
 		d.secLastKnownStatus = cur
@@ -1701,38 +1789,73 @@ func (d *Daemon) syncSecretaryLiveness(reason string) {
 
 func (d *Daemon) secretaryLivenessLoop() {
 	defer d.wg.Done()
-	ticker := time.NewTicker(d.secretaryLivenessInterval())
-	defer ticker.Stop()
+	var tickCh <-chan time.Time
+	if d.opts.SecretaryLivenessInterval >= 0 {
+		ticker := time.NewTicker(d.secretaryLivenessInterval())
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-tickCh:
 			d.syncSecretaryLiveness("secretary.liveness_check")
+		case <-d.secLivenessCh:
+			d.syncSecretaryLiveness("secretary.event")
 		}
 	}
 }
 
-func (d *Daemon) defaultStartSecretary(ctx context.Context, home string) error {
-	exe, err := os.Executable()
-	if err != nil || strings.TrimSpace(exe) == "" {
-		return fmt.Errorf("resolve curia executable: %w", err)
-	}
-	if strings.HasSuffix(exe, ".test") {
-		return fmt.Errorf("refusing to autostart secretary via go test binary %q", exe)
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, exe, "start", "-d")
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "CURIA_HOME=") {
+var secretaryAutostartStripEnvPrefixes = []string{
+	"CURIA_HOME=",
+	"TMUX=",
+	"TMUX_PANE=",
+	"CURIA_SECRETARY=",
+	"CURIA_SECRETARY_AGENT=",
+	"CURIA_WORKER=",
+	"CURIA_REMOTE=",
+	"CURIA_BRIDGE_SOCK=",
+	"ANTIGRAVITY_CONVERSATION_ID=",
+	"CLAUDE_CODE_SESSION_ID=",
+}
+
+func buildSecretaryAutostartEnv(baseEnv []string, home string) []string {
+	env := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		strip := false
+		for _, prefix := range secretaryAutostartStripEnvPrefixes {
+			if strings.HasPrefix(kv, prefix) {
+				strip = true
+				break
+			}
+		}
+		if strip {
 			continue
 		}
 		env = append(env, kv)
 	}
 	env = append(env, "CURIA_HOME="+home)
-	cmd.Env = env
+	return env
+}
+
+func buildSecretaryAutostartCmd(ctx context.Context, home string) (*exec.Cmd, error) {
+	exe, err := util.ResolveCuriaBin("", true)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, exe, "start", "-d", "--host", "tmux")
+	cmd.Env = buildSecretaryAutostartEnv(os.Environ(), home)
+	return cmd, nil
+}
+
+func (d *Daemon) defaultStartSecretary(ctx context.Context, home string) error {
+	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd, err := buildSecretaryAutostartCmd(cmdCtx, home)
+	if err != nil {
+		return err
+	}
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		msg := strings.TrimSpace(string(out))
@@ -1745,7 +1868,7 @@ func (d *Daemon) defaultStartSecretary(ctx context.Context, home string) error {
 }
 
 // maybeAutoStartSecretary triggers a single-flight, debounced background launch of
-// `curia start -d` when the secretary is offline. Safe to call concurrently.
+// `curia start -d --host tmux` when the secretary is offline. Safe to call concurrently.
 func (d *Daemon) maybeAutoStartSecretary() (autostart bool, status string) {
 	if d.isStopped() || d.secretaryAlive() {
 		return false, ""
@@ -1766,10 +1889,13 @@ func (d *Daemon) maybeAutoStartSecretary() (autostart bool, status string) {
 		d.secStartMu.Unlock()
 		return false, "EXITED"
 	}
+	d.secStartGen++
+	gen := d.secStartGen
 	d.secStarting = true
 	d.secStartRequestedAt = now
 	d.secLastStartAttempt = now
 	d.secLastStartErr = ""
+	deadlineAt := now.Add(timeout)
 	d.secStartMu.Unlock()
 
 	d.broadcastSecretaryStatusUpdate("secretary.autostart_starting")
@@ -1786,39 +1912,78 @@ func (d *Daemon) maybeAutoStartSecretary() (autostart bool, status string) {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		if err := startFn(parentCtx, d.Home); err != nil {
-			d.logLifecycleLine(fmt.Sprintf("[secretary-autostart] failed to start secretary: %v", err))
+		startCtx, startCancel := context.WithDeadline(parentCtx, deadlineAt)
+		err := startFn(startCtx, d.Home)
+		startCancel()
+		if err != nil {
 			d.secStartMu.Lock()
-			d.secStarting = false
-			d.secLastStartErr = err.Error()
+			stale := d.secStartGen != gen
+			if !stale {
+				d.secStarting = false
+				d.secLastStartErr = err.Error()
+			}
 			d.secStartMu.Unlock()
-			d.broadcastSecretaryStatusUpdate("secretary.autostart_failed")
+			if !stale {
+				d.logLifecycleLine(fmt.Sprintf("[secretary-autostart] failed to start secretary: %v", err))
+				d.broadcastSecretaryStatusUpdate("secretary.autostart_failed")
+			}
 			return
 		}
-		// Wait briefly for the detached secretary process / watcher to become alive so
-		// status transitions promptly from STARTING -> IDLE/RUNNING (or back to EXITED on timeout).
-		deadline := time.NewTimer(timeout)
+		// Wait up to the unified deadlineAt for the detached secretary process / watcher to
+		// become alive so status transitions promptly from STARTING -> IDLE/RUNNING (or EXITED).
+		finishReady := func() {
+			d.secStartMu.Lock()
+			stale := d.secStartGen != gen
+			if !stale {
+				d.secStarting = false
+			}
+			d.secStartMu.Unlock()
+			if !stale {
+				d.broadcastSecretaryStatusUpdate("secretary.autostart_ready")
+			}
+		}
+		finishTimeout := func() {
+			d.secStartMu.Lock()
+			stale := d.secStartGen != gen
+			if !stale {
+				d.secStarting = false
+				d.secLastStartErr = "timed out waiting for secretary to come alive"
+			}
+			d.secStartMu.Unlock()
+			if !stale {
+				d.logLifecycleLine("[secretary-autostart] timed out waiting for secretary to come alive")
+				d.broadcastSecretaryStatusUpdate("secretary.autostart_timeout")
+			}
+		}
+		if d.secretaryAlive() {
+			finishReady()
+			return
+		}
+		remaining := time.Until(deadlineAt)
+		if remaining <= 0 {
+			finishTimeout()
+			return
+		}
+		deadline := time.NewTimer(remaining)
 		defer deadline.Stop()
 		poll := time.NewTicker(100 * time.Millisecond)
 		defer poll.Stop()
 		for {
+			d.secStartMu.Lock()
+			superseded := d.secStartGen != gen
+			d.secStartMu.Unlock()
+			if superseded {
+				return
+			}
 			if d.secretaryAlive() {
-				d.secStartMu.Lock()
-				d.secStarting = false
-				d.secStartMu.Unlock()
-				d.broadcastSecretaryStatusUpdate("secretary.autostart_ready")
+				finishReady()
 				return
 			}
 			select {
 			case <-parentCtx.Done():
 				return
 			case <-deadline.C:
-				d.logLifecycleLine("[secretary-autostart] timed out waiting for secretary to come alive")
-				d.secStartMu.Lock()
-				d.secStarting = false
-				d.secLastStartErr = "timed out waiting for secretary to come alive"
-				d.secStartMu.Unlock()
-				d.broadcastSecretaryStatusUpdate("secretary.autostart_timeout")
+				finishTimeout()
 				return
 			case <-poll.C:
 			}
@@ -1989,24 +2154,35 @@ func (d *Daemon) resolveTmuxCCBridge(sessionRef string) (*tmuxcc.Client, string,
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if targetWin != "" {
-		out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -t %s -F %s", tmuxcc.TmuxQuote(targetWin), tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{@curia-role}|#{@curia_role}")))
+		out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -t %s -F %s", tmuxcc.TmuxQuote(targetWin), tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{@curia-role}|#{@curia_role}|#{pane_dead}|#{pane_start_command}")))
 		if err == nil {
 			var fallbackPane, fallbackWin string
 			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-				parts := strings.Split(strings.TrimSpace(line), "|")
+				parts := strings.SplitN(strings.TrimSpace(line), "|", 6)
 				if len(parts) < 2 || !strings.HasPrefix(parts[0], "%") {
+					continue
+				}
+				if len(parts) >= 5 && strings.TrimSpace(parts[4]) == "1" {
+					continue
+				}
+				role1, role2, startCmd := "", "", ""
+				if len(parts) >= 3 {
+					role1 = parts[2]
+				}
+				if len(parts) >= 4 {
+					role2 = parts[3]
+				}
+				if len(parts) >= 6 {
+					startCmd = parts[5]
+				}
+				role := effectiveTmuxPaneRole(role1, role2, startCmd)
+				if isAuxiliaryTmuxPaneRole(role) {
 					continue
 				}
 				if fallbackPane == "" {
 					fallbackPane, fallbackWin = parts[0], parts[1]
 				}
-				role := ""
-				if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
-					role = strings.TrimSpace(parts[2])
-				} else if len(parts) >= 4 {
-					role = strings.TrimSpace(parts[3])
-				}
-				if role != "sidebar" {
+				if (sessionRef == "secretary" && role == "secretary") || (sessionRef != "secretary" && (role == "" || role == "worker")) {
 					return bridge, parts[0], parts[1], true
 				}
 			}
@@ -2016,25 +2192,46 @@ func (d *Daemon) resolveTmuxCCBridge(sessionRef string) (*tmuxcc.Client, string,
 		}
 	}
 	// Match by window name (including remote `<name>@<host>` mirror tabs) or @curia-worker option over the persistent control stream.
-	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{window_name}|#{@curia-worker}|#{@curia-role}|#{@curia_role}")))
+	out, err := bridge.SendCommand(ctx, fmt.Sprintf("list-panes -s -F %s", tmuxcc.TmuxQuote("#{pane_id}|#{window_id}|#{window_name}|#{@curia-worker}|#{@curia-role}|#{@curia_role}|#{pane_dead}|#{pane_start_command}")))
 	if err == nil {
+		var secFallbackPane, secFallbackWin string
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			parts := strings.Split(strings.TrimSpace(line), "|")
-			if len(parts) < 4 {
+			parts := strings.SplitN(strings.TrimSpace(line), "|", 8)
+			if len(parts) < 4 || !strings.HasPrefix(parts[0], "%") {
 				continue
 			}
-			role := ""
-			if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" {
-				role = strings.TrimSpace(parts[4])
-			} else if len(parts) >= 6 {
-				role = strings.TrimSpace(parts[5])
-			}
-			if role == "sidebar" {
+			if len(parts) >= 7 && strings.TrimSpace(parts[6]) == "1" {
 				continue
 			}
-			if parts[3] == sessionRef || parts[2] == sessionRef || strings.HasPrefix(parts[2], sessionRef+"@") || (sessionRef == "secretary" && (parts[2] == "secretary" || parts[3] == "secretary")) {
+			role1, role2, startCmd := "", "", ""
+			if len(parts) >= 5 {
+				role1 = parts[4]
+			}
+			if len(parts) >= 6 {
+				role2 = parts[5]
+			}
+			if len(parts) >= 8 {
+				startCmd = parts[7]
+			}
+			role := effectiveTmuxPaneRole(role1, role2, startCmd)
+			if isAuxiliaryTmuxPaneRole(role) {
+				continue
+			}
+			if sessionRef == "secretary" {
+				if role == "secretary" {
+					return bridge, parts[0], parts[1], true
+				}
+				if role == "" && (parts[2] == "secretary" || parts[3] == "secretary") && secFallbackPane == "" {
+					secFallbackPane, secFallbackWin = parts[0], parts[1]
+				}
+				continue
+			}
+			if parts[3] == sessionRef || parts[2] == sessionRef || strings.HasPrefix(parts[2], sessionRef+"@") {
 				return bridge, parts[0], parts[1], true
 			}
+		}
+		if secFallbackPane != "" {
+			return bridge, secFallbackPane, secFallbackWin, true
 		}
 	}
 	return nil, "", "", false

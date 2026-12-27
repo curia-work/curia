@@ -784,7 +784,35 @@ func (s *Service) reportDigest(name, text, typ string, r map[string]string, zh b
 	return strings.Join(lines, "\n"), p
 }
 
-func pidAlive(pid int) bool { return util.PIDAlive(pid) }
+var (
+	secretaryPIDMatcherMu sync.RWMutex
+	secretaryPIDMatcher   = util.PIDMatchesProcess
+)
+
+// SetSecretaryPIDMatcherForTest overrides the process-identity matcher used by
+// CheckSecretaryHomeAlive and returns a restore function. Intended for unit tests.
+func SetSecretaryPIDMatcherForTest(fn func(pid int, expectedTokens ...string) bool) func() {
+	secretaryPIDMatcherMu.Lock()
+	prev := secretaryPIDMatcher
+	if fn != nil {
+		secretaryPIDMatcher = fn
+	} else {
+		secretaryPIDMatcher = util.PIDMatchesProcess
+	}
+	secretaryPIDMatcherMu.Unlock()
+	return func() {
+		secretaryPIDMatcherMu.Lock()
+		secretaryPIDMatcher = prev
+		secretaryPIDMatcherMu.Unlock()
+	}
+}
+
+func pidMatchesSecretary(pid int, expectedTokens ...string) bool {
+	secretaryPIDMatcherMu.RLock()
+	fn := secretaryPIDMatcher
+	secretaryPIDMatcherMu.RUnlock()
+	return fn(pid, expectedTokens...)
+}
 
 func flockHeld(path string) bool {
 	f, err := os.Open(path)
@@ -802,7 +830,8 @@ func flockHeld(path string) bool {
 // CheckSecretaryHomeAlive performs filesystem & process-level liveness detection for
 // the secretary under home: active events-watch.lock / watch.lock flock, live PIDs in
 // agy-secretary-state.json / secretary-agy.json, or live PIDs in watch.pid / run.pid.
-// Empty or stale state files without a live PID are never treated as alive.
+// On Linux, /proc/<pid>/cmdline is verified to prevent false positives from PID reuse.
+// Empty or stale state files without a live matching PID are never treated as alive.
 func CheckSecretaryHomeAlive(home string) bool {
 	if statusline.WatchLockHeld(home, "", "") {
 		return true
@@ -815,20 +844,24 @@ func CheckSecretaryHomeAlive(home string) bool {
 		if b, err := os.ReadFile(filepath.Join(home, fname)); err == nil {
 			var m map[string]any
 			if json.Unmarshal(b, &m) == nil {
-				for _, k := range []string{"pid", "run_pid"} {
-					if f, ok := m[k].(float64); ok && int(f) > 0 && pidAlive(int(f)) {
-						return true
-					}
+				if f, ok := m["pid"].(float64); ok && int(f) > 0 && pidMatchesSecretary(int(f), "agy", "curia") {
+					return true
+				}
+				if f, ok := m["run_pid"].(float64); ok && int(f) > 0 && pidMatchesSecretary(int(f), "curia") {
+					return true
 				}
 			}
 		}
 	}
 	// Check Claude Code watcher PID (watch.pid) and secretary run PID (run.pid).
-	for _, fname := range []string{"watch.pid", "run.pid"} {
-		if b, err := os.ReadFile(filepath.Join(home, fname)); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && pidAlive(pid) {
-				return true
-			}
+	if b, err := os.ReadFile(filepath.Join(home, "watch.pid")); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && pidMatchesSecretary(pid, "secretary-watch", "curia") {
+			return true
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(home, "run.pid")); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && pidMatchesSecretary(pid, "curia") {
+			return true
 		}
 	}
 	return false

@@ -20,6 +20,7 @@ import (
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
 	"github.com/curia-work/curia/internal/tmuxcc"
+	"github.com/curia-work/curia/internal/util"
 	"golang.org/x/sys/unix"
 )
 
@@ -170,7 +171,7 @@ func workerSidebarEnabled(cfg *config.Config) bool {
 }
 
 func (m *Manager) arrangeLocalWorkerSidebar(cfg *config.Config) {
-	if !workerSidebarEnabled(cfg) || m.CuriaBin == "" || strings.HasSuffix(m.CuriaBin, ".test") {
+	if !workerSidebarEnabled(cfg) || m.CuriaBin == "" || util.IsGoTestBinary(m.CuriaBin) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

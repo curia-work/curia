@@ -124,7 +124,7 @@ func NewController(home string) *Controller {
 		home = config.DefaultHome()
 	}
 	cfg := config.Load(home)
-	self, err := os.Executable()
+	self, err := util.ResolveCuriaBin("", false)
 	if err != nil || self == "" {
 		self = "curia"
 	}
@@ -257,6 +257,9 @@ func (c *Controller) Start(opts StartOptions) error {
 		if c.StartDaemonFn != nil {
 			return c.StartDaemonFn(cfg.DaemonHost, cfg.DaemonPort)
 		}
+		if util.IsGoTestBinary(c.SelfBin) {
+			return fmt.Errorf("refusing to invoke go test binary %q as curia daemon", c.SelfBin)
+		}
 		cmd := exec.Command(c.SelfBin, "daemon", "start", "--home", c.Home,
 			"--host", cfg.DaemonHost, "--port", strconv.Itoa(cfg.DaemonPort))
 		cmd.Stdout = c.out()
@@ -314,8 +317,9 @@ func (c *Controller) Start(opts StartOptions) error {
 		pane = strings.TrimSpace(out)
 
 	default:
-		wrapped := c.Tmux.SecretaryRunsCuria(sess, pane)
-		if opts.New || opts.Restart || !wrapped {
+		paneDead := c.Tmux.PaneDead(pane)
+		wrapped := !paneDead && c.Tmux.SecretaryRunsCuria(sess, pane)
+		if opts.New || opts.Restart || paneDead || !wrapped {
 			var waitFor []string
 			if oldRun := c.CurrentRunPID(); wrapped && oldRun > 0 && oldRun != os.Getpid() {
 				if st := c.processStartTicks(oldRun); st != "" {
@@ -509,11 +513,13 @@ func (c *Controller) Run(opts RunOptions) error {
 }
 
 func (c *Controller) runClaudeSecretary(opts RunOptions, cfg *config.Config, cleanupRunPID func()) error {
-	// Migrating back from agy secretary? Flush unread events back to alerts/ and remove agy state.
+	// Always flush any unread UMB secretary events (e.g. offline messages queued before
+	// autostart, or events migrated from agy) into alerts/*.txt so Claude's secretary-watch
+	// immediately consumes them on start.
+	c.EventsToAlerts()
 	prevSID := c.readRecordedSecretarySession()
 	agy := agents.NewAgyAgent()
 	if fileExists(filepath.Join(c.Home, AgySecStateFile)) || (prevSID != "" && agy.ConversationExists(c.runtimeCtx(), prevSID)) {
-		c.EventsToAlerts()
 		_ = os.Remove(filepath.Join(c.Home, AgySecStateFile))
 	}
 

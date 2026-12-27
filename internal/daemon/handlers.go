@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/curia-work/curia/internal/config"
+	"github.com/curia-work/curia/internal/hooks"
 	"github.com/curia-work/curia/internal/lifecycle"
 	"github.com/curia-work/curia/internal/ptyhost"
 	"github.com/curia-work/curia/internal/queue"
@@ -1570,6 +1571,14 @@ func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool,
 	if pubErr != nil {
 		res["error"] = pubErr.Error()
 		return attachResult(res), nil
+	}
+	// Claude Code secretary's `secretary-watch` consumes `<home>/alerts/*.txt` rather than
+	// `umb.db` directly. Mirror secretary messages to alerts/ and mark the UMB row acked so
+	// both live and newly-autostarted Claude secretaries consume them exactly once (zero loss,
+	// zero duplicate when runClaudeSecretary flushes remaining unacked UMB events).
+	if name == "secretary" && strings.EqualFold(eng, "claude") {
+		hooks.NewEngine(d.Home).RaiseAlertFile(text, "")
+		_, _ = d.UMB.MarkAcked([]int64{ev.ID})
 	}
 	if isUserInteractiveSecretaryMessage(name, source, kind) {
 		if autostarted, secStatus := d.maybeAutoStartSecretary(); autostarted {

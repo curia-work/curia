@@ -7,9 +7,13 @@ import {
   extractReportOutlineHeadings,
   shouldDisplayReportOutline,
 } from '../src/components/ReportView';
+import { ReviewDraftTray } from '../src/components/ReviewDraftTray';
+import { SessionMoreMenu } from '../src/components/SessionMoreMenu';
 import { SessionSidebar } from '../src/components/SessionSidebar';
+import { SettingsModal } from '../src/components/SettingsModal';
 import { StreamView } from '../src/components/StreamView';
 import { BUILTIN_MESSAGES, useI18nStore, type BuiltinLocaleId } from '../src/i18n';
+import { buildCommentAnchor } from '../src/review/anchoring';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
   clearAllPendingOutgoingTimers,
@@ -56,6 +60,19 @@ describe('Secretary EXITED / STARTING status & autostart feedback UX', () => {
     expect(startingSess.status).toBe('starting');
 
     const serverId = useWorkbenchStore.getState().selectedServerId;
+    const secKey = sessionCacheKey(serverId, 'secretary');
+    // Seed a pendingReply entry so we also verify P2-2 clears it when sessions_updated pushes EXITED
+    useWorkbenchStore.setState((s) => ({
+      pendingReplyBySession: {
+        ...s.pendingReplyBySession,
+        [secKey]: {
+          sentAt: Date.now(),
+          baselineAssistantTurnId: null,
+          sawActiveTui: false,
+        },
+      },
+    }));
+
     render(
       <>
         <SessionSidebar />
@@ -81,6 +98,8 @@ describe('Secretary EXITED / STARTING status & autostart feedback UX', () => {
         },
       });
     });
+
+    expect(useWorkbenchStore.getState().pendingReplyBySession[secKey]).toBeUndefined();
 
     const topbarCapsule = screen.getByTestId('topbar-status-capsule');
     expect(topbarCapsule).toHaveAttribute('data-status', 'exited');
@@ -138,7 +157,7 @@ describe('Secretary EXITED / STARTING status & autostart feedback UX', () => {
     expect(within(pinnedSec).queryByTestId('session-status-badge')).not.toBeInTheDocument();
   });
 
-  it('shows "排队中，正在拉起秘书…" on pending outgoing bubble when sending to an exited secretary triggers autostart', async () => {
+  it('shows "排队中，正在拉起秘书…" on autostart and immediately stops spinning when autostart fails back to EXITED', async () => {
     const serverId = useWorkbenchStore.getState().selectedServerId;
     const sessionName = 'secretary';
     const key = sessionCacheKey(serverId, sessionName);
@@ -198,6 +217,110 @@ describe('Secretary EXITED / STARTING status & autostart feedback UX', () => {
       '排队中，正在拉起秘书…',
     );
     expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('启动中');
+
+    // Simulate backend autostart failure broadcasting EXITED -> bubble MUST stop spinning immediately!
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent(serverId, {
+        type: 'sessions_updated',
+        session: 'secretary',
+        payload: {
+          sessions: [
+            {
+              name: 'secretary',
+              role: 'secretary',
+              engine: 'agy',
+              status: 'EXITED',
+              dir: '/tmp/home',
+            },
+          ],
+        },
+      });
+    });
+
+    const afterFailBubbles = screen.getAllByTestId('pending-outgoing-bubble');
+    expect(afterFailBubbles[0]).not.toHaveAttribute('data-autostarting');
+    expect(within(afterFailBubbles[0]).getByTestId('pending-outgoing-status')).toHaveTextContent(
+      '排队中，等待处理…',
+    );
+    expect(afterFailBubbles[0].querySelector('.is-spinning')).toBeNull();
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('已退出');
+  });
+
+  it('triggers starting status & autostart bubble when submitReview routes a review to an offline secretary', async () => {
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const workerSession = 'worker-review-src';
+    const secKey = sessionCacheKey(serverId, 'secretary');
+    const client = getDaemonClient(serverId)!;
+
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent(serverId, {
+        type: 'sessions_updated',
+        session: 'secretary',
+        payload: {
+          sessions: [
+            {
+              name: 'secretary',
+              role: 'secretary',
+              engine: 'agy',
+              status: 'EXITED',
+              dir: '/tmp/home',
+            },
+          ],
+        },
+      });
+    });
+
+    const anchor = buildCommentAnchor({
+      sourceType: 'report_file',
+      fullText: 'Offline review quote target text',
+      startOffset: 0,
+      endOffset: 20,
+      filePath: '/repo/report.md',
+    });
+    useReviewStore.getState().addItem(serverId, workerSession, anchor, '转交离线秘书处理');
+    useReviewStore.getState().setRouteMode(serverId, workerSession, 'via_secretary');
+
+    vi.spyOn(client, 'submitReview').mockResolvedValueOnce({
+      ok: true,
+      routed_to: 'secretary',
+      review_id: 'rev-offline-1',
+      secretary_autostart: true,
+      secretary_status: 'STARTING',
+    });
+    vi.spyOn(client, 'getSessionTurns').mockImplementation(async () => ({
+      ...(useWorkbenchStore.getState().turnsCache[secKey] ?? {
+        session: 'secretary',
+        engine: 'agy',
+        turns: [],
+        tui_state: { status: 'idle' },
+      }),
+    }));
+
+    render(
+      <>
+        <StreamView
+          serverId={serverId}
+          sessionName="secretary"
+          turns={useWorkbenchStore.getState().turnsCache[secKey]?.turns ?? []}
+        />
+        <ReviewDraftTray serverId={serverId} sessionName={workerSession} />
+      </>,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /打包转交秘书 \(1\)/ }));
+      await Promise.resolve();
+    });
+
+    const bubble = screen.getByTestId('pending-outgoing-bubble');
+    expect(bubble).toHaveAttribute('data-autostarting', 'true');
+    expect(within(bubble).getByTestId('pending-outgoing-status')).toHaveTextContent(
+      '排队中，正在拉起秘书…',
+    );
+    const secSess = useWorkbenchStore
+      .getState()
+      .servers[serverId]?.state?.sessions.find((s) => s.name === 'secretary');
+    expect(secSess?.status).toBe('starting');
   });
 
   it('keeps required status.starting, stream.outgoingStartingSecretary, and report TOC keys aligned across all 4 locales', () => {
@@ -246,9 +369,13 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
     '### tilde fence 注释也不应进入目录',
     '~~~',
     '',
-    '## `deliverToSessionPrepared()` 流程',
+    '> ## 引用块内的标题不应进入目录',
+    '',
+    '## `foo__bar__baz` 流程',
     '',
     '说明正文。',
+    '',
+    '## 中文*斜体*标题',
     '',
     '### 总结',
     '',
@@ -270,6 +397,8 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
     useReviewStore.getState().resetAll();
     useWorkbenchStore.setState({
       outlineOpen: true,
+      settingsModalOpen: false,
+      settingsTab: 'appearance',
       selectedReportPath: reportA.path,
       fileCache: {
         [`srv-1::${reportA.path}`]: {
@@ -288,11 +417,12 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
     vi.restoreAllMocks();
   });
 
-  it('extracts #/##/### headings while skipping fenced code blocks and handling Chinese, inline code, and duplicate headings', () => {
+  it('extracts #/##/### headings while skipping fenced code blocks and preserving inline code underscores & CJK emphasis', () => {
     const headings = extractReportOutlineHeadings(reportAMarkdown);
     expect(headings.map((h) => ({ level: h.level, label: h.label }))).toEqual([
       { level: 1, label: '架构设计总览' },
-      { level: 2, label: 'deliverToSessionPrepared() 流程' },
+      { level: 2, label: 'foo__bar__baz 流程' },
+      { level: 2, label: '中文斜体标题' },
       { level: 3, label: '总结' },
       { level: 2, label: '验证与回归' },
       { level: 3, label: '总结' },
@@ -327,6 +457,7 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     expect(document.querySelector('.toc-sidebar')).toBeNull();
     expect(document.querySelector('.toc-expand-pill')).toBeNull();
+    expect(document.querySelector('.stream-with-toc')).toBeNull();
 
     rerender(<StreamView serverId="srv-1" sessionName="worker-1" turns={multiHeadingTurns} />);
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
@@ -334,51 +465,63 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
     expect(document.querySelector('.toc-expand-pill')).toBeNull();
   });
 
-  it('renders collapsible TOC in ReportView, scrolls accurately to Chinese / inline-code / duplicate headings, and refreshes on report switch', () => {
+  it('renders DOM-aligned collapsible TOC in ReportView (excluding blockquote headings), scrolls accurately, resets scroll on switch, and syncs with SettingsModal & SessionMoreMenu', () => {
     const { container } = render(
-      <ReportView
-        serverId="srv-1"
-        sessionName="secretary"
-        reports={[reportA, reportB]}
-      />,
+      <>
+        <SessionMoreMenu />
+        <SettingsModal />
+        <ReportView
+          serverId="srv-1"
+          sessionName="secretary"
+          reports={[reportA, reportB]}
+        />
+      </>,
     );
 
     const toc = screen.getByLabelText('章节大纲');
     expect(toc).toBeInTheDocument();
-    const tocButtons = within(toc).getAllByRole('button').filter((b) => b.classList.contains('toc-link'));
+    const tocButtons = within(toc)
+      .getAllByRole('button')
+      .filter((b) => b.classList.contains('toc-link'));
     expect(tocButtons.map((b) => b.textContent)).toEqual([
       '架构设计总览',
-      'deliverToSessionPrepared() 流程',
+      'foo__bar__baz 流程',
+      '中文斜体标题',
       '总结',
       '验证与回归',
       '总结',
     ]);
 
-    // Verify fenced code block comments did NOT appear in TOC
+    // Fenced code blocks & blockquote headings MUST NOT enter TOC
     expect(toc.textContent).not.toContain('代码块里的注释');
     expect(toc.textContent).not.toContain('tilde fence');
+    expect(toc.textContent).not.toContain('引用块内的标题');
 
-    // Attach spies to rendered DOM headings (including both duplicate "总结" h3 nodes)
-    const renderedHeadings = Array.from(container.querySelectorAll('h1, h2, h3')) as HTMLElement[];
-    expect(renderedHeadings).toHaveLength(5);
+    // Attach spies to non-blockquote DOM headings (exact 1-to-1 match with TOC items!)
+    const renderedHeadings = Array.from(container.querySelectorAll('h1, h2, h3')).filter(
+      (el) => !el.closest('blockquote'),
+    ) as HTMLElement[];
+    expect(renderedHeadings).toHaveLength(6);
     const spies = renderedHeadings.map((el) => {
       const fn = vi.fn();
       el.scrollIntoView = fn;
       return fn;
     });
 
-    // Click inline-code heading (#1)
+    // Click inline-code underscore heading (#1) & CJK emphasis heading (#2)
     fireEvent.click(tocButtons[1]);
     expect(spies[1]).toHaveBeenCalledTimes(1);
-
-    // Click 1st "总结" (#2) vs 2nd "总结" (#4) -> each targets its own exact DOM heading!
     fireEvent.click(tocButtons[2]);
     expect(spies[2]).toHaveBeenCalledTimes(1);
-    expect(spies[4]).toHaveBeenCalledTimes(0);
 
-    fireEvent.click(tocButtons[4]);
-    expect(spies[4]).toHaveBeenCalledTimes(1);
-    expect(spies[2]).toHaveBeenCalledTimes(1);
+    // Click 1st "总结" (#3) vs 2nd "总结" (#5) -> each targets its own exact DOM heading!
+    fireEvent.click(tocButtons[3]);
+    expect(spies[3]).toHaveBeenCalledTimes(1);
+    expect(spies[5]).toHaveBeenCalledTimes(0);
+
+    fireEvent.click(tocButtons[5]);
+    expect(spies[5]).toHaveBeenCalledTimes(1);
+    expect(spies[3]).toHaveBeenCalledTimes(1);
 
     // Verify smooth container scrollTo path when bounding rects have layout geometry
     const scrollPane = screen.getByTestId('report-scroll-pane');
@@ -396,7 +539,7 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
       y: 50,
       toJSON: () => ({}),
     });
-    vi.spyOn(renderedHeadings[3], 'getBoundingClientRect').mockReturnValue({
+    vi.spyOn(renderedHeadings[4], 'getBoundingClientRect').mockReturnValue({
       top: 412,
       bottom: 440,
       left: 0,
@@ -408,24 +551,40 @@ describe('ReportView TOC migration & StreamView TOC removal', () => {
       toJSON: () => ({}),
     });
 
-    fireEvent.click(tocButtons[3]);
+    fireEvent.click(tocButtons[4]);
     expect(scrollToSpy).toHaveBeenCalledWith({ top: 450, behavior: 'smooth' });
 
-    // Collapse & expand TOC using shared outlineOpen preference
+    // Collapse TOC -> expand pill sits INSIDE .report-header-bar (never floating over path)
     fireEvent.click(within(toc).getByRole('button', { name: '收起章节目录' }));
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     expect(useWorkbenchStore.getState().outlineOpen).toBe(false);
 
     const expandPill = screen.getByRole('button', { name: '展开章节目录' });
-    expect(expandPill).toHaveTextContent('目录 (5)');
-    fireEvent.click(expandPill);
-    expect(screen.getByLabelText('章节大纲')).toBeInTheDocument();
-    expect(useWorkbenchStore.getState().outlineOpen).toBe(true);
+    expect(expandPill).toHaveTextContent('目录 (6)');
+    expect(expandPill.closest('.report-header-bar')).not.toBeNull();
 
-    // Switching to reportB (only 1 heading) refreshes TOC and hides it cleanly
+    // Toggle back ON via SessionMoreMenu
+    fireEvent.click(screen.getByRole('button', { name: '更多与设置' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /报告页自动显示章节目录/ }));
+    expect(useWorkbenchStore.getState().outlineOpen).toBe(true);
+    expect(screen.getByLabelText('章节大纲')).toBeInTheDocument();
+
+    // Toggle OFF via SettingsModal checkbox -> ReportView TOC hides immediately
     act(() => {
-      useWorkbenchStore.setState({ selectedReportPath: reportB.path });
+      useWorkbenchStore.setState({ settingsModalOpen: true, settingsTab: 'appearance' });
     });
+    const settingsToggle = screen.getByLabelText('报告页自动显示章节目录');
+    expect(settingsToggle).toBeChecked();
+    fireEvent.click(settingsToggle);
+    expect(useWorkbenchStore.getState().outlineOpen).toBe(false);
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
+
+    // Switching to reportB resets scrollTop back to 0 and hides TOC (only 1 heading)
+    scrollPane.scrollTop = 340;
+    act(() => {
+      useWorkbenchStore.setState({ selectedReportPath: reportB.path, outlineOpen: true });
+    });
+    expect(scrollPane.scrollTop).toBe(0);
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '展开章节目录' })).not.toBeInTheDocument();
   });
