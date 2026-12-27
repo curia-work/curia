@@ -83,6 +83,7 @@ func (m *Manager) Send(ctx context.Context, opts SendOptions) (*SendResult, erro
 		return nil, err
 	}
 
+	m.removeWorkerFile(name, "stop-nag-count")
 	m.markAnswered(name, trimmed)
 	_ = m.Registry.Update(func(reg *registry.Registry) error {
 		if by == "secretary" {

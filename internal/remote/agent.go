@@ -546,7 +546,7 @@ func (a *RemoteAgent) handleHostCmd(frame MuxFrame) {
 			resp.Error = err.Error()
 		} else {
 			wDir := filepath.Join(a.RemoteDir, "workers", worker)
-			for _, f := range []string{"token", "initial.md", "agy-settings.json", "events-watch.lock"} {
+			for _, f := range []string{"token", "initial.md", "agy-settings.json", "events-watch.lock", "reported", "offline-stop-nags"} {
 				_ = os.Remove(filepath.Join(wDir, f))
 			}
 			resp.Payload = map[string]any{"cleaned": worker}

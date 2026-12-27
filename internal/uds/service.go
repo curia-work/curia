@@ -922,6 +922,7 @@ func (s *Service) ReportSubmit(rawName, body, convID string) (map[string]any, st
 	if turnEndedTypes[typ] {
 		_ = os.WriteFile(filepath.Join(wDir, "reported"), []byte(typ), 0o644)
 		_ = os.WriteFile(filepath.Join(wDir, "after-report"), []byte("reported"), 0o644)
+		_ = os.Remove(filepath.Join(wDir, hooks.StopNagCountFile))
 	} else {
 		_ = os.Remove(filepath.Join(wDir, "after-report"))
 	}
@@ -1106,6 +1107,7 @@ func (s *Service) SendMessage(rawName, text string, force bool) (map[string]any,
 	}
 
 	_ = s.appendLog(name, "secretary→worker", trimmed)
+	_ = os.Remove(filepath.Join(s.Home, "workers", name, hooks.StopNagCountFile))
 	_ = s.Registry.Update(func(reg *registry.Registry) error {
 		reg.Focus = name
 		if rw := reg.Workers[name]; rw != nil {

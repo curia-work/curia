@@ -55,6 +55,7 @@ type Options struct {
 	StateThrottle          time.Duration
 	LifecycleCheckInterval time.Duration
 	WindowLivenessCheck    lifecycle.WindowLivenessChecker
+	PaneStateCheck         lifecycle.PaneStateChecker
 	Clock                  lifecycle.Clock
 	CockpitHTMLPath        string
 	UIDistDir              string
@@ -211,8 +212,14 @@ func New(opts Options) (*Daemon, error) {
 		StartingCheckInterval:  lifecycle.DefaultStartingCheckInterval,
 		StartingStallThreshold: lifecycle.DefaultStartingStallThreshold,
 		StallThreshold:         lifecycle.DefaultStallThreshold,
+		StallRepeatInterval:    lifecycle.DefaultStallRepeatInterval,
+		IdleCheckInterval:      lifecycle.DefaultIdleCheckInterval,
+		IdleConsecutiveNeeded:  lifecycle.DefaultIdleConsecutiveNeeded,
+		IdleRepeatInterval:     lifecycle.DefaultIdleRepeatInterval,
+		IdleMinWorkerAge:       lifecycle.DefaultIdleMinWorkerAge,
 		WrapupThreshold:        lifecycle.DefaultWrapupThreshold,
 		WindowLivenessCheck:    opts.WindowLivenessCheck,
+		PaneStateCheck:         opts.PaneStateCheck,
 		DialogCheck:            d.checkActiveWorkerDialogs,
 		OnEvent: func(eventType string, payload map[string]any) {
 			d.Events.Broadcast(eventType, payload, "")
@@ -221,6 +228,9 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.WindowLivenessCheck == nil {
 		schedOpts.BatchWindowLivenessCheck = d.checkWorkersWindowLivenessBatch
+	}
+	if opts.PaneStateCheck == nil {
+		schedOpts.BatchPaneStateCheck = d.checkWorkersPaneStateBatch
 	}
 	d.Lifecycle = lifecycle.NewScheduler(schedOpts)
 
@@ -550,6 +560,136 @@ func (d *Daemon) lookupHostMuxForWorker(w registry.Worker, cfg *config.Config) *
 		return nil
 	}
 	return d.RemoteMux.Get(resolved.CanonicalHostKey())
+}
+
+// checkWorkersPaneStateBatch captures live pane screens for active local and remote workers
+// (preferring PTYHost / tmux -CC / connected HostMux Channel 1, with direct tmux/SSH fallback
+// when disconnected) and classifies each pane into working / idle / waiting / unknown.
+func (d *Daemon) checkWorkersPaneStateBatch(ctx context.Context, workers map[string]registry.Worker) map[string]lifecycle.PaneSnapshot {
+	results := make(map[string]lifecycle.PaneSnapshot, len(workers))
+	if len(workers) == 0 {
+		return results
+	}
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = d.ctx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cfg := config.Load(d.Home)
+
+	// Cache fallback direct SSH connections per remote hostSpec for the duration of this tick.
+	type fallbackSSH struct {
+		capture func(ctx context.Context, target string) (string, error)
+		closeFn func() error
+	}
+	fallbackConns := map[string]*fallbackSSH{}
+	defer func() {
+		for _, fc := range fallbackConns {
+			if fc != nil && fc.closeFn != nil {
+				_ = fc.closeFn()
+			}
+		}
+	}()
+
+	names := make([]string, 0, len(workers))
+	for n := range workers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if parentCtx.Err() != nil {
+			return results
+		}
+		w := workers[name]
+		host := strings.TrimSpace(w.String("host"))
+		hostLabel := strings.TrimSpace(w.String("host_alias"))
+		if hostLabel == "" {
+			hostLabel = host
+		}
+		win := strings.TrimSpace(w.String("window"))
+
+		var screen string
+		if host != "" {
+			if win == "" {
+				results[name] = lifecycle.PaneSnapshot{State: lifecycle.PaneStateUnknown, Host: hostLabel}
+				continue
+			}
+			// Fast path: connected HostMux Channel 1 (`tmux.capture_pane`).
+			if mux := d.lookupHostMuxForWorker(w, cfg); mux != nil && mux.Connected() {
+				cmdCtx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+				resp, herr := mux.SendHostCommand(cmdCtx, "tmux.capture_pane", map[string]any{"target": win, "lines": 40})
+				cancel()
+				if herr == nil && resp != nil && resp.OK && resp.Payload != nil {
+					screen, _ = resp.Payload["output"].(string)
+				}
+			} else if !d.opts.DisableRemoteMux {
+				// HostMux disconnected (e.g. remote-agent not listening): trigger background reconnect
+				// and fall back to direct SSH tmux capture-pane so idle workers are still caught!
+				d.triggerRemoteReconcile()
+				hostSpec, tmuxSess, ok := remoteHostSpecForWorker(w)
+				if ok {
+					fc, exists := fallbackConns[hostSpec]
+					if !exists {
+						dialCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+						cli, closeFn, derr := d.acquireRemoteSSHClient(dialCtx, hostSpec, tmuxSess)
+						cancel()
+						if derr == nil && cli != nil {
+							fc = &fallbackSSH{
+								closeFn: closeFn,
+								capture: func(cctx context.Context, target string) (string, error) {
+									return runRemoteCapturePaneSSH(cctx, cli, target, 40)
+								},
+							}
+						}
+						fallbackConns[hostSpec] = fc
+					}
+					if fc != nil {
+						capCtx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
+						out, cerr := fc.capture(capCtx, win)
+						cancel()
+						if cerr == nil {
+							screen = out
+						}
+					}
+				}
+			}
+		} else {
+			screen = d.captureSessionScreen(name)
+			if screen == "" {
+				// Fallback when neither PTYHost nor tmux -CC bridge is attached.
+				target := strings.TrimSpace(w.String("pane_id"))
+				if target == "" {
+					target = win
+				}
+				if target != "" {
+					sock := strings.TrimSpace(w.String("tmux_socket"))
+					if sock == "" {
+						sock = cfg.TmuxSocket
+					}
+					if sock != "" || d.tmuxBridge == nil {
+						capCtx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+						args := []string{}
+						if sock != "" {
+							args = append(args, "-L", sock)
+						}
+						args = append(args, "capture-pane", "-p", "-J", "-S", "-40", "-t", target)
+						if out, err := exec.CommandContext(capCtx, "tmux", args...).Output(); err == nil {
+							screen = string(out)
+						}
+						cancel()
+					}
+				}
+			}
+		}
+
+		snap := lifecycle.ClassifyPaneScreen(screen, w.String("agent"))
+		snap.Host = hostLabel
+		results[name] = snap
+	}
+	return results
 }
 
 // checkActiveWorkerDialogs runs strict own-workspace trust auto-confirm and

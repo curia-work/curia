@@ -16,7 +16,9 @@ import (
 
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/tui"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/util"
 )
 
 var (
@@ -372,8 +374,116 @@ const (
 	DefaultStartingStallThreshold = 3 * time.Minute
 	DefaultStartingCheckInterval  = 4 * time.Second
 	DefaultStallThreshold         = 20 * time.Minute
+	DefaultStallRepeatInterval    = 15 * time.Minute
 	DefaultWrapupThreshold        = 30 * time.Minute
+	DefaultIdleCheckInterval      = 60 * time.Second
+	DefaultIdleConsecutiveNeeded  = 2
+	DefaultIdleRepeatInterval     = 15 * time.Minute
+	DefaultIdleMinWorkerAge       = 45 * time.Second
 )
+
+// PaneActivityState classifies a live worker pane's execution state.
+type PaneActivityState string
+
+const (
+	PaneStateUnknown PaneActivityState = "unknown"
+	PaneStateWorking PaneActivityState = "working"
+	PaneStateIdle    PaneActivityState = "idle"
+	PaneStateWaiting PaneActivityState = "waiting"
+)
+
+// PaneSnapshot holds a worker's classified pane state and recent denoised output tail.
+type PaneSnapshot struct {
+	State PaneActivityState
+	Host  string
+	Tail  string
+}
+
+// PaneStateChecker probes a single active worker's live pane state (local or remote).
+type PaneStateChecker func(ctx context.Context, name string, worker registry.Worker) PaneSnapshot
+
+// BatchPaneStateChecker probes a batch of active workers' live pane states in one tick.
+type BatchPaneStateChecker func(ctx context.Context, workers map[string]registry.Worker) map[string]PaneSnapshot
+
+var (
+	paneTailNoiseRE = regexp.MustCompile(`^(?:[─━═┄┈╌╍⎯\-_=·•\s]{4,}|[▀▄█▌▐░▒▓\s]+)$`)
+	idlePromptRE    = regexp.MustCompile(`(?i)^\s*(?:[>❯›→](?:\s|$)|(?:\?\s*for\s+shortcuts|shift\+tab\s+to\s+cycle|Ask\s+Codex|Add\s+a\s+follow-up|⏵⏵\s*(?:bypass\s+permissions|auto\s+mode|accept\s+edits|plan\s+mode)))|\?\s*for\s+shortcuts|shift\+tab\s+to\s+cycle`)
+)
+
+// ExtractPaneTail returns up to maxLines denoised non-empty tail lines from a captured pane.
+func ExtractPaneTail(screen string, maxLines int) string {
+	if maxLines <= 0 {
+		maxLines = 10
+	}
+	clean := util.StripANSI(screen)
+	if strings.TrimSpace(clean) == "" {
+		return ""
+	}
+	var lines []string
+	for _, raw := range util.SplitLines(clean) {
+		trimmedRight := strings.TrimRight(raw, " \t")
+		trimmed := strings.TrimSpace(trimmedRight)
+		if trimmed == "" || paneTailNoiseRE.MatchString(trimmed) {
+			continue
+		}
+		lines = append(lines, util.TruncateRunes(trimmedRight, 160))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func hasIdlePrompt(screen string) bool {
+	clean := util.StripANSI(screen)
+	var nonEmpty []string
+	for _, raw := range util.SplitLines(clean) {
+		if t := strings.TrimSpace(raw); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return false
+	}
+	start := len(nonEmpty) - 12
+	if start < 0 {
+		start = 0
+	}
+	for _, line := range nonEmpty[start:] {
+		if idlePromptRE.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyPaneScreen maps a captured terminal pane screen into a PaneSnapshot.
+func ClassifyPaneScreen(screen, agent string) PaneSnapshot {
+	if strings.TrimSpace(util.StripANSI(screen)) == "" {
+		return PaneSnapshot{State: PaneStateUnknown}
+	}
+	proj := tui.NewProjector()
+	st := proj.Project(screen, agent)
+	tail := ExtractPaneTail(screen, 10)
+	switch st.Status {
+	case "waiting_permission":
+		return PaneSnapshot{State: PaneStateWaiting, Tail: tail}
+	case "tool_running", "thinking", "api_retry":
+		return PaneSnapshot{State: PaneStateWorking, Tail: tail}
+	case "interrupted":
+		return PaneSnapshot{State: PaneStateIdle, Tail: tail}
+	case "idle":
+		if hasIdlePrompt(screen) {
+			return PaneSnapshot{State: PaneStateIdle, Tail: tail}
+		}
+		return PaneSnapshot{State: PaneStateUnknown, Tail: tail}
+	default:
+		return PaneSnapshot{State: PaneStateUnknown, Tail: tail}
+	}
+}
 
 // WindowCheckResult captures the detailed result of probing a local or remote worker's tmux window.
 type WindowCheckResult struct {
@@ -501,22 +611,47 @@ type SchedulerOptions struct {
 	LivenessCheck            LivenessChecker
 	WindowLivenessCheck      WindowLivenessChecker
 	BatchWindowLivenessCheck BatchWindowLivenessChecker
+	PaneStateCheck           PaneStateChecker
+	BatchPaneStateCheck      BatchPaneStateChecker
 	DialogCheck              func(ctx context.Context)
 	OnEvent                  EventCallback
 	CheckInterval            time.Duration // default 15s (or next due reminder if sooner)
 	StartingCheckInterval    time.Duration // default 4s when any STARTING worker exists
 	StartingStallThreshold   time.Duration // default 3m for STARTING workers (when StallThreshold > 0 or explicitly set)
 	StallThreshold           time.Duration // default 20m for PROGRESS/WORKING/RUNNING (0 disables stall alerts)
+	StallRepeatInterval      time.Duration // default 15m repeat escalation while stalled with no new report (<0 disables repeats)
+	IdleCheckInterval        time.Duration // default 60s between pane idle probes per active worker
+	IdleConsecutiveNeeded    int           // default 2 consecutive idle detections before alerting
+	IdleRepeatInterval       time.Duration // default 15m cooldown between repeated idle-unreported alerts (<0 disables repeats)
+	IdleMinWorkerAge         time.Duration // default 45s minimum age before idle-unreported probing (<0 disables wait)
 	WrapupThreshold          time.Duration // default 30m (0 disables auto-wrapup alerts)
 }
 
 // TickSummary reports what happened during one deterministic scheduler tick.
 type TickSummary struct {
-	FiredReminders []string
-	StalledWorkers []string
-	DeadWorkers    []string
-	WrapupWorkers  []string
-	WindowAlerts   []WindowAlert
+	FiredReminders        []string
+	StalledWorkers        []string
+	IdleUnreportedWorkers []string
+	DeadWorkers           []string
+	WrapupWorkers         []string
+	WindowAlerts          []WindowAlert
+}
+
+type stallTracker struct {
+	key         string
+	count       int
+	lastAlertAt time.Time
+}
+
+type idleTracker struct {
+	refKey      string
+	lastProbeAt time.Time
+	lastState   PaneActivityState
+	lastTail    string
+	consecutive int
+	idleSince   time.Time
+	lastAlertAt time.Time
+	alertCount  int
 }
 
 // Scheduler replaces the standalone Python `curia lifecycle` process with a single
@@ -530,20 +665,28 @@ type Scheduler struct {
 	livenessCheck            LivenessChecker
 	windowLivenessCheck      WindowLivenessChecker
 	batchWindowLivenessCheck BatchWindowLivenessChecker
+	paneStateCheck           PaneStateChecker
+	batchPaneStateCheck      BatchPaneStateChecker
 	dialogCheck              func(ctx context.Context)
 	onEvent                  EventCallback
 	checkInterval            time.Duration
 	startingCheckInterval    time.Duration
 	startingStallThreshold   time.Duration
 	stallThreshold           time.Duration
+	stallRepeatInterval      time.Duration
+	idleCheckInterval        time.Duration
+	idleConsecutiveNeeded    int
+	idleRepeatInterval       time.Duration
+	idleMinWorkerAge         time.Duration
 	wrapupThreshold          time.Duration
 
 	mu            sync.Mutex
 	started       bool
 	stopped       bool
-	alertedStall  map[string]string // worker -> last_report_at/started_at key
-	alertedDead   map[string]string // worker -> window/started_at key
-	alertedWrapup map[string]string // worker -> last_report_at key
+	stallTrack    map[string]*stallTracker // worker -> stall & escalation state
+	idleTrack     map[string]*idleTracker  // worker -> consecutive pane-idle state
+	alertedDead   map[string]string        // worker -> window/started_at key
+	alertedWrapup map[string]string        // worker -> last_report_at key
 	wakeCh        chan struct{}
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -578,6 +721,32 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 			startingStall = opts.StallThreshold
 		}
 	}
+	stallRepeat := opts.StallRepeatInterval
+	if stallRepeat == 0 && (opts.StallThreshold > 0 || startingStall > 0) {
+		stallRepeat = DefaultStallRepeatInterval
+	} else if stallRepeat < 0 {
+		stallRepeat = 0
+	}
+	idleCheckIv := opts.IdleCheckInterval
+	if idleCheckIv <= 0 {
+		idleCheckIv = DefaultIdleCheckInterval
+	}
+	idleConsec := opts.IdleConsecutiveNeeded
+	if idleConsec <= 0 {
+		idleConsec = DefaultIdleConsecutiveNeeded
+	}
+	idleRepeat := opts.IdleRepeatInterval
+	if idleRepeat == 0 {
+		idleRepeat = DefaultIdleRepeatInterval
+	} else if idleRepeat < 0 {
+		idleRepeat = 0
+	}
+	idleMinAge := opts.IdleMinWorkerAge
+	if idleMinAge == 0 {
+		idleMinAge = DefaultIdleMinWorkerAge
+	} else if idleMinAge < 0 {
+		idleMinAge = 0
+	}
 	return &Scheduler{
 		home:                     opts.Home,
 		clock:                    clk,
@@ -587,14 +756,22 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 		livenessCheck:            opts.LivenessCheck,
 		windowLivenessCheck:      opts.WindowLivenessCheck,
 		batchWindowLivenessCheck: opts.BatchWindowLivenessCheck,
+		paneStateCheck:           opts.PaneStateCheck,
+		batchPaneStateCheck:      opts.BatchPaneStateCheck,
 		dialogCheck:              opts.DialogCheck,
 		onEvent:                  opts.OnEvent,
 		checkInterval:            checkIv,
 		startingCheckInterval:    startingCheckIv,
 		startingStallThreshold:   startingStall,
 		stallThreshold:           opts.StallThreshold,
+		stallRepeatInterval:      stallRepeat,
+		idleCheckInterval:        idleCheckIv,
+		idleConsecutiveNeeded:    idleConsec,
+		idleRepeatInterval:       idleRepeat,
+		idleMinWorkerAge:         idleMinAge,
 		wrapupThreshold:          opts.WrapupThreshold,
-		alertedStall:             map[string]string{},
+		stallTrack:               map[string]*stallTracker{},
+		idleTrack:                map[string]*idleTracker{},
 		alertedDead:              map[string]string{},
 		alertedWrapup:            map[string]string{},
 		wakeCh:                   make(chan struct{}, 1),
@@ -726,8 +903,9 @@ func (s *Scheduler) TickContext(ctx context.Context) TickSummary {
 	now := s.clock.Now().UTC()
 	var sum TickSummary
 	sum.FiredReminders = s.checkReminders(now)
-	stalled, dead, wrapup, winAlerts := s.checkWorkers(ctx, now)
+	stalled, idleUnreported, dead, wrapup, winAlerts := s.checkWorkers(ctx, now)
 	sum.StalledWorkers = stalled
+	sum.IdleUnreportedWorkers = idleUnreported
 	sum.DeadWorkers = dead
 	sum.WrapupWorkers = wrapup
 	sum.WindowAlerts = winAlerts
@@ -840,16 +1018,18 @@ func (s *Scheduler) checkReminders(now time.Time) []string {
 	return firedIDs
 }
 
-func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, dead, wrapup []string, winAlerts []WindowAlert) {
+func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, idleUnreported, dead, wrapup []string, winAlerts []WindowAlert) {
 	if s.reg == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
-	if s.stallThreshold <= 0 && s.startingStallThreshold <= 0 && s.wrapupThreshold <= 0 && s.livenessCheck == nil && s.windowLivenessCheck == nil && s.batchWindowLivenessCheck == nil {
-		return nil, nil, nil, nil
+	hasPaneChecker := s.paneStateCheck != nil || s.batchPaneStateCheck != nil
+	if s.stallThreshold <= 0 && s.startingStallThreshold <= 0 && s.wrapupThreshold <= 0 &&
+		s.livenessCheck == nil && s.windowLivenessCheck == nil && s.batchWindowLivenessCheck == nil && !hasPaneChecker {
+		return nil, nil, nil, nil, nil
 	}
 	reg, err := s.reg.Read()
 	if err != nil || len(reg.Workers) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 
 	cfg := config.Load(s.home)
@@ -863,7 +1043,50 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 	}
 	sort.Strings(names)
 
-	// Run all external liveness probes OUTSIDE s.mu so Scheduler.Stop() is never blocked
+	// Decide which active workers need a pane probe this tick (throttled to idleCheckInterval,
+	// or triggered immediately when a stall/escalation alert is due so we attach pane state & tail).
+	paneProbeTargets := map[string]registry.Worker{}
+	idleProbeDue := map[string]bool{}
+	if hasPaneChecker && len(activeWorkers) > 0 {
+		s.mu.Lock()
+		for _, n := range names {
+			w, ok := activeWorkers[n]
+			if !ok {
+				continue
+			}
+			status := strings.ToUpper(w.String("status"))
+			refTS, refTime, okTS := latestWorkerActivityTime(w)
+			refKey := status + "|" + refTS
+			discuss := strings.EqualFold(strings.TrimSpace(w.String("mode")), "discuss")
+
+			if !discuss {
+				it := s.idleTrack[n]
+				if it == nil || it.refKey != refKey {
+					if !okTS || s.idleMinWorkerAge <= 0 || now.Sub(refTime) >= s.idleMinWorkerAge {
+						idleProbeDue[n] = true
+						paneProbeTargets[n] = w
+					}
+				} else if now.Sub(it.lastProbeAt) >= s.idleCheckInterval {
+					idleProbeDue[n] = true
+					paneProbeTargets[n] = w
+				}
+			}
+
+			effectiveStall := s.stallThreshold
+			if status == "STARTING" && s.startingStallThreshold > 0 {
+				effectiveStall = s.startingStallThreshold
+			}
+			if effectiveStall > 0 && okTS && now.Sub(refTime) >= effectiveStall {
+				st := s.stallTrack[n]
+				if st == nil || st.key != refKey || (s.stallRepeatInterval > 0 && now.Sub(st.lastAlertAt) >= s.stallRepeatInterval) {
+					paneProbeTargets[n] = w
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	// Run all external liveness & pane probes OUTSIDE s.mu so Scheduler.Stop() is never blocked
 	// and so a single tick reuses one batch tmux query across all active workers!
 	var windowResults map[string]WindowCheckResult
 	if len(activeWorkers) > 0 {
@@ -874,9 +1097,25 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 			for _, n := range names {
 				if w, ok := activeWorkers[n]; ok {
 					if ctx.Err() != nil {
-						return nil, nil, nil, nil
+						return nil, nil, nil, nil, nil
 					}
 					windowResults[n] = s.windowLivenessCheck(n, w)
+				}
+			}
+		}
+	}
+	var paneResults map[string]PaneSnapshot
+	if len(paneProbeTargets) > 0 {
+		if s.batchPaneStateCheck != nil {
+			paneResults = s.batchPaneStateCheck(ctx, paneProbeTargets)
+		} else if s.paneStateCheck != nil {
+			paneResults = make(map[string]PaneSnapshot, len(paneProbeTargets))
+			for _, n := range names {
+				if w, ok := paneProbeTargets[n]; ok {
+					if ctx.Err() != nil {
+						return nil, nil, nil, nil, nil
+					}
+					paneResults[n] = s.paneStateCheck(ctx, n, w)
 				}
 			}
 		}
@@ -891,7 +1130,7 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 				continue
 			}
 			if ctx.Err() != nil {
-				return nil, nil, nil, nil
+				return nil, nil, nil, nil, nil
 			}
 			legacyAlive[n] = s.livenessCheck(n, w)
 		}
@@ -908,17 +1147,31 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 	var toEmit []pendingAlert
 
 	s.mu.Lock()
+	// Prune trackers for workers that were closed/removed from registry.
+	for name := range s.stallTrack {
+		if _, exists := reg.Workers[name]; !exists {
+			delete(s.stallTrack, name)
+		}
+	}
+	for name := range s.idleTrack {
+		if _, exists := reg.Workers[name]; !exists {
+			delete(s.idleTrack, name)
+		}
+	}
+
 	for _, name := range names {
 		w := reg.Workers[name]
 		status := strings.ToUpper(w.String("status"))
 		if status == "SHELVED" || status == "CLOSED" || status == "ARCHIVED" {
-			delete(s.alertedStall, name)
+			delete(s.stallTrack, name)
+			delete(s.idleTrack, name)
 			delete(s.alertedDead, name)
 			delete(s.alertedWrapup, name)
 			continue
 		}
 
 		refTS, refTime, okTS := latestWorkerActivityTime(w)
+		refKey := status + "|" + refTS
 
 		// 1a. Active worker (STARTING / PROGRESS / WORKING / RUNNING) local & remote tmux window/server check.
 		if res, hasRes := windowResults[name]; hasRes {
@@ -992,17 +1245,128 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 			delete(s.alertedDead, name)
 		}
 
-		// 2. Stall detection: STARTING uses shorter startingStallThreshold (default 3m),
-		// while PROGRESS / WORKING / RUNNING use stallThreshold (default 20m).
+		// Clear active-worker idle/stall trackers immediately once a worker settles into
+		// WAITING / NEED_DECISION / DONE / FAILED / BLOCKED / WAITING_PERMISSION / API_ERROR.
+		if !IsActiveWorkerStatus(status) {
+			delete(s.stallTrack, name)
+			delete(s.idleTrack, name)
+		}
+
+		// 2a. Pane idle-unreported detection for active (STARTING / PROGRESS / WORKING / RUNNING) workers.
+		firedIdleThisTick := false
+		if IsActiveWorkerStatus(status) && !strings.EqualFold(strings.TrimSpace(w.String("mode")), "discuss") {
+			if it := s.idleTrack[name]; it != nil && it.refKey != refKey {
+				// Worker reported new activity or transitioned state -> reset consecutive idle counter.
+				delete(s.idleTrack, name)
+			}
+			if idleProbeDue[name] {
+				if snap, hasSnap := paneResults[name]; hasSnap {
+					it := s.idleTrack[name]
+					if it == nil {
+						it = &idleTracker{refKey: refKey}
+						s.idleTrack[name] = it
+					}
+					it.lastProbeAt = now
+					it.lastState = snap.State
+					if snap.Tail != "" {
+						it.lastTail = snap.Tail
+					}
+					switch snap.State {
+					case PaneStateIdle:
+						if it.consecutive == 0 {
+							it.idleSince = now
+						}
+						it.consecutive++
+						if it.consecutive >= s.idleConsecutiveNeeded {
+							shouldAlert := it.lastAlertAt.IsZero() ||
+								(s.idleRepeatInterval > 0 && now.Sub(it.lastAlertAt) >= s.idleRepeatInterval)
+							if shouldAlert {
+								it.alertCount++
+								it.lastAlertAt = now
+								firedIdleThisTick = true
+								idleUnreported = append(idleUnreported, name)
+
+								idleMins := int(now.Sub(it.idleSince).Minutes())
+								if idleMins < 1 {
+									idleMins = 1
+								}
+								host := strings.TrimSpace(snap.Host)
+								if host == "" {
+									host = strings.TrimSpace(w.String("host_alias"))
+								}
+								if host == "" {
+									host = strings.TrimSpace(w.String("host"))
+								}
+								hostBracket := ""
+								if host != "" {
+									hostBracket = fmt.Sprintf(" [%s]", host)
+								}
+								tailBlockZh := ""
+								tailBlockEn := ""
+								if snap.Tail != "" {
+									tailBlockZh = "\n窗格最后摘要：\n" + snap.Tail
+									tailBlockEn = "\nRecent pane tail:\n" + snap.Tail
+								}
+								msg := cfg.Tr(
+									fmt.Sprintf("[curia 异常] worker %s%s 已空闲超过 %d 分钟但未调用 curia report（当前状态 %s），请立即 peek 确认是否已完成或卡住（curia peek %s）。%s",
+										name, hostBracket, idleMins, status, name, tailBlockZh),
+									fmt.Sprintf("[curia error] worker %s%s has been idle for over %d min without calling curia report (current status %s); please peek immediately to confirm whether it finished or got stuck (`curia peek %s`).%s",
+										name, hostBracket, idleMins, status, name, tailBlockEn),
+								)
+								toEmit = append(toEmit, pendingAlert{
+									subtype:  "idle_unreported",
+									key:      fmt.Sprintf("idle:%s:%s:%d", name, refKey, it.alertCount),
+									text:     msg,
+									kind:     "error",
+									priority: "urgent",
+									extra: map[string]any{
+										"worker":      name,
+										"status":      status,
+										"host":        host,
+										"remote":      host != "",
+										"idle_mins":   idleMins,
+										"consecutive": it.consecutive,
+										"alert_count": it.alertCount,
+									},
+								})
+							}
+						}
+					case PaneStateWorking, PaneStateWaiting:
+						it.consecutive = 0
+						it.idleSince = time.Time{}
+					}
+				}
+			}
+		}
+
+		// 2b. Stall detection + periodic escalation (never warn once at 3m then stay silent forever!).
+		// STARTING uses shorter startingStallThreshold (default 3m); PROGRESS/WORKING/RUNNING use stallThreshold (default 20m).
+		// After the first alert, repeat every stallRepeatInterval (default 15m) with live pane state & tail until reported/closed.
 		effectiveStall := s.stallThreshold
 		if status == "STARTING" && s.startingStallThreshold > 0 {
 			effectiveStall = s.startingStallThreshold
 		}
-		if effectiveStall > 0 && okTS && IsActiveWorkerStatus(status) {
+		if effectiveStall > 0 && okTS && IsActiveWorkerStatus(status) && !strings.EqualFold(strings.TrimSpace(w.String("mode")), "discuss") {
 			if now.Sub(refTime) >= effectiveStall {
-				key := status + "|" + refTS
-				if s.alertedStall[name] != key {
-					s.alertedStall[name] = key
+				st := s.stallTrack[name]
+				if st == nil || st.key != refKey {
+					st = &stallTracker{key: refKey}
+					s.stallTrack[name] = st
+				}
+				shouldFire := false
+				if st.count == 0 {
+					shouldFire = true
+				} else if s.stallRepeatInterval > 0 && now.Sub(st.lastAlertAt) >= s.stallRepeatInterval {
+					if firedIdleThisTick {
+						// Avoid firing both idle_unreported and repeat stall on the exact same tick.
+						st.lastAlertAt = now
+					} else {
+						shouldFire = true
+					}
+				}
+				if shouldFire {
+					st.count++
+					st.lastAlertAt = now
 					stalled = append(stalled, name)
 					mins := int(now.Sub(refTime).Minutes())
 					var msg string
@@ -1014,37 +1378,76 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 					if host != "" {
 						hostTag = fmt.Sprintf(" (host=%s)", host)
 					}
-					if status == "STARTING" {
-						subtype = "starting_stall"
+
+					paneState := PaneStateUnknown
+					paneTail := ""
+					if snap, ok := paneResults[name]; ok {
+						paneState = snap.State
+						paneTail = snap.Tail
+					} else if it := s.idleTrack[name]; it != nil {
+						paneState = it.lastState
+						paneTail = it.lastTail
+					}
+					paneNoteZh := ""
+					paneNoteEn := ""
+					if paneState != "" && paneState != PaneStateUnknown {
+						paneNoteZh = fmt.Sprintf("，窗格当前状态 %s", paneState)
+						paneNoteEn = fmt.Sprintf(", pane state %s", paneState)
+					}
+					tailBlockZh := ""
+					tailBlockEn := ""
+					if paneTail != "" {
+						tailBlockZh = "\n窗格最后摘要：\n" + paneTail
+						tailBlockEn = "\nRecent pane tail:\n" + paneTail
+					}
+
+					if st.count == 1 {
+						if status == "STARTING" {
+							subtype = "starting_stall"
+							priority = "urgent"
+							msg = cfg.Tr(
+								fmt.Sprintf("[curia 异常] worker %s%s 处于 STARTING 状态已 %d 分钟无任何进展%s，可能卡在启动/确认框或远端失联，请立即检查（curia peek %s）。%s", name, hostTag, mins, paneNoteZh, name, tailBlockZh),
+								fmt.Sprintf("[curia error] worker %s%s has been stuck in STARTING for %d min with no progress%s; check startup/dialog or remote connection (`curia peek %s`).%s", name, hostTag, mins, paneNoteEn, name, tailBlockEn),
+							)
+						} else {
+							msg = cfg.Tr(
+								fmt.Sprintf("[卡死] worker %s%s 已 %d 分钟无进展汇报（状态 %s%s），可能已停滞或卡在确认框。%s", name, hostTag, mins, status, paneNoteZh, tailBlockZh),
+								fmt.Sprintf("[stall] worker %s%s has been stuck for %d min without report (status %s%s).%s", name, hostTag, mins, status, paneNoteEn, tailBlockEn),
+							)
+						}
+					} else {
+						subtype = "stall_escalation"
+						if status == "STARTING" {
+							subtype = "starting_stall"
+						}
 						priority = "urgent"
 						msg = cfg.Tr(
-							fmt.Sprintf("[curia 异常] worker %s%s 处于 STARTING 状态已 %d 分钟无任何进展，可能卡在启动/确认框或远端失联，请立即检查（curia peek %s）。", name, hostTag, mins, name),
-							fmt.Sprintf("[curia error] worker %s%s has been stuck in STARTING for %d min with no progress; check startup/dialog or remote connection (`curia peek %s`).", name, hostTag, mins, name),
-						)
-					} else {
-						msg = cfg.Tr(
-							fmt.Sprintf("[卡死] worker %s%s 已 %d 分钟无进展汇报（状态 %s），可能已停滞或卡在确认框。", name, hostTag, mins, status),
-							fmt.Sprintf("[stall] worker %s%s has been stuck for %d min without report (status %s).", name, hostTag, mins, status),
+							fmt.Sprintf("[curia 异常] worker %s%s 持续处于 %s 状态已 %d 分钟无任何新汇报（第 %d 次提醒%s），请立即 `curia peek %s` 确认是否已完成、空闲未汇报或卡住。%s",
+								name, hostTag, status, mins, st.count, paneNoteZh, name, tailBlockZh),
+							fmt.Sprintf("[curia error] worker %s%s has remained in %s for %d min with no new report (reminder #%d%s); check immediately with `curia peek %s`.%s",
+								name, hostTag, status, mins, st.count, paneNoteEn, name, tailBlockEn),
 						)
 					}
 					toEmit = append(toEmit, pendingAlert{
 						subtype:  subtype,
-						key:      "stall:" + name + ":" + key,
+						key:      fmt.Sprintf("stall:%s:%s:%d", name, refKey, st.count),
 						text:     msg,
 						kind:     kind,
 						priority: priority,
 						extra: map[string]any{
-							"worker": name,
-							"status": status,
-							"host":   host,
-							"remote": host != "",
-							"mins":   mins,
+							"worker":      name,
+							"status":      status,
+							"host":        host,
+							"remote":      host != "",
+							"mins":        mins,
+							"alert_count": st.count,
+							"pane_state":  string(paneState),
 						},
 					})
 				}
 			}
 		} else {
-			delete(s.alertedStall, name)
+			delete(s.stallTrack, name)
 		}
 
 		// 3. Auto-wrapup reminder for DONE / WAITING workers sitting idle too long
@@ -1076,7 +1479,7 @@ func (s *Scheduler) checkWorkers(ctx context.Context, now time.Time) (stalled, d
 	for _, a := range toEmit {
 		s.emitAlertWithPayload(a.subtype, a.key, a.text, a.kind, a.priority, a.extra)
 	}
-	return stalled, dead, wrapup, winAlerts
+	return stalled, idleUnreported, dead, wrapup, winAlerts
 }
 
 func formatWindowAlertMessage(cfg *config.Config, a WindowAlert) (subtype, msg string) {

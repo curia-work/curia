@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -429,7 +430,155 @@ func (m *Manager) notifyDaemonRemoteSync(name string, hc RemoteHostConfig, token
 		params["remote_bin"] = remoteBin
 	}
 	cli := uds.NewClient(sock)
-	_, _ = cli.Call("remote.sync", params, uds.DefaultContext())
+	syncCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	_, _ = cli.CallContext(syncCtx, "remote.sync", params, uds.DefaultContext())
+}
+
+func (m *Manager) daemonUDSAlive(ctx context.Context, sock string) bool {
+	if _, err := os.Stat(sock); err != nil {
+		return false
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := uds.NewClient(sock).CallContext(pingCtx, "health.ping", map[string]any{}, uds.DefaultContext())
+	return err == nil && resp != nil && resp.Error == nil
+}
+
+func (m *Manager) ensureLocalDaemonRunning(ctx context.Context, cfg *config.Config) (string, error) {
+	sock := config.ControlSocketPath(m.Home)
+	if m.daemonUDSAlive(ctx, sock) {
+		return sock, nil
+	}
+
+	if m.StartDaemonFn != nil {
+		if err := m.StartDaemonFn(ctx); err != nil {
+			return "", fmt.Errorf("auto-start local curia daemon failed: %w", err)
+		}
+	} else {
+		host := "127.0.0.1"
+		port := 17830
+		if cfg != nil {
+			if strings.TrimSpace(cfg.DaemonHost) != "" {
+				host = strings.TrimSpace(cfg.DaemonHost)
+			}
+			if cfg.DaemonPort > 0 {
+				port = cfg.DaemonPort
+			}
+		}
+		startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		cmd := exec.CommandContext(startCtx, m.CuriaBin, "daemon", "start",
+			"--home", m.Home,
+			"--host", host,
+			"--port", strconv.Itoa(port),
+		)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			return "", fmt.Errorf("auto-start local curia daemon failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	deadline := m.Now().Add(8 * time.Second)
+	for {
+		sock = config.ControlSocketPath(m.Home)
+		if m.daemonUDSAlive(ctx, sock) {
+			return sock, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("waiting for local curia daemon UDS socket %s: %w", sock, err)
+		}
+		if !m.Now().Before(deadline) {
+			return "", fmt.Errorf("local curia daemon did not become ready on %s within 8s; run `curia daemon start` and retry", sock)
+		}
+		m.Sleep(200 * time.Millisecond)
+	}
+}
+
+func (m *Manager) waitRemoteBridgeSocket(ctx context.Context, client *ssh.Client, sockPath string) error {
+	if m.VerifyRemoteSockFn != nil {
+		return m.VerifyRemoteSockFn(ctx, client, sockPath)
+	}
+	if client == nil || strings.TrimSpace(sockPath) == "" {
+		return fmt.Errorf("missing ssh client or remote bridge socket path")
+	}
+	qSock := agents.ShellQuote(sockPath)
+	deadline := m.Now().Add(5 * time.Second)
+	for {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := runSSHCommand(probeCtx, client, fmt.Sprintf("[ -S %s ]", qSock), "")
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if !m.Now().Before(deadline) {
+			return fmt.Errorf("remote bridge socket %s does not exist after remote.sync", sockPath)
+		}
+		m.Sleep(250 * time.Millisecond)
+	}
+}
+
+// ensureRemoteBridgeReady is Defense 0 for remote workers (`curia spawn --host` / `curia wake`):
+// it guarantees the local `curia daemon` (with HostMux) is running (auto-starting it if needed),
+// runs synchronous UDS `remote.sync` so `curia remote-agent` connects and registers the worker's
+// bridge token, and verifies that `~/.curia-remote/agent.sock` is actually present on the remote
+// host BEFORE launching the remote tmux worker — preventing deaf-mute remote workers.
+func (m *Manager) ensureRemoteBridgeReady(ctx context.Context, client *ssh.Client, name string, hc RemoteHostConfig, token string, rpaths remoteWorkerPaths, cfg *config.Config) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sock, err := m.ensureLocalDaemonRunning(ctx, cfg)
+	if err != nil {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted (no local bridge daemon): %v", name, err)
+	}
+
+	hostSpec := hc.Alias
+	if hostSpec == "" {
+		hostSpec = hc.Target
+	}
+	params := map[string]any{
+		"host":         hostSpec,
+		"worker":       name,
+		"tmux_session": hc.TmuxSession,
+		"revoke":       false,
+	}
+	if token != "" {
+		params["token"] = token
+	}
+	if rpaths.CuriaBin != "" {
+		params["remote_bin"] = rpaths.CuriaBin
+	}
+
+	syncCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	resp, err := uds.NewClient(sock).CallContext(syncCtx, "remote.sync", params, uds.DefaultContext())
+	cancel()
+	if err != nil {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: daemon remote.sync for %s failed (%v); run `curia daemon status` / `curia daemon start`", name, hostSpec, err)
+	}
+	if resp == nil {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: daemon remote.sync returned empty response", name)
+	}
+	if resp.Error != nil {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: daemon remote.sync for %s failed: %s", name, hostSpec, resp.Error.Message)
+	}
+	resMap, _ := resp.Result.(map[string]any)
+	if resMap == nil {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: daemon remote.sync returned unexpected payload", name)
+	}
+	if skipped, _ := resMap["skipped"].(bool); skipped {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: local curia daemon has remote bridge (HostMux) disabled", name)
+	}
+	if okVal, _ := resMap["ok"].(bool); !okVal {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: daemon remote.sync for %s did not succeed", name, hostSpec)
+	}
+
+	if err := m.waitRemoteBridgeSocket(ctx, client, rpaths.BridgeSock); err != nil {
+		return wrapErr(ErrPrecondition, "remote worker %s aborted: remote bridge socket %s is not ready on %s (%v); check `curia daemon status` and retry", name, rpaths.BridgeSock, hc.Target, err)
+	}
+	return nil
 }
 
 func remoteSpawnTmuxWindow(ctx context.Context, client *ssh.Client, session, name, dir, cmd string, env map[string]string) (string, error) {
