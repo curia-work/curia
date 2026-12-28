@@ -519,6 +519,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		state.agyRoundKind = "user"
 		state.agyUserRoundDone = false
 		state.agyPendingTCs = nil
+		state.liveThinking = ""
 
 		if text == "" || isBootstrap {
 			return
@@ -586,6 +587,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 			state.agyBgPromoted = false
 			state.agyRoundKind = "user"
 			state.agyUserRoundDone = false
+			state.liveThinking = ""
 			blocks, heading := SplitMarkdownBlocks(smLabel, "", 0)
 			turnID := fmt.Sprintf("agy-step-%d", stepKey)
 			state.turns = append(state.turns, &Turn{
@@ -676,6 +678,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		rawTCs, _ := entry["tool_calls"].([]any)
 		hasText := strings.TrimSpace(text) != ""
 		hasSilent := agyToolCallsHaveSilent(rawTCs)
+		isRunningStep := strings.EqualFold(strings.TrimSpace(strVal(entry["status"])), "RUNNING")
 
 		state.agyPendingTCs = nil
 		var parsedCalls []ToolCall
@@ -917,6 +920,9 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 				if len(rawTCs) == 0 || hasSilent {
 					state.agyBgRoundDone = true
 					state.agyBgPendingTurn = nil
+					if !isRunningStep {
+						state.liveThinking = ""
+					}
 				}
 				return
 			}
@@ -967,10 +973,16 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		if state.agyRoundKind == "background" {
 			if len(rawTCs) == 0 || hasSilent {
 				state.agyBgRoundDone = true
+				if !isRunningStep {
+					state.liveThinking = ""
+				}
 			}
 		} else {
 			if len(rawTCs) == 0 || hasSilent {
 				state.agyUserRoundDone = true
+				if !isRunningStep {
+					state.liveThinking = ""
+				}
 			}
 		}
 
@@ -1370,6 +1382,7 @@ func (s *Streamer) consumeClaudeEntry(state *streamState, entry map[string]any, 
 		}
 
 		if len(textParts) > 0 {
+			state.liveThinking = ""
 			combined := strings.Join(textParts, "\n\n")
 			blocks, heading := SplitMarkdownBlocks(combined, "", 0)
 			tid := strVal(entry["uuid"])
@@ -1463,6 +1476,7 @@ func (s *Streamer) consumeClaudeEntry(state *streamState, entry map[string]any, 
 			items = rc
 		}
 
+		hasToolUse := false
 		for partI, rawPart := range items {
 			if ps, ok := rawPart.(string); ok {
 				if strings.TrimSpace(ps) != "" {
@@ -1489,6 +1503,7 @@ func (s *Streamer) consumeClaudeEntry(state *streamState, entry map[string]any, 
 					state.liveThinking = truncateRunes(th, 240)
 				}
 			case "tool_use":
+				hasToolUse = true
 				tname := strVal(part["name"])
 				tinput, _ := part["input"].(map[string]any)
 				if tinput == nil {
@@ -1645,6 +1660,9 @@ func (s *Streamer) consumeClaudeEntry(state *streamState, entry map[string]any, 
 		}
 		state.headingByTurn[turnID] = curHeading
 		reindexTurnBlocks(turn)
+		if msg != nil && strings.EqualFold(strVal(msg["stop_reason"]), "end_turn") && !hasToolUse {
+			state.liveThinking = ""
+		}
 	}
 }
 
@@ -1705,6 +1723,10 @@ func (s *Streamer) consumeCodexPayload(state *streamState, payload map[string]an
 		}
 		state.lastCodexRole = role
 		state.lastCodexText = strings.TrimSpace(text)
+		isCommentary := strings.EqualFold(strings.TrimSpace(strVal(payload["phase"])), "commentary")
+		if role == "user" || (role == "assistant" && !isCommentary) {
+			state.liveThinking = ""
+		}
 		if role == "assistant" && len(state.turns) > 0 && state.turns[len(state.turns)-1].Role == "assistant" {
 			turn := state.turns[len(state.turns)-1]
 			turnID := turn.TurnID
@@ -2047,6 +2069,10 @@ func (s *Streamer) consumeCodexEvent(state *streamState, payload map[string]any,
 		}
 		state.lastCodexRole = role
 		state.lastCodexText = text
+		isCommentary := strings.EqualFold(strings.TrimSpace(strVal(payload["phase"])), "commentary")
+		if role == "user" || (role == "assistant" && !isCommentary) {
+			state.liveThinking = ""
+		}
 		if role == "assistant" && len(state.turns) > 0 && state.turns[len(state.turns)-1].Role == "assistant" {
 			turn := state.turns[len(state.turns)-1]
 			turnID := turn.TurnID

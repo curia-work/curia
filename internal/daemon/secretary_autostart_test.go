@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func getSecretarySessionStatus(t *testing.T, d *Daemon) string {
+func getSecretarySessionItem(t *testing.T, d *Daemon) map[string]any {
 	t.Helper()
 	resp, raw := doHTTP(t, "GET", d.URL()+"/api/sessions", d.Token, nil, nil)
 	if resp.StatusCode != 200 {
@@ -34,12 +34,17 @@ func getSecretarySessionStatus(t *testing.T, d *Daemon) string {
 	}
 	for _, s := range out.Sessions {
 		if s["id"] == "secretary" || s["name"] == "secretary" {
-			st, _ := s["status"].(string)
-			return st
+			return s
 		}
 	}
 	t.Fatalf("secretary session missing from /api/sessions: %+v", out.Sessions)
-	return ""
+	return nil
+}
+
+func getSecretarySessionStatus(t *testing.T, d *Daemon) string {
+	t.Helper()
+	st, _ := getSecretarySessionItem(t, d)["status"].(string)
+	return st
 }
 
 func spawnTaggedDummyProc(t *testing.T, tag string) int {
@@ -727,16 +732,20 @@ func TestSecretaryTmuxCCPaneLivenessDashboardAndDeadPaneFiltering(t *testing.T) 
 		StartSecretaryFn:          func(context.Context, string) error { return nil },
 	})
 
-	// Dashboard pane (`notices`) + dead secretary pane (`pane_dead=1`) MUST report EXITED,
-	// and resolveTmuxCCBridge("secretary") MUST NOT return either pane!
-	if st := getSecretarySessionStatus(t, d); st != "EXITED" {
+	// Dashboard pane (`notices`) + dead secretary pane (`pane_dead=1`) MUST report EXITED
+	// without has_pty=true, and resolveTmuxCCBridge("secretary") MUST NOT return either pane!
+	secBefore := getSecretarySessionItem(t, d)
+	if st, _ := secBefore["status"].(string); st != "EXITED" {
 		t.Fatalf("expected EXITED when only dashboard + dead secretary pane exist, got %q", st)
+	}
+	if hasPTY, _ := secBefore["has_pty"].(bool); hasPTY {
+		t.Fatalf("expected has_pty!=true when secretary pane is dead, got %+v", secBefore)
 	}
 	if _, paneID, _, ok := d.resolveTmuxCCBridge("secretary"); ok {
 		t.Fatalf("expected resolveTmuxCCBridge(\"secretary\") to ignore dashboard/dead panes, got pane=%q", paneID)
 	}
 
-	// Respawn the dead secretary pane -> now live secretary pane exists -> IDLE & resolves to exact pane!
+	// Respawn the dead secretary pane -> now live secretary pane exists -> IDLE, has_pty=true & resolves to exact pane!
 	runTmux("respawn-pane", "-k", "-t", deadSecPane, "sleep 30")
 	d.secTmuxCacheMu.Lock()
 	genBefore := d.secTmuxCacheGen
@@ -749,8 +758,12 @@ func TestSecretaryTmuxCCPaneLivenessDashboardAndDeadPaneFiltering(t *testing.T) 
 	if genAfter != genBefore+1 || cacheValidAfter {
 		t.Fatalf("invalidateSecretaryTmuxCache should bump gen (%d->%d) and clear valid (%v)", genBefore, genAfter, cacheValidAfter)
 	}
-	if st := getSecretarySessionStatus(t, d); st != "IDLE" {
+	secAfter := getSecretarySessionItem(t, d)
+	if st, _ := secAfter["status"].(string); st != "IDLE" {
 		t.Fatalf("expected IDLE after respawning secretary pane, got %q", st)
+	}
+	if hasPTY, _ := secAfter["has_pty"].(bool); !hasPTY {
+		t.Fatalf("expected has_pty=true when live local secretary tmux pane exists, got %+v", secAfter)
 	}
 	if _, paneID, _, ok := d.resolveTmuxCCBridge("secretary"); !ok || paneID != deadSecPane {
 		t.Fatalf("expected resolveTmuxCCBridge(\"secretary\") = %q, got (%q, ok=%v)", deadSecPane, paneID, ok)

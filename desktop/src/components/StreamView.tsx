@@ -77,6 +77,7 @@ const NEAR_BOTTOM_THRESHOLD_PX = 96;
 export const STREAM_WINDOW_THRESHOLD = 80;
 export const STREAM_INITIAL_WINDOW = 60;
 export const STREAM_LOAD_MORE_STEP = 60;
+export const THINKING_SETTLE_POLL_INTERVAL_MS = 1800;
 
 const EMPTY_REVIEW_ITEMS: ReviewItem[] = [];
 const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set<number>();
@@ -1506,11 +1507,13 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     sendMessage,
     uploadAttachment,
     setReplyTarget,
+    syncActiveSessionTurns,
   } = useWorkbenchStore(
     useShallow((s) => ({
       sendMessage: s.sendMessage,
       uploadAttachment: s.uploadAttachment,
       setReplyTarget: s.setReplyTarget,
+      syncActiveSessionTurns: s.syncActiveSessionTurns,
     })),
   );
   const sessionKey = sessionCacheKey(serverId, sessionName);
@@ -1546,6 +1549,20 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const pendingOutgoing = useWorkbenchStore(
     (s) => s.pendingOutgoingBySession[sessionKey] ?? EMPTY_PENDING_OUTGOING,
   );
+
+  // Active-only lightweight settle poll: while the thinking bubble is displayed,
+  // refresh active session turns & tui_state every ~1.8s so a brief TUI redraw lag
+  // after transcript write cannot leave the bubble stuck. Cleared immediately when
+  // showThinking becomes false (0 polling and 0 CPU when idle).
+  useEffect(() => {
+    if (!showThinking || !serverId || !sessionName) return;
+    const timer = setInterval(() => {
+      void syncActiveSessionTurns(serverId, sessionName);
+    }, THINKING_SETTLE_POLL_INTERVAL_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [showThinking, serverId, sessionName, syncActiveSessionTurns]);
 
   const draftKey = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[draftKey]);

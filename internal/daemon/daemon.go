@@ -144,9 +144,10 @@ type Daemon struct {
 	secLastStartAttempt time.Time
 	secLastStartErr     string
 
-	secStatusMu        sync.Mutex
-	secLastKnownStatus string
-	secLivenessCh      chan struct{}
+	secStatusMu            sync.Mutex
+	secLastKnownStatus     string
+	secLastStateFileStatus string
+	secLivenessCh          chan struct{}
 
 	secTmuxCacheMu    sync.Mutex
 	secTmuxCacheGen   uint64
@@ -1091,6 +1092,12 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 		d.broadcastStateAsync(false, "umb_event", true)
 	})
 
+	// Record initial secretary state-file status before starting FSWatch.
+	initSecFileStatus := d.readSecretaryStateFileStatus()
+	d.secStatusMu.Lock()
+	d.secLastStateFileStatus = initSecFileStatus
+	d.secStatusMu.Unlock()
+
 	// 4. Start fsnotify event-driven watcher (0.00% CPU idle, zero polling).
 	if !d.opts.DisableFSWatch {
 		fsw, err := fswatch.New(fswatch.Options{Debounce: 50 * time.Millisecond})
@@ -1111,6 +1118,7 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 				if batch.Has(fswatch.CategorySecretary) {
 					d.triggerSecretaryLivenessSync()
 					d.syncTranscriptWatches()
+					d.handleSecretaryStateChange(batch.Paths)
 				}
 				d.broadcastStateAsync(false, "fswatch", true)
 			})
@@ -2192,6 +2200,106 @@ func attachSessionMetrics(item map[string]any, m *usage.SessionMetrics) {
 	}
 }
 
+func readJSONStatusField(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var state map[string]any
+	if json.Unmarshal(b, &state) != nil {
+		return ""
+	}
+	if st, ok := state["status"].(string); ok {
+		return strings.ToLower(strings.TrimSpace(st))
+	}
+	return ""
+}
+
+func (d *Daemon) readSecretaryStateFileStatus() string {
+	for _, fname := range []string{"agy-secretary-state.json", "secretary-agy.json"} {
+		if st := readJSONStatusField(filepath.Join(d.Home, fname)); st != "" {
+			return st
+		}
+	}
+	return ""
+}
+
+func (d *Daemon) handleSecretaryStateChange(paths []string) {
+	if d.isStopped() || len(paths) == 0 {
+		return
+	}
+	touchedPrimary := false
+	touchedFallback := false
+	for _, p := range paths {
+		switch filepath.Base(p) {
+		case "agy-secretary-state.json":
+			touchedPrimary = true
+		case "secretary-agy.json":
+			touchedFallback = true
+		}
+	}
+	if !touchedPrimary && !touchedFallback {
+		return
+	}
+
+	primaryPath := filepath.Join(d.Home, "agy-secretary-state.json")
+	fallbackPath := filepath.Join(d.Home, "secretary-agy.json")
+	_, primaryStatErr := os.Stat(primaryPath)
+	primaryExists := primaryStatErr == nil
+
+	if touchedPrimary && !primaryExists && !touchedFallback {
+		// Primary state file was removed: reset tracked status without broadcasting
+		// even if a stale fallback secretary-agy.json remains on disk.
+		d.secStatusMu.Lock()
+		d.secLastStateFileStatus = ""
+		d.secStatusMu.Unlock()
+		return
+	}
+
+	curStatus := ""
+	if primaryExists {
+		curStatus = readJSONStatusField(primaryPath)
+	} else if touchedFallback {
+		curStatus = readJSONStatusField(fallbackPath)
+	}
+
+	d.secStatusMu.Lock()
+	prevStatus := d.secLastStateFileStatus
+	d.secLastStateFileStatus = curStatus
+	d.secStatusMu.Unlock()
+
+	if curStatus != "idle" || prevStatus == "idle" {
+		return
+	}
+
+	d.transcriptWatchMu.Lock()
+	secPath := d.sessionTranscriptPath["secretary"]
+	d.transcriptWatchMu.Unlock()
+	d.Events.Broadcast("turns.updated", map[string]any{
+		"session": "secretary",
+		"path":    secPath,
+		"reason":  "state.idle",
+	}, "secretary")
+}
+
+func (d *Daemon) secretaryHasPTY(secMeta registry.Worker) bool {
+	if d.PTYHost != nil {
+		if sess := d.PTYHost.GetSession("secretary"); sess != nil && sess.IsAlive() {
+			return true
+		}
+	}
+	if d.hasLiveTmuxCCSecretaryPane() {
+		return true
+	}
+	if secMeta != nil && strings.TrimSpace(secMeta.String("pane")) != "" {
+		st := strings.ToUpper(strings.TrimSpace(secMeta.String("status")))
+		if st != "" && st != "EXITED" && st != "STARTING" {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[string]any {
 	secMeta := d.secretaryMeta(cfg)
 	secEng := secMeta.String("agent")
@@ -2202,6 +2310,9 @@ func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[
 		"engine": secEng,
 		"status": secMeta.String("status"),
 		"dir":    secMeta.String("dir"),
+	}
+	if d.secretaryHasPTY(secMeta) {
+		secItem["has_pty"] = true
 	}
 	if m := secMeta.String("model"); m != "" {
 		secItem["model"] = m
