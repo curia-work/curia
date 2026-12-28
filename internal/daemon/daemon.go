@@ -1909,19 +1909,45 @@ func (d *Daemon) memoryTidyNow() time.Time {
 	return time.Now()
 }
 
-// isActiveWorkerStatusForTidy reports whether a worker status represents an active/running
-// worker that should prevent rotating the secretary session during memory tidying.
-func isActiveWorkerStatusForTidy(status string) bool {
-	st := strings.ToUpper(strings.TrimSpace(status))
-	if lifecycle.IsActiveWorkerStatus(st) {
-		return true
-	}
+func isTerminalWorkerStatusForTidy(st string) bool {
 	switch st {
-	case "WAITING", "WAITING_PERMISSION", "DISCUSS", "DISCUSSING":
+	case "DONE", "SHELVED", "CLOSED", "ARCHIVED", "EXITED", "FAILED":
 		return true
 	default:
 		return false
 	}
+}
+
+// isActiveWorkerStatusForTidy reports whether a worker status represents an active/in-flight
+// worker that should prevent rotating the secretary session during memory tidying.
+func isActiveWorkerStatusForTidy(status string) bool {
+	st := strings.ToUpper(strings.TrimSpace(status))
+	if isTerminalWorkerStatusForTidy(st) {
+		return false
+	}
+	if st == "" || lifecycle.IsActiveWorkerStatus(st) {
+		return true
+	}
+	switch st {
+	case "WAITING", "WAITING_PERMISSION", "DISCUSS", "DISCUSSING", "NEED_DECISION", "BLOCKED", "API_ERROR":
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveWorkerForTidy(w registry.Worker) bool {
+	if w == nil {
+		return false
+	}
+	st := strings.ToUpper(strings.TrimSpace(w.String("status")))
+	if isTerminalWorkerStatusForTidy(st) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(w.String("mode")), "discuss") {
+		return true
+	}
+	return isActiveWorkerStatusForTidy(st)
 }
 
 func (d *Daemon) countActiveWorkersForTidy() int {
@@ -1934,10 +1960,7 @@ func (d *Daemon) countActiveWorkersForTidy() int {
 	}
 	count := 0
 	for _, w := range reg.Workers {
-		if w == nil {
-			continue
-		}
-		if isActiveWorkerStatusForTidy(w.String("status")) {
+		if isActiveWorkerForTidy(w) {
 			count++
 		}
 	}

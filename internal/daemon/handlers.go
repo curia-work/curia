@@ -1665,9 +1665,9 @@ func (d *Daemon) handleMemoryTidy(w http.ResponseWriter, r *http.Request, body m
 	}
 
 	// 2. Dedup cooldown check under mutex to prevent double-clicks sending duplicate tidy instructions.
-	now := d.memoryTidyNow()
 	cooldown := d.memoryTidyCooldown()
 	d.memoryTidyMu.Lock()
+	now := d.memoryTidyNow()
 	if !d.memoryTidyLastAt.IsZero() && now.Sub(d.memoryTidyLastAt) < cooldown {
 		d.memoryTidyMu.Unlock()
 		writeJSON(w, r, http.StatusConflict, map[string]any{

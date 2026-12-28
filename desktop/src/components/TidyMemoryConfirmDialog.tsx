@@ -3,10 +3,10 @@ import { useShallow } from 'zustand/react/shallow';
 import { AlertTriangle, Loader2, Sparkles, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
-  resolveEffectiveSessionStatus,
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+import { isActiveWorkerForTidy } from '../utils/memoryTidy';
 
 export const TidyMemoryConfirmDialog: React.FC = () => {
   const { t } = useI18n();
@@ -24,17 +24,7 @@ export const TidyMemoryConfirmDialog: React.FC = () => {
       const sessions = entry?.state?.sessions ?? [];
       let running = 0;
       for (const sess of sessions) {
-        if (sess.role === 'secretary' || sess.name === 'secretary') continue;
-        const effStatus = resolveEffectiveSessionStatus(
-          sess,
-          s.turnsCache[sessionCacheKey(sid, sess.name)],
-        );
-        if (
-          effStatus === 'running' ||
-          effStatus === 'starting' ||
-          effStatus === 'waiting_permission' ||
-          effStatus === 'discussing'
-        ) {
+        if (isActiveWorkerForTidy(sess, s.turnsCache[sessionCacheKey(sid, sess.name)])) {
           running += 1;
         }
       }

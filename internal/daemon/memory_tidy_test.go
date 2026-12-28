@@ -390,3 +390,117 @@ func TestMemoryTidySecurityAuthOriginAndV1Alias(t *testing.T) {
 		t.Fatalf("expected 200 for /api/v1/memory/tidy, got %d: %s", respV1.StatusCode, string(rawV1))
 	}
 }
+
+func TestMemoryTidyActiveWorkerStatusesComprehensive(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy","language":"zh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	makeSecretaryLiveViaStateFile(t, home)
+
+	d := startTestDaemon(t, Options{Home: home})
+
+	if err := d.Registry.Update(func(r *registry.Registry) error {
+		// Active / in-flight statuses that MUST prevent session rotation (7 total)
+		r.Workers["w-need-decision"] = registry.Worker{"status": "NEED_DECISION", "agent": "claude"}
+		r.Workers["w-blocked"] = registry.Worker{"status": "BLOCKED", "agent": "claude"}
+		r.Workers["w-wait-perm"] = registry.Worker{"status": "WAITING_PERMISSION", "agent": "claude"}
+		r.Workers["w-discuss-st"] = registry.Worker{"status": "DISCUSS", "agent": "claude"}
+		r.Workers["w-api-err"] = registry.Worker{"status": "API_ERROR", "agent": "agy"}
+		r.Workers["w-empty"] = registry.Worker{"status": "", "agent": "claude"}
+		r.Workers["w-discuss-mode"] = registry.Worker{"status": "IDLE", "mode": "discuss", "agent": "claude"}
+
+		// Terminal / inactive statuses that MUST be excluded
+		r.Workers["w-done"] = registry.Worker{"status": "DONE", "agent": "claude"}
+		r.Workers["w-done-discuss"] = registry.Worker{"status": "DONE", "mode": "discuss", "agent": "claude"}
+		r.Workers["w-shelved"] = registry.Worker{"status": "SHELVED", "mode": "discuss", "agent": "claude"}
+		r.Workers["w-closed"] = registry.Worker{"status": "CLOSED", "agent": "claude"}
+		r.Workers["w-archived"] = registry.Worker{"status": "ARCHIVED", "agent": "claude"}
+		r.Workers["w-exited"] = registry.Worker{"status": "EXITED", "agent": "claude"}
+		r.Workers["w-failed"] = registry.Worker{"status": "FAILED", "agent": "claude"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, raw := doHTTP(t, "POST", d.URL()+"/api/memory/tidy", d.Token, map[string]any{"rotate_session": true}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", resp.StatusCode, string(raw))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["active_workers"] != float64(7) {
+		t.Fatalf("expected active_workers=7, got %+v", out["active_workers"])
+	}
+	if out["will_rotate"] != false {
+		t.Fatalf("expected will_rotate=false when active_workers=7, got %+v", out)
+	}
+}
+
+type tidyGuardStubTUI struct {
+	block atomic.Bool
+}
+
+func (s *tidyGuardStubTUI) ProjectScreen(engine, screen string) map[string]any {
+	return map[string]any{"status": "idle"}
+}
+
+func (s *tidyGuardStubTUI) CheckGuard(session, engine, via, screen string, force bool) *GuardConflict {
+	if s.block.Load() {
+		return &GuardConflict{
+			OK:      false,
+			Session: session,
+			Via:     via,
+			Reason:  "pending_dialog",
+			Error:   "secretary has an active prompt dialog",
+		}
+	}
+	return nil
+}
+
+func TestMemoryTidyRollbackCooldownOnDeliveryFailure(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy","language":"zh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tuiStub := &tidyGuardStubTUI{}
+	tuiStub.block.Store(true)
+	clk := &tidyFakeClock{now: time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC)}
+	d := startTestDaemon(t, Options{
+		Home:      home,
+		Clock:     clk,
+		Providers: EngineProviders{TUI: tuiStub},
+	})
+
+	// Spawn a live local PTY secretary so deliverToSessionPrepared hits TUI CheckGuard
+	if _, err := d.PTYHost.Spawn("secretary", home, []string{"/bin/sh", "-c", "sleep 30"}, nil, 80, 24); err != nil {
+		t.Fatalf("spawn secretary PTY: %v", err)
+	}
+	t.Cleanup(func() { _ = d.PTYHost.Kill("secretary") })
+
+	// 1. First attempt fails delivery with GuardConflict (409) -> cooldown MUST be rolled back
+	resp1, raw1 := doHTTP(t, "POST", d.URL()+"/api/memory/tidy", d.Token, map[string]any{"rotate_session": true}, nil)
+	if resp1.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on guarded delivery failure, got %d: %s", resp1.StatusCode, string(raw1))
+	}
+	var errBody map[string]any
+	_ = json.Unmarshal(raw1, &errBody)
+	if errBody["reason"] != "pending_dialog" {
+		t.Fatalf("expected reason=pending_dialog, got %+v", errBody)
+	}
+
+	// 2. Clear guard and retry immediately WITHOUT advancing clock -> MUST succeed (not 409 tidy_already_in_progress)
+	tuiStub.block.Store(false)
+	resp2, raw2 := doHTTP(t, "POST", d.URL()+"/api/memory/tidy", d.Token, map[string]any{"rotate_session": true}, nil)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after cooldown rollback, got %d: %s", resp2.StatusCode, string(raw2))
+	}
+	var okBody map[string]any
+	_ = json.Unmarshal(raw2, &okBody)
+	if okBody["dispatched"] != true || okBody["via"] != "pty" {
+		t.Fatalf("unexpected retry response: %+v", okBody)
+	}
+}

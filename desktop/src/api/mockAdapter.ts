@@ -42,6 +42,7 @@ import type {
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
+import { isActiveWorkerForTidy } from '../utils/memoryTidy';
 import {
   DaemonHttpError,
   type DaemonClient,
@@ -2187,7 +2188,8 @@ export class MockServerAdapter implements DaemonClient {
     const sec = this.data.state.sessions.find(
       (s) => s.role === 'secretary' || s.name === 'secretary',
     );
-    if (!sec || String(sec.status || '').toLowerCase() === 'exited') {
+    const secStatus = String(sec?.status || '').trim().toLowerCase();
+    if (!sec || secStatus === 'exited' || secStatus === 'starting') {
       throw new DaemonHttpError(
         409,
         '/api/memory/tidy',
@@ -2215,17 +2217,9 @@ export class MockServerAdapter implements DaemonClient {
     }
     this.lastMemoryTidyAt = now;
 
-    const activeWorkers = this.data.state.sessions.filter((s) => {
-      if (s.role === 'secretary' || s.name === 'secretary') return false;
-      const st = String(s.status || '').toLowerCase();
-      return (
-        st === 'running' ||
-        st === 'starting' ||
-        st === 'waiting' ||
-        st === 'waiting_permission' ||
-        st === 'discussing'
-      );
-    }).length;
+    const activeWorkers = this.data.state.sessions.filter((s) =>
+      isActiveWorkerForTidy(s, this.data.turnsBySession[s.name]),
+    ).length;
     const willRotate = rotateSession && activeWorkers === 0;
 
     const secTurns = this.data.turnsBySession.secretary;

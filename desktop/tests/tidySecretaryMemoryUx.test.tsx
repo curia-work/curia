@@ -347,4 +347,81 @@ describe('One-click tidy secretary memory UX (2A dual entry + confirm dialog)', 
       expect(useWorkbenchStore.getState().tidyMemoryDialogOpen).toBe(false);
     });
   });
+
+  it('counts blocked and NEED_DECISION workers consistently across dialog and MockServerAdapter while excluding FAILED/DONE', async () => {
+    // 1. Verify Demo mode dialog count strictly equals MockServerAdapter active_workers
+    const demoSid = useWorkbenchStore.getState().selectedServerId;
+    const demoClient = getDaemonClient(demoSid)!;
+    act(() => {
+      useWorkbenchStore.getState().openTidyMemoryDialog(demoSid);
+    });
+    const { unmount } = render(<TidyMemoryConfirmDialog />);
+    const demoNotice = screen.getByTestId('tidy-memory-active-workers-notice');
+    const demoRes = await demoClient.tidySecretaryMemory({ rotate_session: true });
+    expect(demoNotice).toHaveTextContent(`当前检测到 ${demoRes.active_workers} 个在跑 Worker`);
+    unmount();
+
+    // 2. Verify blocked, NEED_DECISION, WAITING_PERMISSION, DISCUSS are counted while FAILED/DONE/SHELVED are excluded
+    setSessionsOnActiveServer([
+      { name: 'secretary', role: 'secretary', engine: 'agy', status: 'idle', dir: '/tmp/home' },
+      { name: 'w-blocked', role: 'worker', engine: 'claude', status: 'blocked', dir: '/tmp/proj' },
+      { name: 'w-need-dec', role: 'worker', engine: 'claude', status: 'needs_attention', raw_state: 'NEED_DECISION', dir: '/tmp/proj' },
+      { name: 'w-discuss', role: 'worker', engine: 'claude', status: 'idle', discuss: true, dir: '/tmp/proj' },
+      { name: 'w-failed', role: 'worker', engine: 'claude', status: 'needs_attention', raw_state: 'FAILED', dir: '/tmp/proj' },
+      { name: 'w-done', role: 'worker', engine: 'claude', status: 'done', dir: '/tmp/proj' },
+      { name: 'w-shelved', role: 'worker', engine: 'claude', status: 'shelved', dir: '/tmp/proj' },
+    ]);
+    act(() => {
+      useWorkbenchStore.getState().openTidyMemoryDialog(demoSid);
+    });
+    render(<TidyMemoryConfirmDialog />);
+    expect(screen.getByTestId('tidy-memory-active-workers-notice')).toHaveTextContent(
+      '当前检测到 3 个在跑 Worker',
+    );
+  });
+
+  it('disables both entry buttons with clear hints when secretary is missing or starting', () => {
+    // 1. Secretary starting
+    setSessionsOnActiveServer([
+      { name: 'secretary', role: 'secretary', engine: 'agy', status: 'starting', dir: '/tmp/home' },
+    ]);
+    act(() => {
+      useWorkbenchStore.getState().openMemoryInsights('memory');
+    });
+    render(
+      <>
+        <SessionMoreMenu />
+        <MemoryInsightsDrawer />
+      </>,
+    );
+    expect(screen.getByTestId('memory-tidy-btn')).toBeDisabled();
+    expect(screen.getByTestId('memory-tidy-btn')).toHaveAttribute('title', '秘书正在启动中，请稍候');
+
+    act(() => {
+      useWorkbenchStore.getState().setMemoryInsightsOpen(false);
+    });
+    fireEvent.click(screen.getByLabelText('更多与设置'));
+    const startingMenuItem = screen.getByTestId('more-menu-tidy-memory');
+    expect(startingMenuItem).toBeDisabled();
+    expect(startingMenuItem).toHaveAttribute('title', '秘书正在启动中，请稍候');
+    expect(within(startingMenuItem).getByText('启动中')).toBeInTheDocument();
+
+    // 2. Secretary missing from sessions list
+    act(() => {
+      setSessionsOnActiveServer([
+        { name: 'w-only', role: 'worker', engine: 'claude', status: 'done', dir: '/tmp/proj' },
+      ]);
+      useWorkbenchStore.getState().openMemoryInsights('memory');
+    });
+    expect(screen.getByTestId('memory-tidy-btn')).toBeDisabled();
+    expect(screen.getByTestId('memory-tidy-btn')).toHaveAttribute('title', '秘书未运行');
+
+    act(() => {
+      useWorkbenchStore.getState().setMemoryInsightsOpen(false);
+    });
+    fireEvent.click(screen.getByLabelText('更多与设置'));
+    const missingMenuItem = screen.getByTestId('more-menu-tidy-memory');
+    expect(missingMenuItem).toBeDisabled();
+    expect(missingMenuItem).toHaveAttribute('title', '秘书未运行');
+  });
 });

@@ -29,6 +29,7 @@ import {
   useWorkbenchStore,
   type ThemePreference,
 } from '../store/workbenchStore';
+import { getSecretaryTidyUnavailableReason } from '../utils/memoryTidy';
 
 interface SessionMoreMenuProps {
   variant?: 'titlebar' | 'toolbar';
@@ -47,8 +48,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     sshAttachCmd,
     remoteServerName,
     selectedServerId,
-    serverConnected,
-    secretaryExited,
+    tidyUnavailableReason,
     sessionDiscuss,
     sessionStatus,
     toggleShellDrawer,
@@ -71,9 +71,6 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
       const serverEntry = s.servers[s.selectedServerId];
       const sessionMeta = serverEntry?.state?.sessions.find(
         (sess) => sess.name === s.activeSessionName,
-      );
-      const secretaryMeta = serverEntry?.state?.sessions.find(
-        (sess) => sess.role === 'secretary' || sess.name === 'secretary',
       );
       const isRemote = isRemoteServerProfile(serverEntry?.profile);
       return {
@@ -102,9 +99,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             ''
           : '',
         selectedServerId: s.selectedServerId,
-        serverConnected: serverEntry?.connectionStatus === 'connected',
-        secretaryExited:
-          String(secretaryMeta?.status || '').toLowerCase() === 'exited',
+        tidyUnavailableReason: getSecretaryTidyUnavailableReason(serverEntry),
         sessionDiscuss: Boolean(sessionMeta?.discuss),
         sessionStatus: sessionMeta?.status,
         toggleShellDrawer: s.toggleShellDrawer,
@@ -389,13 +384,15 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             role="menuitem"
             className="chrome-menu-item"
             data-testid="more-menu-tidy-memory"
-            disabled={!serverConnected || secretaryExited}
+            disabled={tidyUnavailableReason !== null}
             title={
-              !serverConnected
+              tidyUnavailableReason === 'disconnected'
                 ? t('memory.tidyDisabledDisconnected')
-                : secretaryExited
-                  ? t('memory.tidyDisabledExited')
-                  : t('memory.tidyTitle')
+                : tidyUnavailableReason === 'starting'
+                  ? t('memory.tidyDisabledStarting')
+                  : tidyUnavailableReason === 'exited'
+                    ? t('memory.tidyDisabledExited')
+                    : t('memory.tidyTitle')
             }
             onClick={() =>
               runMenuAction(() =>
@@ -407,11 +404,13 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
               <Sparkles size={13} />
               <span>{t('topbar.menuTidyMemory')}</span>
             </span>
-            {(!serverConnected || secretaryExited) && (
+            {tidyUnavailableReason !== null && (
               <span className="chrome-menu-status-hint">
-                {!serverConnected
+                {tidyUnavailableReason === 'disconnected'
                   ? t('memory.tidyDisconnectedShort')
-                  : t('memory.tidySecretaryExitedShort')}
+                  : tidyUnavailableReason === 'starting'
+                    ? t('memory.tidySecretaryStartingShort')
+                    : t('memory.tidySecretaryExitedShort')}
               </span>
             )}
           </button>

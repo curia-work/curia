@@ -24,6 +24,7 @@ import {
   isDemoModeAvailable,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+import { getSecretaryTidyUnavailableReason } from '../utils/memoryTidy';
 import type {
   InsightsCategoryStat,
   InsightsHourStat,
@@ -560,18 +561,16 @@ export const MemoryInsightsDrawer: React.FC = () => {
   const maxCorrCount = Math.max(1, ...correctionStats.map((c) => c.count));
 
   const effectiveServerEntry = effectiveServerId ? servers[effectiveServerId] : undefined;
-  const isServerConnected = effectiveServerEntry?.connectionStatus === 'connected';
-  const secretarySession = effectiveServerEntry?.state?.sessions.find(
-    (sess) => sess.role === 'secretary' || sess.name === 'secretary',
-  );
-  const isSecretaryExited =
-    String(secretarySession?.status || '').toLowerCase() === 'exited';
-  const tidyDisabled = !isServerConnected || isSecretaryExited || tidyMemorySubmitting;
-  const tidyTooltip = !isServerConnected
-    ? t('memory.tidyDisabledDisconnected')
-    : isSecretaryExited
-      ? t('memory.tidyDisabledExited')
-      : t('memory.tidyTitle');
+  const tidyUnavailableReason = getSecretaryTidyUnavailableReason(effectiveServerEntry);
+  const tidyDisabled = tidyUnavailableReason !== null || tidyMemorySubmitting;
+  const tidyTooltip =
+    tidyUnavailableReason === 'disconnected'
+      ? t('memory.tidyDisabledDisconnected')
+      : tidyUnavailableReason === 'starting'
+        ? t('memory.tidyDisabledStarting')
+        : tidyUnavailableReason === 'exited'
+          ? t('memory.tidyDisabledExited')
+          : t('memory.tidyTitle');
 
   return (
     <div

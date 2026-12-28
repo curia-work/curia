@@ -6936,6 +6936,7 @@ button {
 [data-window-hidden='true'] .composer-voice-pulse-dot,
 [data-window-hidden='true'] .bootstrap-overlay .spin,
 [data-window-hidden='true'] .reminder-parse-preview.loading .spin,
+[data-window-hidden='true'] .tidy-memory-modal-card .spin,
 .animations-paused *,
 .animations-paused *::before,
 .animations-paused *::after,
@@ -6943,7 +6944,8 @@ button {
 .animations-paused .pending-outgoing-status-icon.is-spinning,
 .animations-paused .composer-voice-pulse-dot,
 .animations-paused .bootstrap-overlay .spin,
-.animations-paused .reminder-parse-preview.loading .spin {
+.animations-paused .reminder-parse-preview.loading .spin,
+.animations-paused .tidy-memory-modal-card .spin {
   animation-play-state: paused !important;
 }
 
@@ -7201,7 +7203,8 @@ button {
 }
 
 .tidy-memory-modal-backdrop {
-  z-index: 120;
+  top: var(--titlebar-height, 36px);
+  z-index: 118;
   align-items: center;
   padding-top: 0;
 }
@@ -7209,6 +7212,11 @@ button {
 .tidy-memory-modal-card {
   width: 480px;
   gap: 14px;
+}
+
+.tidy-memory-modal-card .spin {
+  contain: layout style paint;
+  animation: bootstrap-spin 1s steps(12, end) infinite;
 }
 
 .tidy-memory-modal-header {
