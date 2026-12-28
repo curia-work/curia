@@ -36,6 +36,8 @@ import type {
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
+  TidySecretaryMemoryRequest,
+  TidySecretaryMemoryResponse,
   TodoItem,
   TuiPromptDialog,
   TuiState,
@@ -50,6 +52,7 @@ export class DaemonHttpError extends Error {
   readonly path: string;
   readonly body: string;
   readonly payload?: Record<string, unknown>;
+  readonly code?: string;
   readonly reason?: string;
   readonly errorDetail?: string;
 
@@ -64,6 +67,9 @@ export class DaemonHttpError extends Error {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const rec = parsed as Record<string, unknown>;
         this.payload = rec;
+        if (typeof rec.code === 'string' && rec.code.trim()) {
+          this.code = rec.code.trim();
+        }
         if (typeof rec.reason === 'string' && rec.reason.trim()) {
           this.reason = rec.reason.trim();
         }
@@ -365,6 +371,7 @@ export interface DaemonClient {
   getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse>;
   getMemoryItem(file: string): Promise<MemoryItemContentResponse>;
   getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse>;
+  tidySecretaryMemory(req?: TidySecretaryMemoryRequest): Promise<TidySecretaryMemoryResponse>;
   getInsights(): Promise<InsightsResponse>;
   runSimulation(req: SimRunRequest): Promise<SimRunResponse>;
   listLocales?(opts?: { includeMessages?: boolean }): Promise<DaemonLocaleListResponse>;
@@ -968,6 +975,14 @@ export class HttpDaemonClient implements DaemonClient {
 
   async getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse> {
     return this.request<MemoryBriefResponse>('POST', '/api/memory/brief', req);
+  }
+
+  async tidySecretaryMemory(
+    req?: TidySecretaryMemoryRequest,
+  ): Promise<TidySecretaryMemoryResponse> {
+    return this.request<TidySecretaryMemoryResponse>('POST', '/api/memory/tidy', {
+      rotate_session: req?.rotate_session ?? true,
+    });
   }
 
   async getInsights(): Promise<InsightsResponse> {

@@ -6,6 +6,7 @@ import { BottomStatusBar } from './components/BottomStatusBar';
 import { CommandPalette } from './components/CommandPalette';
 import { MainWorkspace } from './components/MainWorkspace';
 import { MemoryInsightsDrawer } from './components/MemoryInsightsDrawer';
+import { TidyMemoryConfirmDialog } from './components/TidyMemoryConfirmDialog';
 import {
   RightInspector,
   hasWorkerInspectorDetails,
@@ -284,6 +285,7 @@ export const App: React.FC = () => {
           st.commandPaletteOpen ||
           st.addServerModalOpen ||
           st.memoryInsightsOpen ||
+          st.tidyMemoryDialogOpen ||
           st.simModalOpen ||
           st.settingsModalOpen
         ) {
@@ -346,6 +348,7 @@ export const App: React.FC = () => {
         <CommandPalette />
         <AddServerModal />
         <MemoryInsightsDrawer />
+        <TidyMemoryConfirmDialog />
         <SimSandboxModal />
         <SettingsModal />
 

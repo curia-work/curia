@@ -16,6 +16,7 @@ import {
   PlayCircle,
   Search,
   Settings,
+  Sparkles,
   Square,
   Terminal,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ import {
   useWorkbenchStore,
   type ThemePreference,
 } from '../store/workbenchStore';
+import { getSecretaryTidyUnavailableReason } from '../utils/memoryTidy';
 
 interface SessionMoreMenuProps {
   variant?: 'titlebar' | 'toolbar';
@@ -45,6 +47,8 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     anyOtherOverlayOpen,
     sshAttachCmd,
     remoteServerName,
+    selectedServerId,
+    tidyUnavailableReason,
     sessionDiscuss,
     sessionStatus,
     toggleShellDrawer,
@@ -52,6 +56,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     toggleOutline,
     toggleFocusOnly,
     openMemoryInsights,
+    openTidyMemoryDialog,
     setCommandPaletteOpen,
     setModelPickerOpen,
     openSettingsModal,
@@ -75,6 +80,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
         focusOnly: s.focusOnly,
         anyOtherOverlayOpen:
           s.memoryInsightsOpen ||
+          s.tidyMemoryDialogOpen ||
           s.settingsModalOpen ||
           s.commandPaletteOpen ||
           s.addServerModalOpen ||
@@ -92,6 +98,8 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             serverEntry?.profile.ssh?.hostName ||
             ''
           : '',
+        selectedServerId: s.selectedServerId,
+        tidyUnavailableReason: getSecretaryTidyUnavailableReason(serverEntry),
         sessionDiscuss: Boolean(sessionMeta?.discuss),
         sessionStatus: sessionMeta?.status,
         toggleShellDrawer: s.toggleShellDrawer,
@@ -99,6 +107,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
         toggleOutline: s.toggleOutline,
         toggleFocusOnly: s.toggleFocusOnly,
         openMemoryInsights: s.openMemoryInsights,
+        openTidyMemoryDialog: s.openTidyMemoryDialog,
         setCommandPaletteOpen: s.setCommandPaletteOpen,
         setModelPickerOpen: s.setModelPickerOpen,
         openSettingsModal: s.openSettingsModal,
@@ -368,6 +377,42 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
               <Brain size={13} />
               <span>{t('topbar.menuMemoryInsights')}</span>
             </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            data-testid="more-menu-tidy-memory"
+            disabled={tidyUnavailableReason !== null}
+            title={
+              tidyUnavailableReason === 'disconnected'
+                ? t('memory.tidyDisabledDisconnected')
+                : tidyUnavailableReason === 'starting'
+                  ? t('memory.tidyDisabledStarting')
+                  : tidyUnavailableReason === 'exited'
+                    ? t('memory.tidyDisabledExited')
+                    : t('memory.tidyTitle')
+            }
+            onClick={() =>
+              runMenuAction(() =>
+                openTidyMemoryDialog(selectedServerId || undefined),
+              )
+            }
+          >
+            <span className="chrome-menu-left">
+              <Sparkles size={13} />
+              <span>{t('topbar.menuTidyMemory')}</span>
+            </span>
+            {tidyUnavailableReason !== null && (
+              <span className="chrome-menu-status-hint">
+                {tidyUnavailableReason === 'disconnected'
+                  ? t('memory.tidyDisconnectedShort')
+                  : tidyUnavailableReason === 'starting'
+                    ? t('memory.tidySecretaryStartingShort')
+                    : t('memory.tidySecretaryExitedShort')}
+              </span>
+            )}
           </button>
 
           <button

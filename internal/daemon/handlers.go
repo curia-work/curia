@@ -1134,6 +1134,11 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 		return
 	}
 
+	if path == "/api/memory/tidy" {
+		d.handleMemoryTidy(w, r, body)
+		return
+	}
+
 	if path == "/api/sim/run" {
 		engine := strVal(body, "engine")
 		scenario := strVal(body, "scenario")
@@ -1506,6 +1511,10 @@ func isUserInteractiveSecretaryMessage(name, source, kind string) bool {
 }
 
 func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool, source, kind string, attachments, warnings []string) (map[string]any, *GuardConflict) {
+	return d.deliverToSessionPreparedWithOptions(name, text, submit, force, source, kind, attachments, warnings, true)
+}
+
+func (d *Daemon) deliverToSessionPreparedWithOptions(name, text string, submit, force bool, source, kind string, attachments, warnings []string, allowAutoStart bool) (map[string]any, *GuardConflict) {
 	_, eng := d.sessionMetaAndEngine(name)
 	if attachments == nil {
 		attachments = []string{}
@@ -1588,7 +1597,7 @@ func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool,
 		hooks.NewEngine(d.Home).RaiseAlertFile(text, "")
 		_, _ = d.UMB.MarkAcked([]int64{ev.ID})
 	}
-	if isUserInteractiveSecretaryMessage(name, source, kind) {
+	if allowAutoStart && isUserInteractiveSecretaryMessage(name, source, kind) {
 		if autostarted, secStatus := d.maybeAutoStartSecretary(); autostarted {
 			res["secretary_autostart"] = true
 			if secStatus != "" {
@@ -1597,6 +1606,138 @@ func (d *Daemon) deliverToSessionPrepared(name, text string, submit, force bool,
 		}
 	}
 	return attachResult(res), nil
+}
+
+func buildMemoryTidyInstruction(lang string, willRotate bool, activeWorkers int) string {
+	if strings.EqualFold(strings.TrimSpace(lang), "en") {
+		var step4 string
+		if willRotate {
+			step4 = "4. Run `curia status --active` to double-check there are no active running workers. Send the user a concise summary checklist of what you updated, then run `curia start --new -d` in the background to smoothly rotate to a fresh, clean secretary session. If your re-check finds newly active workers, finish tidying and send the summary checklist WITHOUT rotating the session."
+		} else {
+			if activeWorkers > 0 {
+				step4 = fmt.Sprintf("4. Detected %d active worker(s) currently running: ONLY finish tidying memory/notes and send the user a concise summary checklist. Do NOT rotate or restart the secretary session (strictly do NOT run `curia start --new -d`).", activeWorkers)
+			} else {
+				step4 = "4. Session rotation was disabled for this request: ONLY finish tidying memory/notes and send the user a concise summary checklist. Do NOT rotate or restart the secretary session (strictly do NOT run `curia start --new -d`)."
+			}
+		}
+		return strings.Join([]string{
+			"[Memory Tidy Request from Workbench]",
+			"Please tidy secretary memory and notes while this session's context is still warm, following these steps in order:",
+			"1. Distill long-term preferences, conventions, environment changes, and decisions from this conversation; deduplicate/merge updates into `$CURIA_HOME/memory/*.md` and `$CURIA_HOME/memory/INDEX.md` (STRICTLY DO NOT modify `GEMINI.md`).",
+			"2. Condense and update `$CURIA_HOME/secretary-notes.md` (clean up settled logs while keeping the latest live environment snapshot, in-flight work, and key milestones).",
+			"3. Review pending items in `lessons.md` and finished shelved workers (keep anything needing a user decision — never delete without confirmation).",
+			step4,
+		}, "\n")
+	}
+
+	var step4 string
+	if willRotate {
+		step4 = "4. 先用 `curia status --active` 再次确认当前无在跑 worker；向用户发一条简短的整理汇总清单后，在后台执行 `curia start --new -d` 平滑换一个干净的新秘书会话。若再次检查发现已有新的在跑 worker，则只完成整理并向用户简短汇报汇总，**不要换会话**。"
+	} else {
+		if activeWorkers > 0 {
+			step4 = fmt.Sprintf("4. 当前检测到 %d 个活跃在跑 worker：本次**只整理记忆与备忘，绝不换会话**（严禁执行 `curia start --new -d`）。完成整理后向用户发一条简短的整理汇总清单即可。", activeWorkers)
+		} else {
+			step4 = "4. 本次请求指定不换会话：**只整理记忆与备忘，绝不换会话**（严禁执行 `curia start --new -d`）。完成整理后向用户发一条简短的整理汇总清单即可。"
+		}
+	}
+	return strings.Join([]string{
+		"【一键整理秘书记忆】",
+		"请趁当前会话上下文尚在热态，按以下顺序完成记忆沉淀与备忘精简：",
+		"1. 梳理本轮对话中有长期价值的偏好、约定、环境变化与决策，去重/合并更新到 `$CURIA_HOME/memory/*.md` 和 `$CURIA_HOME/memory/INDEX.md`（**严禁修改 `GEMINI.md`**）；",
+		"2. 精简更新 `$CURIA_HOME/secretary-notes.md`（清理已结案流水，保留最新现网快照、在途工作与关键节点）；",
+		"3. 顺手核对 `lessons.md` 待复盘条目及已完结的搁置 worker（有需用户拍板的保留，不擅自删除）；",
+		step4,
+	}, "\n")
+}
+
+func (d *Daemon) handleMemoryTidy(w http.ResponseWriter, r *http.Request, body map[string]any) {
+	rotateSession := boolVal(body, "rotate_session", true)
+
+	// 1. Real secretary liveness check (reuses PR #14 secretaryAlive; never cold-starts a blank secretary).
+	if !d.secretaryAlive() {
+		writeJSON(w, r, http.StatusConflict, map[string]any{
+			"ok":      false,
+			"code":    "secretary_not_running",
+			"error":   "secretary is not running",
+			"session": "secretary",
+		})
+		return
+	}
+
+	// 2. Dedup cooldown check under mutex to prevent double-clicks sending duplicate tidy instructions.
+	cooldown := d.memoryTidyCooldown()
+	d.memoryTidyMu.Lock()
+	now := d.memoryTidyNow()
+	if !d.memoryTidyLastAt.IsZero() && now.Sub(d.memoryTidyLastAt) < cooldown {
+		d.memoryTidyMu.Unlock()
+		writeJSON(w, r, http.StatusConflict, map[string]any{
+			"ok":      false,
+			"code":    "tidy_already_in_progress",
+			"error":   "memory tidy was just triggered; please wait before retrying",
+			"session": "secretary",
+		})
+		return
+	}
+	prevTidyAt := d.memoryTidyLastAt
+	d.memoryTidyLastAt = now
+	d.memoryTidyMu.Unlock()
+
+	rollbackCooldown := func() {
+		d.memoryTidyMu.Lock()
+		if d.memoryTidyLastAt.Equal(now) {
+			d.memoryTidyLastAt = prevTidyAt
+		}
+		d.memoryTidyMu.Unlock()
+	}
+
+	// 3. Probe active running workers from registry.
+	activeWorkers := d.countActiveWorkersForTidy()
+	willRotate := rotateSession && activeWorkers == 0
+
+	// 4. Construct localized instruction and deliver through the same safe path as session send.
+	cfg := config.Load(d.Home)
+	instruction := buildMemoryTidyInstruction(cfg.Lang(), willRotate, activeWorkers)
+	deliverRes, conflict := d.deliverToSessionPreparedWithOptions(
+		"secretary",
+		instruction,
+		true,
+		false,
+		"user:workbench",
+		"user_message",
+		nil,
+		nil,
+		false,
+	)
+	if conflict != nil {
+		rollbackCooldown()
+		writeJSON(w, r, http.StatusConflict, conflict)
+		return
+	}
+	if okVal, _ := deliverRes["ok"].(bool); !okVal {
+		rollbackCooldown()
+		errMsg := strVal(deliverRes, "error")
+		if errMsg == "" {
+			errMsg = "failed to dispatch memory tidy instruction"
+		}
+		writeJSONError(w, r, http.StatusInternalServerError, errMsg)
+		return
+	}
+
+	resp := map[string]any{
+		"ok":             true,
+		"dispatched":     true,
+		"rotate_session": rotateSession,
+		"active_workers": activeWorkers,
+		"will_rotate":    willRotate,
+		"session":        "secretary",
+	}
+	if via := strVal(deliverRes, "via"); via != "" {
+		resp["via"] = via
+	}
+	if ev, ok := deliverRes["event"]; ok {
+		resp["event"] = ev
+	}
+	writeJSON(w, r, http.StatusOK, resp)
 }
 
 func (d *Daemon) sendKeysToSession(name string, keys []string) (string, error) {

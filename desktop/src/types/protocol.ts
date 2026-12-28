@@ -722,6 +722,20 @@ export interface MemoryBriefResponse {
   markdown_brief: string;
 }
 
+export interface TidySecretaryMemoryRequest {
+  rotate_session?: boolean;
+}
+
+export interface TidySecretaryMemoryResponse {
+  ok: boolean;
+  dispatched: boolean;
+  rotate_session: boolean;
+  active_workers: number;
+  will_rotate: boolean;
+  session: string;
+  via?: string;
+}
+
 // ---------- Insights API Types ----------
 
 export interface InsightsCategoryStat {

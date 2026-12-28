@@ -33,6 +33,8 @@ import type {
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
+  TidySecretaryMemoryRequest,
+  TidySecretaryMemoryResponse,
   TuiPromptDialog,
   TuiState,
   Turn,
@@ -40,6 +42,7 @@ import type {
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
+import { isActiveWorkerForTidy } from '../utils/memoryTidy';
 import {
   DaemonHttpError,
   type DaemonClient,
@@ -1163,6 +1166,7 @@ export class MockServerAdapter implements DaemonClient {
   private nextReminderNum = 149;
   private shells = new Map<string, InteractiveShellSession>();
   private shellCounter = 0;
+  private lastMemoryTidyAt = 0;
 
   constructor(serverId: string) {
     this.serverId = serverId;
@@ -2174,6 +2178,78 @@ export class MockServerAdapter implements DaemonClient {
       project_dir: dir,
       items,
       markdown_brief: briefLines.join('\n'),
+    };
+  }
+
+  async tidySecretaryMemory(
+    req?: TidySecretaryMemoryRequest,
+  ): Promise<TidySecretaryMemoryResponse> {
+    const rotateSession = req?.rotate_session ?? true;
+    const sec = this.data.state.sessions.find(
+      (s) => s.role === 'secretary' || s.name === 'secretary',
+    );
+    const secStatus = String(sec?.status || '').trim().toLowerCase();
+    if (!sec || secStatus === 'exited' || secStatus === 'starting') {
+      throw new DaemonHttpError(
+        409,
+        '/api/memory/tidy',
+        JSON.stringify({
+          ok: false,
+          code: 'secretary_not_running',
+          error: 'secretary is not running',
+          session: 'secretary',
+        }),
+      );
+    }
+
+    const now = Date.now();
+    if (this.lastMemoryTidyAt > 0 && now - this.lastMemoryTidyAt < 15_000) {
+      throw new DaemonHttpError(
+        409,
+        '/api/memory/tidy',
+        JSON.stringify({
+          ok: false,
+          code: 'tidy_already_in_progress',
+          error: 'memory tidy was just triggered; please wait before retrying',
+          session: 'secretary',
+        }),
+      );
+    }
+    this.lastMemoryTidyAt = now;
+
+    const activeWorkers = this.data.state.sessions.filter((s) =>
+      isActiveWorkerForTidy(s, this.data.turnsBySession[s.name]),
+    ).length;
+    const willRotate = rotateSession && activeWorkers === 0;
+
+    const secTurns = this.data.turnsBySession.secretary;
+    if (secTurns) {
+      const turnId = `tidy-${Date.now()}`;
+      secTurns.turns.push({
+        turn_id: turnId,
+        role: 'user',
+        timestamp: new Date().toISOString(),
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            raw_markdown: willRotate
+              ? '【一键整理秘书记忆】梳理并更新 memory/、INDEX.md 与 secretary-notes.md；确认无在跑 worker 后换新会话。'
+              : `【一键整理秘书记忆】梳理并更新 memory/、INDEX.md 与 secretary-notes.md（检测到 ${activeWorkers} 个活跃 worker，暂不换会话）。`,
+          },
+        ],
+      });
+      this.emit({ type: 'turns.updated', session: 'secretary' });
+    }
+
+    return {
+      ok: true,
+      dispatched: true,
+      rotate_session: rotateSession,
+      active_workers: activeWorkers,
+      will_rotate: willRotate,
+      session: 'secretary',
+      via: 'mock',
     };
   }
 

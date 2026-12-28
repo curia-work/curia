@@ -42,6 +42,8 @@ import type {
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
+  TidySecretaryMemoryRequest,
+  TidySecretaryMemoryResponse,
   TuiPromptDialog,
   TuiState,
   Turn,
@@ -1688,6 +1690,9 @@ interface WorkbenchState {
   focusOnly: boolean;
   memoryInsightsOpen: boolean;
   memoryInsightsTab: MemoryInsightsTab;
+  tidyMemoryDialogOpen: boolean;
+  tidyMemoryDialogServerId: string | null;
+  tidyMemorySubmitting: boolean;
   simModalOpen: boolean;
   commandPaletteOpen: boolean;
   addServerModalOpen: boolean;
@@ -1770,6 +1775,8 @@ interface WorkbenchState {
   openMemoryInsights: (tab?: MemoryInsightsTab) => void;
   setMemoryInsightsOpen: (open: boolean) => void;
   setMemoryInsightsTab: (tab: MemoryInsightsTab) => void;
+  openTidyMemoryDialog: (serverId?: string) => void;
+  setTidyMemoryDialogOpen: (open: boolean) => void;
   setSimModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setAddServerModalOpen: (open: boolean) => void;
@@ -1860,6 +1867,10 @@ interface WorkbenchState {
     serverId: string,
     req: MemoryBriefRequest,
   ) => Promise<MemoryBriefResponse>;
+  tidySecretaryMemory: (
+    serverId?: string,
+    req?: TidySecretaryMemoryRequest,
+  ) => Promise<TidySecretaryMemoryResponse>;
   fetchInsights: (serverId: string) => Promise<InsightsResponse>;
   runSimulation: (serverId: string, req: SimRunRequest) => Promise<SimRunResponse>;
   handleWsEvent: (serverId: string, event: WsEventMessage) => void;
@@ -1940,6 +1951,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   focusOnly: false,
   memoryInsightsOpen: false,
   memoryInsightsTab: 'memory',
+  tidyMemoryDialogOpen: false,
+  tidyMemoryDialogServerId: null,
+  tidyMemorySubmitting: false,
   simModalOpen: false,
   commandPaletteOpen: false,
   addServerModalOpen: false,
@@ -3546,6 +3560,28 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ memoryInsightsTab: tab });
   },
 
+  openTidyMemoryDialog(serverId) {
+    const st = get();
+    const targetServerId = serverId || st.selectedServerId || st.serverOrder[0] || null;
+    set({
+      tidyMemoryDialogOpen: true,
+      tidyMemoryDialogServerId: targetServerId,
+    });
+  },
+
+  setTidyMemoryDialogOpen(open) {
+    if (!open) {
+      set({ tidyMemoryDialogOpen: false, tidyMemoryDialogServerId: null });
+      return;
+    }
+    const st = get();
+    set({
+      tidyMemoryDialogOpen: true,
+      tidyMemoryDialogServerId:
+        st.tidyMemoryDialogServerId || st.selectedServerId || st.serverOrder[0] || null,
+    });
+  },
+
   setSimModalOpen(open) {
     if (open) {
       set({
@@ -3641,6 +3677,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({
       settingsModalOpen: false,
       memoryInsightsOpen: false,
+      tidyMemoryDialogOpen: false,
+      tidyMemoryDialogServerId: null,
       commandPaletteOpen: false,
       addServerModalOpen: false,
       simModalOpen: false,
@@ -4920,6 +4958,74 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw new Error(t('toast.noServerConnected'));
     }
     return client.getMemoryBrief(req);
+  },
+
+  async tidySecretaryMemory(serverId, req) {
+    const st = get();
+    const targetServerId =
+      serverId || st.tidyMemoryDialogServerId || st.selectedServerId || st.serverOrder[0] || '';
+    const client = targetServerId ? getDaemonClient(targetServerId) : undefined;
+    if (!client || !client.tidySecretaryMemory) {
+      const err = new Error(t('toast.noServerConnected'));
+      st.showToast(t('toast.noServerConnected'), 'error');
+      throw err;
+    }
+    if (st.tidyMemorySubmitting) {
+      throw new DaemonHttpError(
+        409,
+        '/api/memory/tidy',
+        JSON.stringify({
+          ok: false,
+          code: 'tidy_already_in_progress',
+          error: 'memory tidy is already being dispatched',
+        }),
+      );
+    }
+
+    set({ tidyMemorySubmitting: true });
+    try {
+      const res = await client.tidySecretaryMemory({
+        rotate_session: req?.rotate_session ?? true,
+      });
+      set({
+        tidyMemoryDialogOpen: false,
+        tidyMemoryDialogServerId: null,
+        memoryInsightsOpen: false,
+      });
+      await get().selectSession(targetServerId, 'secretary').catch(() => {});
+      if (res.will_rotate) {
+        get().showToast(t('toast.memoryTidyDispatchedRotate'), 'success');
+      } else if (res.active_workers > 0) {
+        get().showToast(
+          t('toast.memoryTidyDispatchedKeepWithWorkers', { count: res.active_workers }),
+          'success',
+        );
+      } else {
+        get().showToast(t('toast.memoryTidyDispatchedKeep'), 'success');
+      }
+      return res;
+    } catch (err) {
+      if (err instanceof DaemonHttpError && err.status === 409) {
+        const code = err.code || '';
+        set({ tidyMemoryDialogOpen: false, tidyMemoryDialogServerId: null });
+        if (code === 'secretary_not_running') {
+          get().showToast(t('toast.memoryTidySecretaryExited'), 'error');
+        } else if (code === 'tidy_already_in_progress') {
+          get().showToast(t('toast.memoryTidyAlreadyInProgress'), 'error');
+        } else {
+          get().showToast(
+            t('toast.memoryTidyFailed', { error: err.errorDetail || err.message }),
+            'error',
+          );
+        }
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        get().showToast(t('toast.memoryTidyFailed', { error: msg }), 'error');
+      }
+      throw err;
+    } finally {
+      set({ tidyMemorySubmitting: false });
+    }
   },
 
   async fetchInsights(serverId) {
