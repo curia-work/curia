@@ -342,6 +342,7 @@
   "terminal.closeTitle": "Fermer et déconnecter /ws/pty (Cmd/Ctrl+J)",
   "terminal.sessionTabLabel": "Session · {session}",
   "terminal.sessionTabTitle": "Terminal de la session active (/ws/pty/{session}) — onglet épinglé qui suit la session",
+  "terminal.externalSizeTitle": "Suit la taille du terminal externe ({cols}×{rows}) ; faites défiler ou agrandissez le tiroir",
 
   "shell.ariaLabel": "Panneau terminal inférieur unifié",
   "shell.resizeAria": "Redimensionner la hauteur du panneau terminal",

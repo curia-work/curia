@@ -221,8 +221,18 @@ export const App: React.FC = () => {
         }
       }
     };
+    const onTerminalShortcutKeyPressCapture = (e: KeyboardEvent) => {
+      if (isTerminalToggleShortcut(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
     window.addEventListener('keydown', onTerminalShortcutCapture, true);
-    return () => window.removeEventListener('keydown', onTerminalShortcutCapture, true);
+    window.addEventListener('keypress', onTerminalShortcutKeyPressCapture, true);
+    return () => {
+      window.removeEventListener('keydown', onTerminalShortcutCapture, true);
+      window.removeEventListener('keypress', onTerminalShortcutKeyPressCapture, true);
+    };
   }, [toggleShellDrawer]);
 
   useEffect(() => {

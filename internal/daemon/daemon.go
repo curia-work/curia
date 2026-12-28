@@ -29,6 +29,7 @@ import (
 	"github.com/curia-work/curia/internal/tui"
 	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/usage"
 	"github.com/curia-work/curia/internal/util"
 	"github.com/curia-work/curia/internal/workbench"
 )
@@ -2036,6 +2037,31 @@ func (d *Daemon) maybeAutoStartSecretary() (autostart bool, status string) {
 	return true, "STARTING"
 }
 
+func attachSessionMetrics(item map[string]any, m *usage.SessionMetrics) {
+	if item == nil || m == nil {
+		return
+	}
+	item["metrics"] = m
+	if m.ContextPct != nil {
+		item["context_pct"] = *m.ContextPct
+	}
+	if m.ContextTokens != nil {
+		item["context_tokens"] = *m.ContextTokens
+	}
+	if m.ContextWindow != nil {
+		item["context_window"] = *m.ContextWindow
+	}
+	if m.CacheHitRate != nil {
+		item["cache_hit_rate"] = *m.CacheHitRate
+	}
+	if m.TokensTotal != nil {
+		item["tokens_total"] = *m.TokensTotal
+	}
+	if m.TokenBreakdown != nil {
+		item["token_breakdown"] = m.TokenBreakdown
+	}
+}
+
 func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[string]any {
 	secMeta := d.secretaryMeta(cfg)
 	secEng := secMeta.String("agent")
@@ -2054,7 +2080,7 @@ func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[
 		secItem["session_id"] = sid
 		if smp, ok := d.Providers.Usage.(SessionMetricsProvider); ok {
 			if metrics := smp.SessionMetrics(d.Home, secEng, sid, secMeta.String("model"), ""); metrics != nil {
-				secItem["metrics"] = metrics
+				attachSessionMetrics(secItem, metrics)
 			}
 		}
 	}
@@ -2092,7 +2118,7 @@ func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[
 					sid = w.String("session")
 				}
 				if m := smp.SessionMetrics(d.Home, eng, sid, w.String("model"), w.String("transcript_path")); m != nil {
-					item["metrics"] = m
+					attachSessionMetrics(item, m)
 				}
 			}
 			out = append(out, item)

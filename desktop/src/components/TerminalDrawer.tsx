@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import type { PtyPaneSizeInfo } from '../api/client';
 import { useI18n } from '../i18n';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import {
@@ -62,6 +63,7 @@ export interface SessionPtyPaneProps {
   onConnStateChange?: (state: PtyConnState) => void;
   onRendererKindChange?: (kind: PtyRendererKind) => void;
   onWebglFallback?: () => void;
+  onPaneSizeChange?: (info: PtyPaneSizeInfo | null) => void;
 }
 
 export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
@@ -74,6 +76,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
   onConnStateChange,
   onRendererKindChange,
   onWebglFallback,
+  onPaneSizeChange,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<import('@xterm/xterm').Terminal | null>(null);
@@ -84,11 +87,14 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
   const onConnStateChangeRef = useRef(onConnStateChange);
   const onRendererKindChangeRef = useRef(onRendererKindChange);
   const onWebglFallbackRef = useRef(onWebglFallback);
+  const onPaneSizeChangeRef = useRef(onPaneSizeChange);
   onConnStateChangeRef.current = onConnStateChange;
   onRendererKindChangeRef.current = onRendererKindChange;
   onWebglFallbackRef.current = onWebglFallback;
+  onPaneSizeChangeRef.current = onPaneSizeChange;
 
   const [termReadyNonce, setTermReadyNonce] = useState(0);
+  const [paneLocked, setPaneLocked] = useState(false);
 
   const updateConnState = useCallback((next: PtyConnState) => {
     if (connStateRef.current !== next) {
@@ -110,6 +116,8 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
     let cleanupFn: (() => void) | null = null;
     connStateRef.current = 'connecting';
     onConnStateChangeRef.current?.('connecting');
+    onPaneSizeChangeRef.current?.(null);
+    setPaneLocked(false);
 
     void (async () => {
       const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
@@ -153,8 +161,115 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
       setTermReadyNonce((n) => n + 1);
 
       let fitRafId = 0;
+      let serverPaneSize: PtyPaneSizeInfo | null = null;
+      let lockedToServer = false;
+      let applyingServerSize = false;
+      let pendingScrollAfterWrite = false;
+      let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingResizeCols = 0;
+      let pendingResizeRows = 0;
+      let sentInitialResize = false;
+      let ptyRef: ReturnType<typeof client.openPtyStream> | null = null;
+
+      const scrollMountToCursorOrBottom = () => {
+        const el = mountRef.current;
+        if (cancelled || !el || !lockedToServer) return;
+        const totalRows = term.rows || 0;
+        const curY = term.buffer?.active?.cursorY;
+        if (
+          typeof curY === 'number' &&
+          Number.isFinite(curY) &&
+          totalRows > 0 &&
+          el.scrollHeight > el.clientHeight
+        ) {
+          const rowHeight = el.scrollHeight / totalRows;
+          // Keep 3 rows of breathing room below cursor so bottom input/status bars remain visible.
+          const cursorBottomPx = (curY + 3) * rowHeight;
+          if (cursorBottomPx >= el.scrollHeight - rowHeight) {
+            el.scrollTop = el.scrollHeight;
+          } else {
+            el.scrollTop = Math.max(0, Math.round(cursorBottomPx - el.clientHeight));
+          }
+        } else {
+          el.scrollTop = el.scrollHeight;
+        }
+      };
+
+      const sendResizeDebounced = (c: number, r: number) => {
+        if (cancelled || !ptyRef || c <= 0 || r <= 0) return;
+        pendingResizeCols = c;
+        pendingResizeRows = r;
+        if (!sentInitialResize) {
+          sentInitialResize = true;
+          ptyRef.sendResize(c, r);
+          return;
+        }
+        if (resizeSendTimer !== null) {
+          clearTimeout(resizeSendTimer);
+        }
+        resizeSendTimer = setTimeout(() => {
+          resizeSendTimer = null;
+          if (!cancelled && ptyRef) {
+            ptyRef.sendResize(pendingResizeCols, pendingResizeRows);
+          }
+        }, RESIZE_SEND_DEBOUNCE_MS);
+      };
+
+      const applyLockedServerSize = (info: PtyPaneSizeInfo) => {
+        const targetCols = Math.max(2, Math.floor(info.cols));
+        const targetRows = Math.max(1, Math.floor(info.rows));
+        lockedToServer = true;
+        setPaneLocked(true);
+        if (
+          typeof term.resize === 'function' &&
+          (term.cols !== targetCols || term.rows !== targetRows)
+        ) {
+          applyingServerSize = true;
+          try {
+            term.resize(targetCols, targetRows);
+          } catch {
+            // jsdom guard
+          } finally {
+            applyingServerSize = false;
+          }
+        }
+      };
+
       const runFitNow = () => {
         if (cancelled || !mountRef.current) return;
+        if (
+          serverPaneSize &&
+          !serverPaneSize.resizedByDrawer &&
+          serverPaneSize.cols > 0 &&
+          serverPaneSize.rows > 0
+        ) {
+          applyLockedServerSize(serverPaneSize);
+          // Probe proposed container dimensions so the backend can refresh external pane size
+          // or unlock back to drawer sizing if the external interactive client detached.
+          try {
+            const proposed =
+              typeof fitAddon.proposeDimensions === 'function'
+                ? fitAddon.proposeDimensions()
+                : undefined;
+            if (
+              proposed &&
+              Number.isFinite(proposed.cols) &&
+              Number.isFinite(proposed.rows) &&
+              proposed.cols > 0 &&
+              proposed.rows > 0
+            ) {
+              sendResizeDebounced(proposed.cols, proposed.rows);
+            }
+          } catch {
+            // ignore
+          }
+          scrollMountToCursorOrBottom();
+          return;
+        }
+        if (lockedToServer) {
+          lockedToServer = false;
+          setPaneLocked(false);
+        }
         try {
           fitAddon.fit();
         } catch {
@@ -188,11 +303,17 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
 
       const cols = term.cols || 110;
       const rows = term.rows || 24;
+      pendingResizeCols = cols;
+      pendingResizeRows = rows;
       const pty = client.openPtyStream(sessionName, cols, rows);
+      ptyRef = pty;
 
       if (typeof term.attachCustomKeyEventHandler === 'function') {
         term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
           if (isTerminalToggleShortcut(ev)) {
+            if (ev.type === 'keydown' || ev.type === 'keypress') {
+              ev.preventDefault();
+            }
             return false;
           }
           if (
@@ -241,6 +362,21 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
       let writeBuf = '';
       let writeRafId = 0;
       let inBurstWindow = false;
+      const writeToTerm = (chunk: string) => {
+        const shouldScroll = pendingScrollAfterWrite && lockedToServer;
+        pendingScrollAfterWrite = false;
+        if (shouldScroll) {
+          term.write(chunk, () => {
+            scrollMountToCursorOrBottom();
+          });
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => scrollMountToCursorOrBottom());
+          }
+          return;
+        }
+        term.write(chunk);
+      };
+
       const flushQueuedWrites = () => {
         writeRafId = 0;
         if (cancelled) {
@@ -251,7 +387,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
         if (writeBuf) {
           const batch = writeBuf;
           writeBuf = '';
-          term.write(batch);
+          writeToTerm(batch);
           if (typeof requestAnimationFrame === 'function') {
             writeRafId = requestAnimationFrame(flushQueuedWrites);
           } else {
@@ -265,7 +401,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
       const enqueueWrite = (chunk: string) => {
         if (cancelled || !chunk) return;
         if (!inBurstWindow) {
-          term.write(chunk);
+          writeToTerm(chunk);
           if (typeof requestAnimationFrame === 'function') {
             inBurstWindow = true;
             writeRafId = requestAnimationFrame(flushQueuedWrites);
@@ -281,6 +417,25 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
           flushQueuedWrites();
         }
       };
+
+      const offPaneSize = pty.onPaneSize
+        ? pty.onPaneSize((info) => {
+            if (cancelled) return;
+            serverPaneSize = info;
+            onPaneSizeChangeRef.current?.(info);
+            if (!info.resizedByDrawer && info.cols > 0 && info.rows > 0) {
+              applyLockedServerSize(info);
+              pendingScrollAfterWrite = true;
+              scrollMountToCursorOrBottom();
+            } else {
+              if (lockedToServer) {
+                lockedToServer = false;
+                setPaneLocked(false);
+              }
+              scheduleFit();
+            }
+          })
+        : () => {};
 
       const offOpen = pty.onOpen
         ? pty.onOpen(() => {
@@ -308,27 +463,11 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
         pty.sendInput(data);
       });
 
-      let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
-      let pendingResizeCols = cols;
-      let pendingResizeRows = rows;
-      let sentInitialResize = false;
       const resizeDisposable = term.onResize(({ cols: c, rows: r }) => {
-        pendingResizeCols = c;
-        pendingResizeRows = r;
-        if (!sentInitialResize) {
-          sentInitialResize = true;
-          pty.sendResize(c, r);
+        if (applyingServerSize || lockedToServer) {
           return;
         }
-        if (resizeSendTimer !== null) {
-          clearTimeout(resizeSendTimer);
-        }
-        resizeSendTimer = setTimeout(() => {
-          resizeSendTimer = null;
-          if (!cancelled) {
-            pty.sendResize(pendingResizeCols, pendingResizeRows);
-          }
-        }, RESIZE_SEND_DEBOUNCE_MS);
+        sendResizeDebounced(c, r);
       });
 
       // Second-pass layout fit after flex/grid geometry & fonts settle
@@ -397,6 +536,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
           document.removeEventListener('visibilitychange', syncCursorBlink);
         }
         resizeObserver?.disconnect();
+        offPaneSize();
         offOpen();
         offOut();
         offClose();
@@ -478,7 +618,8 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
   return (
     <div
       ref={mountRef}
-      className="terminal-mount"
+      className={`terminal-mount${paneLocked ? ' pane-locked' : ''}`}
+      data-pane-locked={paneLocked ? 'true' : 'false'}
       onMouseDown={() => focusRef.current?.()}
     />
   );
@@ -504,6 +645,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
   const [preferWebgl, setPreferWebgl] = useState(false);
   const [rendererKind, setRendererKind] = useState<PtyRendererKind>('canvas');
   const [connState, setConnState] = useState<PtyConnState>('connecting');
+  const [paneSize, setPaneSize] = useState<PtyPaneSizeInfo | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [drawerHeight, setDrawerHeight] = useState<number>(readInitialDrawerHeight);
 
@@ -592,6 +734,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
           <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             /ws/pty/{sessionName}
           </span>
+          {paneSize && !paneSize.resizedByDrawer && (
+            <span
+              className="tag mono shell-pane-size-badge"
+              data-testid="pty-pane-size-badge"
+              title={t('terminal.externalSizeTitle', {
+                cols: paneSize.cols,
+                rows: paneSize.rows,
+              })}
+            >
+              {paneSize.cols}×{paneSize.rows}
+            </span>
+          )}
           <button
             type="button"
             className="tag mono"
@@ -672,6 +826,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
         onConnStateChange={setConnState}
         onRendererKindChange={setRendererKind}
         onWebglFallback={handleWebglFallback}
+        onPaneSizeChange={setPaneSize}
       />
     </section>
   );

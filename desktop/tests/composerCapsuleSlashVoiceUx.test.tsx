@@ -229,6 +229,19 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(textarea.value).toBe('/model ');
     expect(screen.queryByTestId('composer-slash-menu')).not.toBeInTheDocument();
 
+    // Typing `/cont` on an agy session matches `/context` and Enter executes it
+    fireEvent.change(textarea, { target: { value: '/cont' } });
+    const ctxMenu = screen.getByTestId('composer-slash-menu');
+    expect(within(ctxMenu).getByText('/context')).toBeInTheDocument();
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith('/context', [], undefined);
+    });
+
+    // Typing `/us` on an agy session matches `/usage`
+    fireEvent.change(textarea, { target: { value: '/us' } });
+    expect(within(screen.getByTestId('composer-slash-menu')).getByText('/usage')).toBeInTheDocument();
+
     fireEvent.change(textarea, { target: { value: '/st' } });
     expect(screen.getByTestId('composer-slash-menu')).toBeInTheDocument();
     fireEvent.keyDown(textarea, { key: 'Escape' });

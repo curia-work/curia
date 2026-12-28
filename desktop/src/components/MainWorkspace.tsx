@@ -43,9 +43,73 @@ import { ReviewDraftTray } from './ReviewDraftTray';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import { ShellDrawer } from './ShellDrawer';
 import { StreamView } from './StreamView';
-import type { ReportFileMeta, SessionSummary, Turn } from '../types/protocol';
+import type { ReportFileMeta, SessionMetrics, SessionSummary, Turn } from '../types/protocol';
 
 export { formatCompactModelChip };
+
+function isFiniteMetric(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+export function resolveDisplaySessionMetrics(
+  sessionMeta?: SessionSummary,
+  liveMetrics?: SessionMetrics | null,
+): SessionMetrics {
+  const metaNested = sessionMeta?.metrics ?? null;
+  const pickMetaNum = (
+    topVal: number | null | undefined,
+    nestedVal: number | null | undefined,
+  ): number | null | undefined =>
+    isFiniteMetric(topVal) ? topVal : isFiniteMetric(nestedVal) ? nestedVal : null;
+
+  const metaFlat: SessionMetrics = {
+    context_pct: pickMetaNum(sessionMeta?.context_pct, metaNested?.context_pct),
+    context_tokens: pickMetaNum(sessionMeta?.context_tokens, metaNested?.context_tokens),
+    context_window: pickMetaNum(sessionMeta?.context_window, metaNested?.context_window),
+    cache_hit_rate: pickMetaNum(sessionMeta?.cache_hit_rate, metaNested?.cache_hit_rate),
+    tokens_total: pickMetaNum(sessionMeta?.tokens_total, metaNested?.tokens_total),
+    token_breakdown:
+      sessionMeta?.token_breakdown ?? metaNested?.token_breakdown ?? null,
+  };
+
+  if (!liveMetrics || typeof liveMetrics !== 'object') {
+    return metaFlat;
+  }
+
+  const liveTotal = isFiniteMetric(liveMetrics.tokens_total)
+    ? liveMetrics.tokens_total
+    : null;
+  const metaTotal = isFiniteMetric(metaFlat.tokens_total)
+    ? metaFlat.tokens_total
+    : null;
+  const preferLive =
+    liveTotal !== null && (metaTotal === null || liveTotal > metaTotal);
+
+  const pick = (
+    metaVal: number | null | undefined,
+    liveVal: number | null | undefined,
+  ): number | null => {
+    if (preferLive) {
+      if (isFiniteMetric(liveVal)) return liveVal;
+      if (isFiniteMetric(metaVal)) return metaVal;
+      return null;
+    }
+    if (isFiniteMetric(metaVal)) return metaVal;
+    if (isFiniteMetric(liveVal)) return liveVal;
+    return null;
+  };
+
+  return {
+    context_pct: pick(metaFlat.context_pct, liveMetrics.context_pct),
+    context_tokens: pick(metaFlat.context_tokens, liveMetrics.context_tokens),
+    context_window: pick(metaFlat.context_window, liveMetrics.context_window),
+    cache_hit_rate: pick(metaFlat.cache_hit_rate, liveMetrics.cache_hit_rate),
+    tokens_total: pick(metaFlat.tokens_total, liveMetrics.tokens_total),
+    token_breakdown: preferLive
+      ? (liveMetrics.token_breakdown ?? metaFlat.token_breakdown ?? null)
+      : (metaFlat.token_breakdown ?? liveMetrics.token_breakdown ?? null),
+  };
+}
 
 const EMPTY_TURNS: Turn[] = [];
 const EMPTY_REPORTS: ReportFileMeta[] = [];
@@ -184,20 +248,24 @@ export const MainWorkspace: React.FC = React.memo(() => {
   const parentCrumb = parentCrumbIdx >= 0 ? navStack[parentCrumbIdx] : null;
   const currentCrumb = currentCrumbIdx >= 0 ? navStack[currentCrumbIdx] : null;
 
+  const displayMetrics = resolveDisplaySessionMetrics(
+    sessionMeta,
+    turnsResp?.live_metrics,
+  );
   const hasCtxPct =
-    typeof sessionMeta?.context_pct === 'number' &&
-    Number.isFinite(sessionMeta.context_pct);
+    typeof displayMetrics.context_pct === 'number' &&
+    Number.isFinite(displayMetrics.context_pct);
   const hasCacheHit =
-    typeof sessionMeta?.cache_hit_rate === 'number' &&
-    Number.isFinite(sessionMeta.cache_hit_rate);
+    typeof displayMetrics.cache_hit_rate === 'number' &&
+    Number.isFinite(displayMetrics.cache_hit_rate);
   const ctxSeverity = hasCtxPct
-    ? getContextSeverity(sessionMeta!.context_pct!)
+    ? getContextSeverity(displayMetrics.context_pct!)
     : 'normal';
   const cacheSeverity = hasCacheHit
-    ? getCacheHitSeverity(sessionMeta!.cache_hit_rate!)
+    ? getCacheHitSeverity(displayMetrics.cache_hit_rate!)
     : 'good';
-  const ctxTooltip = hasCtxPct ? buildContextTooltip(t, sessionMeta!) : '';
-  const cacheTooltip = hasCacheHit ? buildCacheHitTooltip(t, sessionMeta!) : '';
+  const ctxTooltip = hasCtxPct ? buildContextTooltip(t, displayMetrics) : '';
+  const cacheTooltip = hasCacheHit ? buildCacheHitTooltip(t, displayMetrics) : '';
 
   return (
     <main className="main-workspace" aria-label={t('topbar.workspaceAria')}>
@@ -311,7 +379,7 @@ export const MainWorkspace: React.FC = React.memo(() => {
                   title={ctxTooltip}
                 >
                   {t('metrics.ctxBadge', {
-                    pct: formatMetricPct(sessionMeta!.context_pct!),
+                    pct: formatMetricPct(displayMetrics.context_pct!),
                   })}
                 </span>
               )}
@@ -323,7 +391,7 @@ export const MainWorkspace: React.FC = React.memo(() => {
                   title={cacheTooltip}
                 >
                   {t('metrics.cacheBadge', {
-                    pct: formatMetricPct(sessionMeta!.cache_hit_rate!),
+                    pct: formatMetricPct(displayMetrics.cache_hit_rate!),
                   })}
                 </span>
               )}

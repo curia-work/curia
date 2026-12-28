@@ -319,6 +319,9 @@ func (d *Daemon) broadcastTurnsUpdated(affected map[string]string, reason string
 			"reason":  reason,
 		}, sname)
 	}
+	if inv, ok := d.Providers.Usage.(interface{ InvalidateTodayCache() }); ok {
+		inv.InvalidateTodayCache()
+	}
 	d.broadcastStateAsync(false, "transcript.updated", true)
 }
 

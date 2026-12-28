@@ -77,6 +77,12 @@ export class DaemonHttpError extends Error {
   }
 }
 
+export interface PtyPaneSizeInfo {
+  cols: number;
+  rows: number;
+  resizedByDrawer: boolean;
+}
+
 export interface PtyStreamHandle {
   sendInput(data: string): void;
   sendResize(cols: number, rows: number): void;
@@ -84,6 +90,7 @@ export interface PtyStreamHandle {
   onOutput(listener: (chunk: string) => void): () => void;
   onClose(listener: () => void): () => void;
   onOpen?(listener: () => void): () => void;
+  onPaneSize?(listener: (info: PtyPaneSizeInfo) => void): () => void;
 }
 
 export interface ShellStreamHandle {
@@ -395,7 +402,63 @@ function inferRepoName(dir: string): string {
   return leaf.replace(/-wt-[a-zA-Z0-9._-]+$/, '');
 }
 
-export function normalizeSessionStatus(session: SessionSummary): SessionSummary {
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+/**
+ * Flatten nested Go daemon `session.metrics` (`SessionMetrics`) onto top-level
+ * `SessionSummary` fields while preserving any valid top-level metrics already set.
+ */
+export function flattenSessionMetrics(session: SessionSummary): SessionSummary {
+  const m = session.metrics;
+  if (!m || typeof m !== 'object') {
+    return session;
+  }
+
+  const pickNum = (
+    topVal: number | null | undefined,
+    nestedVal: number | null | undefined,
+  ): number | null | undefined => {
+    if (isFiniteNumber(topVal)) return topVal;
+    if (isFiniteNumber(nestedVal)) return nestedVal;
+    return topVal !== undefined ? topVal : nestedVal;
+  };
+
+  const context_pct = pickNum(session.context_pct, m.context_pct);
+  const context_tokens = pickNum(session.context_tokens, m.context_tokens);
+  const context_window = pickNum(session.context_window, m.context_window);
+  const cache_hit_rate = pickNum(session.cache_hit_rate, m.cache_hit_rate);
+  const tokens_total = pickNum(session.tokens_total, m.tokens_total);
+  const token_breakdown =
+    session.token_breakdown !== undefined && session.token_breakdown !== null
+      ? session.token_breakdown
+      : (m.token_breakdown ?? session.token_breakdown);
+
+  if (
+    context_pct === session.context_pct &&
+    context_tokens === session.context_tokens &&
+    context_window === session.context_window &&
+    cache_hit_rate === session.cache_hit_rate &&
+    tokens_total === session.tokens_total &&
+    token_breakdown === session.token_breakdown
+  ) {
+    return session;
+  }
+
+  return {
+    ...session,
+    ...(context_pct !== undefined ? { context_pct } : {}),
+    ...(context_tokens !== undefined ? { context_tokens } : {}),
+    ...(context_window !== undefined ? { context_window } : {}),
+    ...(cache_hit_rate !== undefined ? { cache_hit_rate } : {}),
+    ...(tokens_total !== undefined ? { tokens_total } : {}),
+    ...(token_breakdown !== undefined ? { token_breakdown } : {}),
+  };
+}
+
+export function normalizeSessionStatus(rawSession: SessionSummary): SessionSummary {
+  const session = flattenSessionMetrics(rawSession);
   const statusStr = String(session.status || '').trim().toLowerCase();
   const rawUpper = String(session.raw_state || '').trim().toUpperCase();
   const isAutoHandledDialog = Boolean(
@@ -1036,6 +1099,7 @@ export class HttpDaemonClient implements DaemonClient {
     const outListeners = new Set<(chunk: string) => void>();
     const closeListeners = new Set<() => void>();
     const openListeners = new Set<() => void>();
+    const paneSizeListeners = new Set<(info: PtyPaneSizeInfo) => void>();
     const ws = new WebSocket(url);
 
     ws.onopen = () => {
@@ -1057,13 +1121,58 @@ export class HttpDaemonClient implements DaemonClient {
             type?: string;
             data?: string;
             cursor?: PtyCursorState | null;
+            cols?: number;
+            rows?: number;
+            resized_by_drawer?: boolean;
+            session?: {
+              pane_cols?: number;
+              pane_rows?: number;
+              resized_by_drawer?: boolean;
+            } | null;
           };
+          if (parsed && parsed.type === 'pane_size') {
+            const pc = Number(parsed.cols);
+            const pr = Number(parsed.rows);
+            if (Number.isFinite(pc) && pc > 0 && Number.isFinite(pr) && pr > 0) {
+              const info: PtyPaneSizeInfo = {
+                cols: Math.floor(pc),
+                rows: Math.floor(pr),
+                resizedByDrawer: Boolean(parsed.resized_by_drawer),
+              };
+              for (const l of paneSizeListeners) l(info);
+            }
+            return;
+          }
           if (parsed && typeof parsed.data === 'string') {
             if (parsed.type === 'snapshot') {
+              const rawPaneCols = parsed.session?.pane_cols ?? parsed.cursor?.pane_width;
+              const rawPaneRows = parsed.session?.pane_rows ?? parsed.cursor?.pane_height;
+              const paneCols =
+                typeof rawPaneCols === 'number' && Number.isFinite(rawPaneCols) && rawPaneCols > 0
+                  ? Math.floor(rawPaneCols)
+                  : 0;
+              const paneRows =
+                typeof rawPaneRows === 'number' && Number.isFinite(rawPaneRows) && rawPaneRows > 0
+                  ? Math.floor(rawPaneRows)
+                  : 0;
+              const resizedByDrawer =
+                typeof parsed.session?.resized_by_drawer === 'boolean'
+                  ? parsed.session.resized_by_drawer
+                  : true;
+              if (paneCols > 0 && paneRows > 0) {
+                const info: PtyPaneSizeInfo = {
+                  cols: paneCols,
+                  rows: paneRows,
+                  resizedByDrawer,
+                };
+                for (const l of paneSizeListeners) l(info);
+              }
+              const snapCols = !resizedByDrawer && paneCols > 0 ? paneCols : currentCols;
+              const snapRows = !resizedByDrawer && paneRows > 0 ? paneRows : currentRows;
               const formatted = formatPtySnapshotChunk(parsed.data, {
                 cursor: parsed.cursor ?? null,
-                cols: currentCols,
-                rows: currentRows,
+                cols: snapCols,
+                rows: snapRows,
               });
               for (const l of outListeners) l(formatted);
               return;
@@ -1085,6 +1194,7 @@ export class HttpDaemonClient implements DaemonClient {
       const toNotify = Array.from(closeListeners);
       outListeners.clear();
       openListeners.clear();
+      paneSizeListeners.clear();
       closeListeners.clear();
       ws.onopen = null;
       ws.onmessage = null;
@@ -1141,6 +1251,10 @@ export class HttpDaemonClient implements DaemonClient {
           listener();
         }
         return () => openListeners.delete(listener);
+      },
+      onPaneSize(listener) {
+        paneSizeListeners.add(listener);
+        return () => paneSizeListeners.delete(listener);
       },
     };
   }

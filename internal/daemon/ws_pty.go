@@ -313,30 +313,46 @@ func (d *Daemon) resolveTmuxWindowID(bridge *tmuxcc.Client, paneID, windowID str
 	return wid
 }
 
+func parsePaneDimensions(raw string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(raw), "|")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	w, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
 // applyTmuxCCWindowSize keeps the control client's ignore-size flag permanently enabled
 // and only sends single-window `refresh-client -C @wid:colsxrows` when no interactive
 // client is attached to windowID, serialized per window to avoid TOCTOU races.
-func (d *Daemon) applyTmuxCCWindowSize(ctx context.Context, bridge *tmuxcc.Client, winState *tmuxPTYWinState, windowID string, cols, rows int) {
+// Returns true when the drawer owns the window size, or false when an external interactive
+// client owns the size (or resize could not be applied).
+func (d *Daemon) applyTmuxCCWindowSize(ctx context.Context, bridge *tmuxcc.Client, winState *tmuxPTYWinState, windowID string, cols, rows int) bool {
 	if cols <= 0 || rows <= 0 || !strings.HasPrefix(windowID, "@") || winState == nil {
-		return
+		return false
 	}
 	winState.mu.Lock()
 	defer winState.mu.Unlock()
 
 	hasInteractive, err := bridge.HasInteractiveClient(ctx, windowID)
 	if err != nil {
-		return
+		return false
 	}
 	if hasInteractive {
 		if winState.resizedByDrawer {
 			_ = bridge.ReleaseWindowSize(ctx, windowID)
 			winState.resizedByDrawer = false
 		}
-		return
+		return false
 	}
 	if err := bridge.SetWindowSize(ctx, windowID, cols, rows); err == nil {
 		winState.resizedByDrawer = true
 	}
+	return winState.resizedByDrawer
 }
 
 func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Client, sessionRef, paneID, windowID string) {
@@ -413,10 +429,15 @@ func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Clien
 
 	cols := queryInt(r, "cols", 0)
 	rows := queryInt(r, "rows", 0)
+	resizedByDrawer := false
 	if cols > 0 && rows > 0 && winState != nil {
 		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		d.applyTmuxCCWindowSize(rCtx, bridge, winState, windowID, cols, rows)
+		resizedByDrawer = d.applyTmuxCCWindowSize(rCtx, bridge, winState, windowID, cols, rows)
 		rCancel()
+	} else if winState != nil {
+		winState.mu.Lock()
+		resizedByDrawer = winState.resizedByDrawer
+		winState.mu.Unlock()
 	}
 
 	// Clear pre-snapshot resize artifacts and capture initial pane snapshot.
@@ -427,14 +448,25 @@ func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Clien
 	capCancel()
 	curState := parsePaneCursorState(rawCur)
 
+	sessPayload := map[string]any{
+		"name":              sessionRef,
+		"pane_id":           paneID,
+		"window_id":         windowID,
+		"resized_by_drawer": resizedByDrawer,
+	}
+	if curState != nil {
+		if pw := intVal(curState, "pane_width", 0); pw > 0 {
+			sessPayload["pane_cols"] = pw
+		}
+		if ph := intVal(curState, "pane_height", 0); ph > 0 {
+			sessPayload["pane_rows"] = ph
+		}
+	}
+
 	snapPayload := map[string]any{
-		"type": "snapshot",
-		"session": map[string]any{
-			"name":      sessionRef,
-			"pane_id":   paneID,
-			"window_id": windowID,
-		},
-		"data": composeTmuxPTYSnapshot(snap, curState),
+		"type":    "snapshot",
+		"session": sessPayload,
+		"data":    composeTmuxPTYSnapshot(snap, curState),
 	}
 	if curState != nil {
 		snapPayload["cursor"] = curState
@@ -442,6 +474,7 @@ func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Clien
 	if err := ws.WriteJSON(snapPayload); err != nil {
 		return
 	}
+	lastResizedByDrawer := resizedByDrawer
 	pump.StartLive()
 
 	for !ws.Closed() && !d.isStopped() && bridge.Connected() {
@@ -485,7 +518,27 @@ func (d *Daemon) serveWSTmuxCC(ws *WSConn, r *http.Request, bridge *tmuxcc.Clien
 			rr := intVal(cmd, "rows", 0)
 			if c > 0 && rr > 0 && winState != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				d.applyTmuxCCWindowSize(ctx, bridge, winState, windowID, c, rr)
+				resized := d.applyTmuxCCWindowSize(ctx, bridge, winState, windowID, c, rr)
+				if !resized {
+					if rawSz, qerr := bridge.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", tmuxcc.TmuxQuote(paneID), tmuxcc.TmuxQuote("#{pane_width}|#{pane_height}"))); qerr == nil {
+						if pc, pr, ok := parsePaneDimensions(rawSz); ok {
+							_ = ws.WriteJSON(map[string]any{
+								"type":              "pane_size",
+								"cols":              pc,
+								"rows":              pr,
+								"resized_by_drawer": false,
+							})
+						}
+					}
+				} else if !lastResizedByDrawer {
+					_ = ws.WriteJSON(map[string]any{
+						"type":              "pane_size",
+						"cols":              c,
+						"rows":              rr,
+						"resized_by_drawer": true,
+					})
+				}
+				lastResizedByDrawer = resized
 				cancel()
 			}
 		}

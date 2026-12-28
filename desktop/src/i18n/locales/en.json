@@ -342,6 +342,7 @@
   "terminal.closeTitle": "Close and disconnect /ws/pty stream (Cmd/Ctrl+J)",
   "terminal.sessionTabLabel": "Session · {session}",
   "terminal.sessionTabTitle": "Current session terminal (/ws/pty/{session}) — pinned tab that follows active session",
+  "terminal.externalSizeTitle": "Following external terminal size ({cols}×{rows}); scroll to inspect or maximize drawer to view full pane",
 
   "shell.ariaLabel": "Unified Bottom Terminal Panel",
   "shell.resizeAria": "Resize terminal panel height",
