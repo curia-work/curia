@@ -3,6 +3,7 @@ import { getDesktopBridge } from '../api/bridge';
 import {
   DaemonHttpError,
   HttpDaemonClient,
+  flattenSessionMetrics,
   normalizeSessionStatus,
   type DaemonClient,
 } from '../api/client';
@@ -379,15 +380,41 @@ function areJsonValuesEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
+function normalizeSessionsMetrics(
+  sessions: DaemonState['sessions'],
+): DaemonState['sessions'] {
+  if (!Array.isArray(sessions)) return sessions;
+  let nextSessions: SessionSummary[] | null = null;
+  for (let i = 0; i < sessions.length; i += 1) {
+    const raw = sessions[i];
+    const flattened = flattenSessionMetrics(raw);
+    if (flattened !== raw) {
+      if (nextSessions === null) {
+        nextSessions = sessions.slice(0, i);
+      }
+      nextSessions.push(flattened);
+    } else if (nextSessions !== null) {
+      nextSessions.push(raw);
+    }
+  }
+  return nextSessions ?? sessions;
+}
+
 /**
  * Reconcile an incoming `DaemonState` snapshot against the previous snapshot using structural
  * sharing and semantic equality (ignoring volatile `updated_at`). Returns the exact `prev`
  * reference when nothing substantive changed so Zustand skips notifying all subscribers.
  */
-function reconcileDaemonState(
+export function reconcileDaemonState(
   prev: DaemonState | undefined,
-  next: DaemonState,
+  rawNext: DaemonState,
 ): DaemonState {
+  const normalizedNextSessions = normalizeSessionsMetrics(rawNext.sessions);
+  const next: DaemonState =
+    normalizedNextSessions === rawNext.sessions
+      ? rawNext
+      : { ...rawNext, sessions: normalizedNextSessions };
+
   if (!prev) return next;
   if (prev === next) return prev;
 
@@ -612,6 +639,12 @@ function mergeSessionTurnsResponse(
     incoming.live_thinking === undefined ? prev.live_thinking : incoming.live_thinking;
   const nextModel =
     incoming.live_model === undefined ? prev.live_model : incoming.live_model;
+  const nextLiveMetrics =
+    incoming.live_metrics === undefined
+      ? prev.live_metrics
+      : areJsonValuesEqual(prev.live_metrics, incoming.live_metrics)
+        ? prev.live_metrics
+        : incoming.live_metrics;
   const nextAfter =
     incoming.next_after === undefined ? prev.next_after : incoming.next_after;
   const nextOffset =
@@ -625,6 +658,7 @@ function mergeSessionTurnsResponse(
     nextSubtasks === prev.live_subtasks &&
     nextThinking === prev.live_thinking &&
     nextModel === prev.live_model &&
+    nextLiveMetrics === prev.live_metrics &&
     nextAfter === prev.next_after &&
     nextOffset === prev.offset &&
     nextPath === prev.path
@@ -644,6 +678,7 @@ function mergeSessionTurnsResponse(
     live_subtasks: nextSubtasks,
     live_thinking: nextThinking,
     live_model: nextModel,
+    live_metrics: nextLiveMetrics,
   };
 }
 

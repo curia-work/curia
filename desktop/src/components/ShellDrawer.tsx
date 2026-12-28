@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import type { PtyPaneSizeInfo } from '../api/client';
 import { useI18n } from '../i18n';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import {
@@ -232,6 +233,9 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
         term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
           // Let global Ctrl+` / Cmd+J toggle shortcuts pass through without sending control chars to shell
           if (isTerminalToggleShortcut(ev)) {
+            if (ev.type === 'keydown' || ev.type === 'keypress') {
+              ev.preventDefault();
+            }
             return false;
           }
           if (
@@ -498,6 +502,7 @@ export const ShellDrawer: React.FC = () => {
   const [preferWebgl, setPreferWebgl] = useState(false);
   const [ptyRendererKind, setPtyRendererKind] = useState<PtyRendererKind>('canvas');
   const [ptyConnState, setPtyConnState] = useState<PtyConnState>('connecting');
+  const [ptyPaneSize, setPtyPaneSize] = useState<PtyPaneSizeInfo | null>(null);
   const [ptyReconnectNonce, setPtyReconnectNonce] = useState(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -712,6 +717,18 @@ export const ShellDrawer: React.FC = () => {
         <div className="shell-header-actions">
           {shellDrawerOpen && isSessionTabActive && (
             <>
+              {ptyPaneSize && !ptyPaneSize.resizedByDrawer && (
+                <span
+                  className="tag mono shell-pane-size-badge"
+                  data-testid="pty-pane-size-badge"
+                  title={t('terminal.externalSizeTitle', {
+                    cols: ptyPaneSize.cols,
+                    rows: ptyPaneSize.rows,
+                  })}
+                >
+                  {ptyPaneSize.cols}×{ptyPaneSize.rows}
+                </span>
+              )}
               <button
                 type="button"
                 className="tag mono shell-renderer-btn"
@@ -796,6 +813,7 @@ export const ShellDrawer: React.FC = () => {
               onConnStateChange={setPtyConnState}
               onRendererKindChange={setPtyRendererKind}
               onWebglFallback={handleWebglFallback}
+              onPaneSizeChange={setPtyPaneSize}
             />
           </div>
         )}

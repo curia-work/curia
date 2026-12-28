@@ -433,3 +433,83 @@ func TestCollectorSkipsStaleFilesAndReusesCache(t *testing.T) {
 		t.Fatalf("expected >= 2 cache hits on second scan, got %+v", st2)
 	}
 }
+
+func TestCollectTodaySummary_AutoIncludesActiveAgySecretaryWALAcrossMidnight(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "curia")
+	agyDir := filepath.Join(root, "agy")
+	if err := os.MkdirAll(filepath.Join(agyDir, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sid := "sec-midnight-wal"
+	if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(`{"session_id":"`+sid+`","status":"IDLE"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	yesterday := todayStart.Add(-5 * time.Hour)
+	todayStep := todayStart.Add(5 * time.Minute)
+	if todayStep.After(now) {
+		todayStep = todayStart.Add(time.Second)
+	}
+
+	dbPath := filepath.Join(agyDir, "conversations", sid+".db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, _ = db.Exec("PRAGMA journal_mode=WAL")
+	_, _ = db.Exec("PRAGMA wal_autocheckpoint=0")
+	_, _ = db.Exec("CREATE TABLE gen_metadata (data BLOB)")
+	_, _ = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")
+	genMeta := pbFieldBytes(1, append(pbFieldBytes(4, pbFieldVarint(1, 1)), pbFieldBytes(19, []byte("gemini-4-neon-high"))...))
+	_, _ = db.Exec("INSERT INTO gen_metadata (data) VALUES (?)", genMeta)
+
+	writeStep := func(idx int, ts time.Time, inp, outTok, cr uint64, respID string) {
+		tsBlob := pbFieldVarint(1, uint64(ts.Unix()))
+		usageBlob := append(pbFieldVarint(1, 1), pbFieldVarint(2, inp)...)
+		usageBlob = append(usageBlob, pbFieldVarint(3, outTok)...)
+		usageBlob = append(usageBlob, pbFieldVarint(5, cr)...)
+		usageBlob = append(usageBlob, pbFieldBytes(7, []byte(respID))...)
+		stepMeta := append(pbFieldBytes(1, tsBlob), pbFieldBytes(9, usageBlob)...)
+		if _, err := db.Exec("INSERT INTO steps (idx, metadata) VALUES (?, ?)", idx, stepMeta); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeStep(0, yesterday, 100_000, 10_000, 900_000, "resp-prev-day")
+	_, _ = db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := os.Chtimes(dbPath, yesterday, yesterday); err != nil {
+		t.Fatal(err)
+	}
+
+	// New turn today sits only in -wal while main .db mtime remains yesterday.
+	writeStep(1, todayStep, 10_000, 2_000, 90_000, "resp-today-wal")
+	if err := os.Chtimes(dbPath, yesterday, yesterday); err != nil {
+		t.Fatal(err)
+	}
+
+	col := NewCollector()
+	// SessionSources intentionally empty: CollectTodaySummary must still discover active secretary.
+	sum := col.CollectTodaySummary(TodaySummaryOptions{
+		Home:   home,
+		AgyDir: agyDir,
+		Now:    now,
+	})
+	if sum.TokensToday == nil || *sum.TokensToday != 102_000 {
+		t.Fatalf("expected 102000 today tokens from secretary WAL, got %v", sum.TokensToday)
+	}
+	if sum.CacheHitRate == nil || *sum.CacheHitRate != 90.0 {
+		t.Fatalf("expected 90.0 cache hit rate, got %v", sum.CacheHitRate)
+	}
+	if sum.ComputedUSD == nil || math.Abs(*sum.ComputedUSD-0.0735) > 1e-6 {
+		t.Fatalf("expected 0.0735 USD, got %v", sum.ComputedUSD)
+	}
+}

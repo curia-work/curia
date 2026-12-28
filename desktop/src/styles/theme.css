@@ -4276,6 +4276,16 @@ button {
   height: 100%;
 }
 
+.terminal-mount.pane-locked {
+  overflow: auto;
+}
+
+.terminal-mount.pane-locked .xterm {
+  height: auto;
+  width: max-content;
+  min-width: 100%;
+}
+
 .terminal-mount .xterm-viewport {
   background-color: #0a0c10 !important;
   scrollbar-width: thin;
@@ -4493,6 +4503,15 @@ button {
 .shell-renderer-btn:hover {
   border-color: #42506d;
   color: #dbe3f3;
+}
+
+.shell-pane-size-badge {
+  background: rgba(79, 140, 255, 0.12);
+  border-color: rgba(79, 140, 255, 0.32);
+  color: #93c5fd;
+  font-size: 10px;
+  padding: 1px 6px;
+  white-space: nowrap;
 }
 
 .shell-pty-status {

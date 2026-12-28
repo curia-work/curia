@@ -1210,6 +1210,14 @@ func (c *Collector) CollectTodaySummary(opts TodaySummaryOptions) TodaySummary {
 		cands = append(cands, cand{engine: eng, sid: sid, tpath: tp, codexDirs: extraCodex})
 		keyParts = append(keyParts, eng+"|"+sid+"|"+tp+"|"+item.CodexDir)
 	}
+	for _, sec := range SecretarySessionSources(opts.Home, "") {
+		if seenIDs[sec.SessionID] {
+			continue
+		}
+		seenIDs[sec.SessionID] = true
+		cands = append(cands, cand{engine: sec.Engine, sid: sec.SessionID, codexDirs: opts.CodexDirs})
+		keyParts = append(keyParts, sec.Engine+"|"+sec.SessionID+"||")
+	}
 	sort.Strings(keyParts)
 	cacheKey := opts.Home + "|" + today.Format("2006-01-02") + "|" + opts.AgyDir + "|" + strings.Join(keyParts, ";")
 

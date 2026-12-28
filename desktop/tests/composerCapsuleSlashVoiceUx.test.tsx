@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ComposerBar } from '../src/components/ComposerBar';
+import { ComposerBar, FALLBACK_SLASH_COMMANDS } from '../src/components/ComposerBar';
 import { SettingsModal } from '../src/components/SettingsModal';
 import { StreamView } from '../src/components/StreamView';
 import { useI18nStore } from '../src/i18n';
@@ -203,10 +203,11 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(within(menu).getByText('/compact')).toBeInTheDocument();
     expect(within(menu).getByText('/clear')).toBeInTheDocument();
 
-    // Filter with `/co`
+    // Filter with `/co` on an agy session: matches `/compact` and `/context` (not `/cost`)
     fireEvent.change(textarea, { target: { value: '/co' } });
     expect(within(menu).getByText('/compact')).toBeInTheDocument();
-    expect(within(menu).getByText('/cost')).toBeInTheDocument();
+    expect(within(menu).getByText('/context')).toBeInTheDocument();
+    expect(within(menu).queryByText('/cost')).not.toBeInTheDocument();
     expect(within(menu).queryByText('/clear')).not.toBeInTheDocument();
 
     // IME composing Enter must NOT execute command prematurely
@@ -215,11 +216,11 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(sendSpy).not.toHaveBeenCalled();
     fireEvent.compositionEnd(textarea);
 
-    // ArrowDown moves to `/cost`, Enter executes it directly
+    // ArrowDown moves to `/context`, Enter executes it directly
     fireEvent.keyDown(textarea, { key: 'ArrowDown' });
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => {
-      expect(sendSpy).toHaveBeenCalledWith('/cost', [], undefined);
+      expect(sendSpy).toHaveBeenCalledWith('/context', [], undefined);
     });
 
     // Tab fills `/model ` so user can type argument; Esc closes menu
@@ -229,10 +230,49 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(textarea.value).toBe('/model ');
     expect(screen.queryByTestId('composer-slash-menu')).not.toBeInTheDocument();
 
+    // Typing `/us` on an agy session matches `/usage`
+    fireEvent.change(textarea, { target: { value: '/us' } });
+    expect(within(screen.getByTestId('composer-slash-menu')).getByText('/usage')).toBeInTheDocument();
+
+    // Typing `/st` on an agy session matches `/statusline` (not `/status`), and Esc closes menu
     fireEvent.change(textarea, { target: { value: '/st' } });
-    expect(screen.getByTestId('composer-slash-menu')).toBeInTheDocument();
+    const stMenu = screen.getByTestId('composer-slash-menu');
+    expect(within(stMenu).getByText('/statusline')).toBeInTheDocument();
+    expect(within(stMenu).queryByText('/status')).not.toBeInTheDocument();
     fireEvent.keyDown(textarea, { key: 'Escape' });
     expect(screen.queryByTestId('composer-slash-menu')).not.toBeInTheDocument();
+  });
+
+  it('aligns FALLBACK_SLASH_COMMANDS.agy with real agy CLI commands and backend usages', () => {
+    const agyCmds = FALLBACK_SLASH_COMMANDS.agy;
+    const byName = new Map(agyCmds.map((c) => [c.command, c]));
+    const expected = [
+      '/model',
+      '/compact',
+      '/clear',
+      '/context',
+      '/usage',
+      '/statusline',
+      '/tasks',
+      '/effort',
+      '/diff',
+      '/plan',
+      '/settings',
+      '/permissions',
+      '/agents',
+      '/skills',
+      '/hooks',
+      '/credits',
+      '/help',
+      '/voice',
+      '/resume',
+    ];
+    expect(agyCmds.map((c) => c.command)).toEqual(expected);
+    for (const removed of ['/cost', '/review', '/status', '/voice dictate', '/voice live', '/voice stop', '/voice mute']) {
+      expect(byName.has(removed)).toBe(false);
+    }
+    expect(byName.get('/voice')?.usage).toBe('/voice [dictate|live]');
+    expect(byName.get('/resume')?.usage).toBe('/resume [id]');
   });
 
   it('hides microphone button by default, allows enabling and switching 3 modes in Settings, and supports local/API audio transcription on remote SSH servers', async () => {

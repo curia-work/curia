@@ -319,6 +319,7 @@ func (d *Daemon) broadcastTurnsUpdated(affected map[string]string, reason string
 			"reason":  reason,
 		}, sname)
 	}
+	d.markTodayCacheDirty()
 	d.broadcastStateAsync(false, "transcript.updated", true)
 }
 

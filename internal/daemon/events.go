@@ -204,6 +204,37 @@ func stripVolatileCostFields(cm map[string]any) map[string]any {
 	return out
 }
 
+// ThrottleInterval returns the configured non-urgent state.updated throttle duration.
+func (h *EventHub) ThrottleInterval() time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.throttleInterval
+}
+
+// NextStateBroadcastDelay returns how long a non-urgent state.updated broadcast must wait
+// before the throttle window expires. Returns 0 when an immediate broadcast is allowed.
+func (h *EventHub) NextStateBroadcastDelay(urgent bool) time.Duration {
+	if urgent {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.throttleInterval <= 0 || h.lastStateSentAt.IsZero() {
+		return 0
+	}
+	elapsed := time.Since(h.lastStateSentAt)
+	if elapsed >= h.throttleInterval {
+		return 0
+	}
+	return h.throttleInterval - elapsed
+}
+
+// CanBroadcastState reports whether a state.updated broadcast is currently outside the
+// throttle window (always true for urgent broadcasts).
+func (h *EventHub) CanBroadcastState(urgent bool) bool {
+	return h.NextStateBroadcastDelay(urgent) == 0
+}
+
 // BroadcastStateUpdated computes the snapshot digest and broadcasts `state.updated`
 // only when semantic state changed (when dedup=true) and respecting non-urgent throttle.
 func (h *EventHub) BroadcastStateUpdated(snap map[string]any, urgent bool, reason string, dedup bool) bool {

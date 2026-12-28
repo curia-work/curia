@@ -782,13 +782,48 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 		wsA.Close()
 		stopInteractive1()
 		t.Fatalf("P1-2 BUG: expected snapshot session.window_id=%q for %%pane ref, got %+v", winID, snapA["session"])
+	} else {
+		if rbd, ok := sessMap["resized_by_drawer"].(bool); !ok || rbd {
+			wsA.Close()
+			stopInteractive1()
+			t.Fatalf("Phase A: expected snapshot session.resized_by_drawer=false when interactive client attached, got %+v", sessMap)
+		}
+		if pc := intVal(sessMap, "pane_cols", 0); pc != 180 {
+			wsA.Close()
+			stopInteractive1()
+			t.Fatalf("Phase A: expected snapshot session.pane_cols=180, got %d (%+v)", pc, sessMap)
+		}
+		if pr := intVal(sessMap, "pane_rows", 0); pr <= 0 {
+			wsA.Close()
+			stopInteractive1()
+			t.Fatalf("Phase A: expected snapshot session.pane_rows>0, got %d (%+v)", pr, sessMap)
+		}
 	}
 	if err := wsA.sendJSON(map[string]any{"type": "resize", "cols": 82, "rows": 12}); err != nil {
 		wsA.Close()
 		stopInteractive1()
 		t.Fatalf("Phase A send resize: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	// Backend must respond with a lightweight pane_size frame carrying real tmux dims and resized_by_drawer=false.
+	var gotPaneSize map[string]any
+	psDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(psDeadline) {
+		msg := wsA.recvJSON(t, time.Until(psDeadline))
+		if msg["type"] == "pane_size" {
+			gotPaneSize = msg
+			break
+		}
+	}
+	if gotPaneSize == nil {
+		wsA.Close()
+		stopInteractive1()
+		t.Fatalf("Phase A: expected pane_size frame after drawer resize while interactive client attached")
+	}
+	if intVal(gotPaneSize, "cols", 0) != 180 || gotPaneSize["resized_by_drawer"] != false {
+		wsA.Close()
+		stopInteractive1()
+		t.Fatalf("Phase A: unexpected pane_size payload: %+v", gotPaneSize)
+	}
 	if got := getWinSize(); got != fullSizeA {
 		wsA.Close()
 		stopInteractive1()
@@ -817,9 +852,14 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 	// ref-counts across both subscribers, and closing the LAST subscriber clears window-size != manual
 	// so a newly attached 185x46 interactive terminal immediately gets full 185 cols!
 	wsB1 := dialTestWS(t, d.URL(), "/ws/pty/secretary?token="+url.QueryEscape(d.Token)+"&cols=100&rows=20", nil)
-	if snap := wsB1.recvJSON(t, 4*time.Second); snap["type"] != "snapshot" {
+	snapB1 := wsB1.recvJSON(t, 4*time.Second)
+	if snapB1["type"] != "snapshot" {
 		wsB1.Close()
-		t.Fatalf("Phase B wsB1 expected snapshot, got %+v", snap)
+		t.Fatalf("Phase B wsB1 expected snapshot, got %+v", snapB1)
+	}
+	if sessB1, ok := snapB1["session"].(map[string]any); !ok || sessB1["resized_by_drawer"] != true || intVal(sessB1, "pane_cols", 0) != 100 || intVal(sessB1, "pane_rows", 0) != 20 {
+		wsB1.Close()
+		t.Fatalf("Phase B wsB1 expected resized_by_drawer=true and 100x20 in snapshot session, got %+v", snapB1["session"])
 	}
 	// P1-3 assertion: control client keeps ignore-size permanently enabled even during pure-desktop resize!
 	if !hasControlIgnoreSize() {
@@ -848,10 +888,17 @@ func TestWSPtyTmuxCCPreservesInteractiveClientSizeAndReleasesOnClose(t *testing.
 	}
 
 	// Close last WS (wsB2, which never resized itself!) -> shared per-window resizedByDrawer triggers ReleaseWindowSize
-	// and MUST clear window-size != manual!
+	// and MUST clear window-size != manual! Wait for serveWSTmuxCC's defer cleanup to finish first so we
+	// don't race between resize-window -A and set-window-option -u window-size.
 	wsB2.Close()
 	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && getWinSizeOpt() == "manual" {
+	for time.Now().Before(deadline) {
+		d.tmuxPTYWinMu.Lock()
+		_, stillTracked := d.tmuxPTYWins[winID]
+		d.tmuxPTYWinMu.Unlock()
+		if !stillTracked && getWinSizeOpt() != "manual" {
+			break
+		}
 		time.Sleep(30 * time.Millisecond)
 	}
 	if opt := getWinSizeOpt(); opt == "manual" {

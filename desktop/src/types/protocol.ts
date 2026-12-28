@@ -88,6 +88,15 @@ export interface TokenBreakdown {
   output_tokens: number;
 }
 
+export interface SessionMetrics {
+  context_pct?: number | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  cache_hit_rate?: number | null;
+  tokens_total?: number | null;
+  token_breakdown?: TokenBreakdown | null;
+}
+
 export interface SessionSummary {
   name: string;
   role: 'secretary' | 'worker';
@@ -116,6 +125,7 @@ export interface SessionSummary {
   last_activity_at?: string;
   summary?: string;
   ssh_attach_cmd?: string;
+  metrics?: SessionMetrics | null;
   context_pct?: number | null;
   context_tokens?: number | null;
   context_window?: number | null;
@@ -372,6 +382,7 @@ export interface SessionTurnsResponse {
   live_subtasks?: WorkerSubtask[];
   live_thinking?: string;
   live_model?: string;
+  live_metrics?: SessionMetrics | null;
 }
 
 export interface WorkerStep {

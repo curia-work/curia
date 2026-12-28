@@ -342,6 +342,7 @@
   "terminal.closeTitle": "Закрыть и отключить поток /ws/pty (Cmd/Ctrl+J)",
   "terminal.sessionTabLabel": "Сессия · {session}",
   "terminal.sessionTabTitle": "Терминал текущей сессии (/ws/pty/{session}) — закреплённая вкладка, следует за активной сессией",
+  "terminal.externalSizeTitle": "Размер синхронизирован с внешним терминалом ({cols}×{rows}); прокрутите или разверните панель",
 
   "shell.ariaLabel": "Единая нижняя панель терминала",
   "shell.resizeAria": "Изменить высоту панели терминала",

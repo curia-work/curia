@@ -934,8 +934,37 @@ func (p *RealUsageProvider) SessionMetrics(home, engine, sessionID, model, trans
 	return &m
 }
 
+func (p *RealUsageProvider) InvalidateTodayCache() {
+	if p != nil && p.collector != nil {
+		p.collector.ClearTodaySummaryCache()
+	}
+}
+
 func (p *RealUsageProvider) CostAndQuota(home string, cfg map[string]any, reg *registry.Registry) map[string]any {
 	sources := make([]usage.SessionSource, 0)
+
+	secAgent := ""
+	secModel := ""
+	if cfg != nil {
+		if v, ok := cfg["secretary_agent"].(string); ok {
+			secAgent = strings.TrimSpace(v)
+		}
+		if v, ok := cfg["agy_secretary_model"].(string); ok && strings.TrimSpace(v) != "" {
+			secModel = strings.TrimSpace(v)
+		} else if v, ok := cfg["secretary_model"].(string); ok && strings.TrimSpace(v) != "" {
+			secModel = strings.TrimSpace(v)
+		}
+	}
+	if secAgent == "" && home != "" {
+		secAgent = strings.TrimSpace(config.Load(home).SecretaryAgent)
+	}
+	for _, secSrc := range usage.SecretarySessionSources(home, secAgent) {
+		if secSrc.Model == "" && secModel != "" {
+			secSrc.Model = secModel
+		}
+		sources = append(sources, secSrc)
+	}
+
 	if reg != nil {
 		names := make([]string, 0, len(reg.Workers))
 		for n := range reg.Workers {
@@ -972,6 +1001,7 @@ func (p *RealUsageProvider) CostAndQuota(home string, cfg map[string]any, reg *r
 		AgyDir:         agyDir,
 		ClaudeDirs:     claudeDirs,
 		CodexDirs:      codexDirs,
+		CustomPrices:   usage.CustomPricesFromRaw(cfg),
 	})
 
 	todayUSD := 0.0
@@ -1003,14 +1033,6 @@ func (p *RealUsageProvider) CostAndQuota(home string, cfg map[string]any, reg *r
 	}
 
 	now := time.Now()
-	secModel := ""
-	if cfg != nil {
-		if v, ok := cfg["agy_secretary_model"].(string); ok && strings.TrimSpace(v) != "" {
-			secModel = strings.TrimSpace(v)
-		} else if v, ok := cfg["secretary_model"].(string); ok && strings.TrimSpace(v) != "" {
-			secModel = strings.TrimSpace(v)
-		}
-	}
 	if pq := usage.ReadAgyQuota(home, secModel, now, 15*time.Minute); pq != nil {
 		out["buckets"] = pq.Buckets
 		out["quota"] = pq
@@ -1262,20 +1284,75 @@ func (p *RealPluginProvider) SessionCommands(session, engine string, voiceActive
 		{"command": "/compact", "usage": "/compact", "description": "Compact context", "category": "context", "supports_args": false},
 		{"command": "/clear", "usage": "/clear", "description": "Clear conversation", "category": "context", "supports_args": false},
 	}
+	switch engKey {
+	case "agy":
+		commands = append(commands,
+			map[string]any{"command": "/context", "usage": "/context", "description": "Inspect context window usage", "category": "context", "supports_args": false},
+			map[string]any{"command": "/usage", "usage": "/usage", "description": "View model quota usage", "category": "info", "supports_args": false},
+			map[string]any{"command": "/statusline", "usage": "/statusline", "description": "Configure CLI status line", "category": "config", "supports_args": false},
+			map[string]any{"command": "/tasks", "usage": "/tasks", "description": "Show background tasks", "category": "info", "supports_args": false},
+			map[string]any{"command": "/effort", "usage": "/effort <level>", "description": "Set reasoning effort", "category": "model", "supports_args": true},
+			map[string]any{"command": "/diff", "usage": "/diff", "description": "Inspect workspace diff", "category": "workflow", "supports_args": false},
+			map[string]any{"command": "/plan", "usage": "/plan", "description": "Enter planning mode", "category": "mode", "supports_args": true},
+			map[string]any{"command": "/settings", "usage": "/settings", "description": "Open CLI settings", "category": "config", "supports_args": false},
+			map[string]any{"command": "/permissions", "usage": "/permissions", "description": "Manage tool permissions", "category": "config", "supports_args": false},
+			map[string]any{"command": "/agents", "usage": "/agents", "description": "List available agents", "category": "info", "supports_args": false},
+			map[string]any{"command": "/skills", "usage": "/skills", "description": "List available skills", "category": "info", "supports_args": false},
+			map[string]any{"command": "/hooks", "usage": "/hooks", "description": "Manage hook configurations", "category": "config", "supports_args": false},
+			map[string]any{"command": "/credits", "usage": "/credits", "description": "Show remaining credits", "category": "info", "supports_args": false},
+			map[string]any{"command": "/help", "usage": "/help", "description": "Show available CLI commands", "category": "info", "supports_args": false},
+		)
+	case "claude":
+		commands = append(commands,
+			map[string]any{"command": "/context", "usage": "/context", "description": "Inspect context window usage", "category": "context", "supports_args": false},
+			map[string]any{"command": "/status", "usage": "/status", "description": "Show session status", "category": "info", "supports_args": false},
+			map[string]any{"command": "/cost", "usage": "/cost", "description": "Show token usage and cost", "category": "info", "supports_args": false},
+			map[string]any{"command": "/plan", "usage": "/plan", "description": "Toggle planning mode", "category": "mode", "supports_args": true},
+			map[string]any{"command": "/review", "usage": "/review", "description": "Review current changes", "category": "workflow", "supports_args": true},
+			map[string]any{"command": "/memory", "usage": "/memory", "description": "Inspect or edit memory files", "category": "config", "supports_args": false},
+			map[string]any{"command": "/mcp", "usage": "/mcp", "description": "Show MCP server status", "category": "info", "supports_args": false},
+			map[string]any{"command": "/settings", "usage": "/settings", "description": "Open CLI settings", "category": "config", "supports_args": false},
+			map[string]any{"command": "/help", "usage": "/help", "description": "Show available CLI commands", "category": "info", "supports_args": false},
+		)
+	case "codex":
+		commands = append(commands,
+			map[string]any{"command": "/status", "usage": "/status", "description": "Show session status and limits", "category": "info", "supports_args": false},
+			map[string]any{"command": "/diff", "usage": "/diff", "description": "Show git diff summary", "category": "workflow", "supports_args": false},
+			map[string]any{"command": "/review", "usage": "/review", "description": "Review workspace changes", "category": "workflow", "supports_args": true},
+			map[string]any{"command": "/plan", "usage": "/plan", "description": "Switch into planning mode", "category": "mode", "supports_args": true},
+			map[string]any{"command": "/permissions", "usage": "/permissions", "description": "Inspect or change approval policy", "category": "config", "supports_args": false},
+			map[string]any{"command": "/help", "usage": "/help", "description": "Show available CLI commands", "category": "info", "supports_args": false},
+		)
+	default:
+		commands = append(commands,
+			map[string]any{"command": "/status", "usage": "/status", "description": "Show session status", "category": "info", "supports_args": false},
+			map[string]any{"command": "/plan", "usage": "/plan", "description": "Enter planning mode", "category": "mode", "supports_args": true},
+			map[string]any{"command": "/review", "usage": "/review", "description": "Review current changes", "category": "workflow", "supports_args": true},
+			map[string]any{"command": "/help", "usage": "/help", "description": "Show available CLI commands", "category": "info", "supports_args": false},
+		)
+	}
 	if voiceSupported {
+		voiceUsage := "/voice"
+		voiceDesc := "Toggle native voice dictation"
+		voiceSupportsArgs := false
+		if engKey == "agy" {
+			voiceUsage = "/voice [dictate|live]"
+			voiceDesc = "Start native voice input"
+			voiceSupportsArgs = true
+		}
 		commands = append(commands, map[string]any{
 			"command":       "/voice",
-			"usage":         "/voice [start|stop|toggle]",
-			"description":   "Toggle voice dictation mode",
+			"usage":         voiceUsage,
+			"description":   voiceDesc,
 			"category":      "voice",
-			"supports_args": true,
+			"supports_args": voiceSupportsArgs,
 		})
 	}
 	if b, ok := plugins.LookupBuiltinAgent(engKey); ok {
 		if b.ResumeCmd != "" {
 			commands = append(commands, map[string]any{
 				"command":       "/resume",
-				"usage":         b.ResumeCmd,
+				"usage":         "/resume [id]",
 				"description":   "Resume session",
 				"category":      "session",
 				"supports_args": true,

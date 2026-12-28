@@ -3,9 +3,11 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,9 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curia-work/curia/internal/plugins"
 	"github.com/curia-work/curia/internal/ptyhost"
+	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/transcript"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/internal/usage"
+	_ "modernc.org/sqlite"
 )
 
 func TestRealUsageProviderCostAndQuota_PopulatesFlatAndBuckets(t *testing.T) {
@@ -618,5 +624,330 @@ func TestDaemonTranscriptWatch_PrunesInactiveAndNotifiesOnNonEmptyRollover(t *te
 	}
 	if curPath != normalizeWatchPath(path2) {
 		t.Fatalf("expected secretary watched path=%q, got %q", normalizeWatchPath(path2), curPath)
+	}
+}
+
+func testEncodeVarint(v uint64) []byte {
+	var out []byte
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v != 0 {
+			out = append(out, b|0x80)
+		} else {
+			out = append(out, b)
+			break
+		}
+	}
+	return out
+}
+
+func testPBVarint(fieldNum, val uint64) []byte {
+	return append(testEncodeVarint((fieldNum<<3)|0), testEncodeVarint(val)...)
+}
+
+func testPBBytes(fieldNum uint64, payload []byte) []byte {
+	out := testEncodeVarint((fieldNum << 3) | 2)
+	out = append(out, testEncodeVarint(uint64(len(payload)))...)
+	return append(out, payload...)
+}
+
+func TestCostAndQuotaAndStateMetrics_ActiveAgySecretaryWALCrossDay(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "curia")
+	agyDir := filepath.Join(root, "agy")
+	if err := os.MkdirAll(filepath.Join(agyDir, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGY_DATA_DIR", agyDir)
+
+	sid := "sec-wal-crossday-001"
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"secretary_agent":"agy","agy_secretary_model":"gemini-4-neon-high"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(fmt.Sprintf(`{"session_id":%q,"status":"IDLE"}`, sid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	yesterday := todayStart.Add(-6 * time.Hour)
+	todayTurn1 := todayStart.Add(10 * time.Minute)
+	if todayTurn1.After(now) {
+		todayTurn1 = todayStart.Add(1 * time.Second)
+	}
+
+	dbPath := filepath.Join(agyDir, "conversations", sid+".db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, _ = db.Exec("PRAGMA journal_mode=WAL")
+	_, _ = db.Exec("PRAGMA wal_autocheckpoint=0")
+	_, _ = db.Exec("CREATE TABLE gen_metadata (data BLOB)")
+	_, _ = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")
+	genMeta := testPBBytes(1, append(testPBBytes(4, testPBVarint(1, 1)), testPBBytes(19, []byte("gemini-4-neon-high"))...))
+	_, _ = db.Exec("INSERT INTO gen_metadata (data) VALUES (?)", genMeta)
+
+	insertStep := func(idx int, ts time.Time, inp, outTok, cr uint64, respID string) {
+		tsBlob := testPBVarint(1, uint64(ts.Unix()))
+		usageBlob := append(testPBVarint(1, 1), testPBVarint(2, inp)...)
+		usageBlob = append(usageBlob, testPBVarint(3, outTok)...)
+		usageBlob = append(usageBlob, testPBVarint(5, cr)...)
+		usageBlob = append(usageBlob, testPBBytes(7, []byte(respID))...)
+		stepMeta := append(testPBBytes(1, tsBlob), testPBBytes(9, usageBlob)...)
+		if _, err := db.Exec("INSERT INTO steps (idx, metadata) VALUES (?, ?)", idx, stepMeta); err != nil {
+			t.Fatalf("insert step %d: %v", idx, err)
+		}
+	}
+
+	// Step 0 happened yesterday and was checkpointed into main .db; backdate .db mtime to yesterday.
+	insertStep(0, yesterday, 50_000, 5_000, 500_000, "resp-yesterday")
+	_, _ = db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := os.Chtimes(dbPath, yesterday, yesterday); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1 happened today and remains in -wal (uncheckpointed, live writer still open).
+	insertStep(1, todayTurn1, 20_000, 4_000, 180_000, "resp-today-1")
+	// Keep main .db mtime backdated to yesterday while -wal has today's mtime.
+	if err := os.Chtimes(dbPath, yesterday, yesterday); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify RealUsageProvider.CostAndQuota matches CollectUsageByOwner (`curia cost --today`)
+	p := NewRealUsageProvider()
+	cost1 := p.CostAndQuota(home, map[string]any{
+		"secretary_agent":     "agy",
+		"agy_secretary_model": "gemini-4-neon-high",
+	}, nil)
+
+	// Today-only tokens: 20k input + 180k cache_read + 4k output = 204k, hit = 90.0%
+	// USD: 20k*3 + 180k*0.15 + 4k*15 = 0.06 + 0.027 + 0.06 = 0.147
+	if gotTok, _ := cost1["tokens_today"].(int64); gotTok != 204_000 {
+		t.Fatalf("expected tokens_today=204000 (excluding yesterday), got %#v (cost=%#v)", cost1["tokens_today"], cost1)
+	}
+	if gotUSD, _ := cost1["today_usd"].(float64); math.Abs(gotUSD-0.147) > 1e-6 {
+		t.Fatalf("expected today_usd=0.147, got %#v", cost1["today_usd"])
+	}
+	if gotHit, ok := cost1["cache_hit_rate"].(*float64); !ok || gotHit == nil || math.Abs(*gotHit-90.0) > 1e-6 {
+		t.Fatalf("expected cache_hit_rate=90.0, got %#v", cost1["cache_hit_rate"])
+	}
+
+	// Compare parity with usage.CollectUsageByOwner (`curia cost --today` code path).
+	col := usage.NewCollector()
+	ownerSessions := usage.ManagedOwnerSessions(home, "secretary", "agy")
+	byOwner := col.CollectUsageByOwner(usage.OwnerUsageOptions{
+		Home:     home,
+		Sessions: ownerSessions,
+		Since:    &todayStart,
+		AgyDir:   agyDir,
+	})
+	ownerUSD := usage.TotalSpendUSD(byOwner, nil)
+	if math.Abs(ownerUSD-0.147) > 1e-6 {
+		t.Fatalf("expected CollectUsageByOwner spend=0.147, got %v", ownerUSD)
+	}
+
+	// 2. Insert a second turn today into WAL, invalidate cache, and confirm real-time increment.
+	insertStep(2, todayTurn1.Add(time.Second), 10_000, 1_000, 90_000, "resp-today-2")
+	p.InvalidateTodayCache()
+	cost2 := p.CostAndQuota(home, map[string]any{
+		"secretary_agent":     "agy",
+		"agy_secretary_model": "gemini-4-neon-high",
+	}, nil)
+	if gotTok, _ := cost2["tokens_today"].(int64); gotTok != 305_000 {
+		t.Fatalf("expected updated tokens_today=305000, got %#v", cost2["tokens_today"])
+	}
+	if gotUSD, _ := cost2["today_usd"].(float64); math.Abs(gotUSD-0.2055) > 1e-6 {
+		t.Fatalf("expected updated today_usd=0.2055, got %#v", cost2["today_usd"])
+	}
+
+	// 3. Verify GET /api/state returns BOTH nested metrics and flattened top-level ctx/cache fields
+	// on sessions[0] AND accurate cost.today_usd.
+	d := startTestDaemon(t, Options{Home: home})
+	state := d.StateSnapshot(false)
+	sessions, ok := state["sessions"].([]map[string]any)
+	if !ok || len(sessions) == 0 {
+		t.Fatalf("expected secretary in StateSnapshot sessions, got %#v", state["sessions"])
+	}
+	sec := sessions[0]
+	if sec["metrics"] == nil {
+		t.Fatalf("expected nested metrics on secretary session, got %#v", sec)
+	}
+	if _, ok := sec["context_pct"].(float64); !ok {
+		t.Fatalf("expected flattened context_pct on secretary session, got %#v", sec)
+	}
+	if _, ok := sec["cache_hit_rate"].(float64); !ok {
+		t.Fatalf("expected flattened cache_hit_rate on secretary session, got %#v", sec)
+	}
+	if _, ok := sec["context_tokens"].(int64); !ok {
+		t.Fatalf("expected flattened context_tokens on secretary session, got %#v", sec)
+	}
+	if _, ok := sec["context_window"].(int64); !ok {
+		t.Fatalf("expected flattened context_window on secretary session, got %#v", sec)
+	}
+	stateCost, _ := state["cost"].(map[string]any)
+	if gotUSD, _ := stateCost["today_usd"].(float64); math.Abs(gotUSD-0.2055) > 1e-6 {
+		t.Fatalf("expected StateSnapshot cost.today_usd=0.2055, got %#v", stateCost)
+	}
+}
+
+func TestRealPluginProviderSessionCommands_AgyIncludesContextAndUsage(t *testing.T) {
+	home := t.TempDir()
+	prov := NewRealPluginProvider(home, plugins.HostHandlers{})
+
+	agyResp := prov.SessionCommands("secretary", "agy", false, "default")
+	rawCmds, ok := agyResp["commands"].([]map[string]any)
+	if !ok {
+		t.Fatalf("expected commands slice, got %#v", agyResp["commands"])
+	}
+	byName := make(map[string]map[string]any, len(rawCmds))
+	for _, c := range rawCmds {
+		if name, _ := c["command"].(string); name != "" {
+			byName[name] = c
+		}
+	}
+	wantAgy := []string{
+		"/model", "/compact", "/clear", "/context", "/usage", "/statusline",
+		"/tasks", "/effort", "/diff", "/plan", "/settings", "/permissions",
+		"/agents", "/skills", "/hooks", "/credits", "/help", "/voice", "/resume",
+	}
+	for _, want := range wantAgy {
+		if _, ok := byName[want]; !ok {
+			t.Fatalf("expected agy SessionCommands to include %q, got %+v", want, byName)
+		}
+	}
+	for _, forbidden := range []string{"/cost", "/review", "/status", "/voice dictate", "/voice live", "/voice stop", "/voice mute"} {
+		if _, ok := byName[forbidden]; ok {
+			t.Fatalf("expected agy SessionCommands to exclude %q, got %+v", forbidden, byName[forbidden])
+		}
+	}
+	if len(byName) != len(wantAgy) {
+		t.Fatalf("expected exactly %d agy commands, got %d (%+v)", len(wantAgy), len(byName), byName)
+	}
+	if gotVoiceUsage, _ := byName["/voice"]["usage"].(string); gotVoiceUsage != "/voice [dictate|live]" {
+		t.Fatalf("expected agy /voice usage=/voice [dictate|live], got %q", gotVoiceUsage)
+	}
+	if gotResumeUsage, _ := byName["/resume"]["usage"].(string); gotResumeUsage != "/resume [id]" {
+		t.Fatalf("expected agy /resume usage=/resume [id], got %q", gotResumeUsage)
+	}
+
+	claudeResp := prov.SessionCommands("w1", "claude", false, "default")
+	claudeCmds, _ := claudeResp["commands"].([]map[string]any)
+	hasClaudeContext := false
+	for _, c := range claudeCmds {
+		if c["command"] == "/context" {
+			hasClaudeContext = true
+			break
+		}
+	}
+	if !hasClaudeContext {
+		t.Fatalf("expected claude SessionCommands to include /context")
+	}
+}
+
+type countingUsageProvider struct {
+	costCalls       atomic.Int32
+	invalidateCalls atomic.Int32
+	turnSeq         atomic.Int32
+}
+
+func (c *countingUsageProvider) InvalidateTodayCache() {
+	c.invalidateCalls.Add(1)
+}
+
+func (c *countingUsageProvider) CostAndQuota(_ string, _ map[string]any, _ *registry.Registry) map[string]any {
+	c.costCalls.Add(1)
+	seq := c.turnSeq.Load()
+	return map[string]any{
+		"today_usd":    float64(seq),
+		"tokens_today": int64(seq) * 1000,
+	}
+}
+
+func TestBroadcastTurnsUpdated_CoalescesSnapshotsAndTodayCacheInvalidation(t *testing.T) {
+	home := t.TempDir()
+	usageProv := &countingUsageProvider{}
+	throttle := 120 * time.Millisecond
+	d := startTestDaemon(t, Options{
+		Home:          home,
+		StateThrottle: throttle,
+		Providers: EngineProviders{
+			Usage: usageProv,
+		},
+	})
+
+	sub, _, _, unsub := d.Events.Subscribe(nil, nil)
+	defer unsub()
+
+	if !d.Events.CanBroadcastState(false) {
+		t.Fatalf("expected initial CanBroadcastState(false)=true")
+	}
+	if delay := d.Events.NextStateBroadcastDelay(false); delay != 0 {
+		t.Fatalf("expected initial NextStateBroadcastDelay(false)=0, got %v", delay)
+	}
+
+	// Simulate 10 rapid streaming transcript updates well inside the throttle window.
+	for i := int32(1); i <= 10; i++ {
+		usageProv.turnSeq.Store(i)
+		d.broadcastTurnsUpdated(map[string]string{"secretary": "/tmp/secretary.jsonl"}, "fswatch")
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Inside the throttle window, only the leading broadcast should have run StateSnapshot / InvalidateTodayCache.
+	if got := usageProv.costCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 leading CostAndQuota call during burst, got %d", got)
+	}
+	if got := usageProv.invalidateCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 leading InvalidateTodayCache call during burst, got %d", got)
+	}
+	if d.Events.CanBroadcastState(false) {
+		t.Fatalf("expected CanBroadcastState(false)=false inside throttle window")
+	}
+	if delay := d.Events.NextStateBroadcastDelay(false); delay <= 0 {
+		t.Fatalf("expected NextStateBroadcastDelay(false)>0 inside throttle window, got %v", delay)
+	}
+	if !d.Events.CanBroadcastState(true) || d.Events.NextStateBroadcastDelay(true) != 0 {
+		t.Fatalf("expected urgent broadcast check to bypass throttle")
+	}
+
+	// Wait for the trailing state.updated snapshot to deliver the final turnSeq=10 cost.
+	deadline := time.After(2 * time.Second)
+	var stateEvents []float64
+	gotFinal := false
+	for !gotFinal {
+		select {
+		case ev := <-sub.sendCh:
+			if ev.Type != "state.updated" {
+				continue
+			}
+			st, _ := ev.Payload["state"].(map[string]any)
+			cost, _ := st["cost"].(map[string]any)
+			usd, _ := cost["today_usd"].(float64)
+			stateEvents = append(stateEvents, usd)
+			if usd == 10.0 {
+				gotFinal = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for trailing state.updated with today_usd=10, received=%v costCalls=%d invalCalls=%d",
+				stateEvents, usageProv.costCalls.Load(), usageProv.invalidateCalls.Load())
+		}
+	}
+
+	// Confirm no extra snapshots fire after the trailing broadcast settles.
+	time.Sleep(throttle + 40*time.Millisecond)
+	if got := usageProv.costCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 CostAndQuota calls (1 leading + 1 trailing), got %d", got)
+	}
+	if got := usageProv.invalidateCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 InvalidateTodayCache calls (1 leading + 1 trailing), got %d", got)
+	}
+	if len(stateEvents) != 2 || stateEvents[0] != 1.0 || stateEvents[1] != 10.0 {
+		t.Fatalf("expected [1, 10] state.updated costs, got %v", stateEvents)
 	}
 }

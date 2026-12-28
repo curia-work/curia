@@ -3,9 +3,14 @@ import path from 'node:path';
 import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
+import { normalizeDaemonState } from '../src/api/client';
 import { useI18nStore } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
-import { useWorkbenchStore } from '../src/store/workbenchStore';
+import {
+  reconcileDaemonState,
+  sessionCacheKey,
+  useWorkbenchStore,
+} from '../src/store/workbenchStore';
 import {
   computeQuotaRemainingPct,
   formatExactPct,
@@ -448,5 +453,193 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(insp.textContent).not.toContain('NaN');
     expect(insp.textContent).not.toContain('·');
     expect(screen.queryByTestId('inspector-today-cache-pct')).not.toBeInTheDocument();
+  });
+
+  it('flattens nested daemon session.metrics in normalizeDaemonState and merges newer turnsResp.live_metrics in topbar', async () => {
+    const normalized = normalizeDaemonState(
+      {
+        server: {
+          server_id: 'local',
+          hostname: 'devbox',
+          platform: 'linux',
+          version: 'v1',
+          home: '/home/dev/.curia',
+        },
+        sessions: [
+          {
+            name: 'secretary',
+            role: 'secretary',
+            engine: 'agy',
+            model: 'gemini-4-neon-high',
+            status: 'idle',
+            dir: '/repo',
+            metrics: {
+              context_pct: 35.3,
+              context_tokens: 353_175,
+              context_window: 1_000_000,
+              cache_hit_rate: 97.6,
+              tokens_total: 37_988_001,
+              token_breakdown: {
+                input_tokens: 800_000,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 36_900_000,
+                output_tokens: 288_001,
+              },
+            },
+          },
+        ],
+        decisions: [],
+        todos: [],
+        reminders: [],
+        updated_at: '2026-12-28T05:00:00Z',
+      },
+      'local',
+    );
+
+    expect(normalized.sessions[0].context_pct).toBe(35.3);
+    expect(normalized.sessions[0].context_tokens).toBe(353_175);
+    expect(normalized.sessions[0].context_window).toBe(1_000_000);
+    expect(normalized.sessions[0].cache_hit_rate).toBe(97.6);
+    expect(normalized.sessions[0].tokens_total).toBe(37_988_001);
+    expect(normalized.sessions[0].token_breakdown?.cache_read_tokens).toBe(36_900_000);
+
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    useWorkbenchStore.setState({
+      mode: 'live',
+      serverOrder: ['local'],
+      activeServerId: 'local',
+      selectedServerId: 'local',
+      activeSessionName: 'secretary',
+      navStack: [{ serverId: 'local', sessionName: 'secretary' }],
+      servers: {
+        local: {
+          profile: {
+            id: 'local',
+            name: 'Local Daemon',
+            kind: 'local',
+            url: 'http://127.0.0.1:17830',
+            color: '#22c55e',
+          },
+          connectionStatus: 'connected',
+          state: normalized,
+        },
+      },
+      turnsCache: {},
+    });
+
+    const topCtx = await screen.findByTestId('topbar-ctx-badge');
+    expect(topCtx).toHaveTextContent('ctx 35%');
+    expect(topCtx.getAttribute('title')).toContain('353K / 1M (35.3%)');
+    const topCache = screen.getByTestId('topbar-cache-badge');
+    expect(topCache).toHaveTextContent('命中率 98%');
+    expect(topCache.getAttribute('title')).toContain('97.6%');
+
+    // When turnsResp.live_metrics is fresher (higher tokens_total), topbar updates immediately
+    const cacheKey = sessionCacheKey('local', 'secretary');
+    useWorkbenchStore.setState({
+      turnsCache: {
+        [cacheKey]: {
+          session: 'secretary',
+          engine: 'agy',
+          turns: [],
+          tui_state: { status: 'idle' },
+          live_metrics: {
+            context_pct: 41.2,
+            context_tokens: 412_000,
+            context_window: 1_000_000,
+            cache_hit_rate: 98.4,
+            tokens_total: 39_500_000,
+            token_breakdown: {
+              input_tokens: 820_000,
+              cache_creation_tokens: 0,
+              cache_read_tokens: 38_380_000,
+              output_tokens: 300_000,
+            },
+          },
+        },
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-ctx-badge')).toHaveTextContent('ctx 41%');
+    });
+    expect(screen.getByTestId('topbar-ctx-badge').getAttribute('title')).toContain(
+      '412K / 1M (41.2%)',
+    );
+    expect(screen.getByTestId('topbar-cache-badge')).toHaveTextContent('命中率 98%');
+    expect(screen.getByTestId('topbar-cache-badge').getAttribute('title')).toContain('98.4%');
+  });
+
+  it('preserves prev === next reference identity in reconcileDaemonState when sessions need no metric flattening', () => {
+    const flatSession = {
+      name: 'secretary',
+      role: 'secretary' as const,
+      engine: 'agy',
+      model: 'gemini-4-neon-high',
+      status: 'idle' as const,
+      dir: '/repo',
+      context_pct: 35.3,
+      context_tokens: 353_000,
+      context_window: 1_000_000,
+      cache_hit_rate: 97.6,
+      tokens_total: 38_000_000,
+      metrics: {
+        context_pct: 35.3,
+        context_tokens: 353_000,
+        context_window: 1_000_000,
+        cache_hit_rate: 97.6,
+        tokens_total: 38_000_000,
+      },
+    };
+    const alreadyFlatState = {
+      server: {
+        server_id: 'local',
+        hostname: 'devbox',
+        platform: 'linux',
+        version: 'v1',
+        home: '/home/dev',
+      },
+      sessions: [flatSession],
+      decisions: [],
+      todos: [],
+      reminders: [],
+      updated_at: '2026-12-28T06:00:00Z',
+    };
+
+    // No element needed flattening -> exact state & sessions references preserved
+    const first = reconcileDaemonState(undefined, alreadyFlatState);
+    expect(first).toBe(alreadyFlatState);
+    expect(first.sessions).toBe(alreadyFlatState.sessions);
+
+    // Same reference passed as prev and next -> prev === next short-circuit returns exact prev
+    const same = reconcileDaemonState(alreadyFlatState, alreadyFlatState);
+    expect(same).toBe(alreadyFlatState);
+
+    // When one session has unflattened nested metrics, only that session is cloned while flat sibling keeps its reference
+    const unflattenedWorker = {
+      name: 'worker-1',
+      role: 'worker' as const,
+      engine: 'agy',
+      status: 'running' as const,
+      dir: '/repo',
+      metrics: {
+        context_pct: 42.5,
+        context_tokens: 425_000,
+        context_window: 1_000_000,
+        cache_hit_rate: 88.2,
+      },
+    };
+    const mixedState = {
+      ...alreadyFlatState,
+      sessions: [flatSession, unflattenedWorker],
+    };
+    const reconciledMixed = reconcileDaemonState(undefined, mixedState);
+    expect(reconciledMixed).not.toBe(mixedState);
+    expect(reconciledMixed.sessions[0]).toBe(flatSession);
+    expect(reconciledMixed.sessions[1]).not.toBe(unflattenedWorker);
+    expect(reconciledMixed.sessions[1].context_pct).toBe(42.5);
+    expect(reconciledMixed.sessions[1].cache_hit_rate).toBe(88.2);
   });
 });

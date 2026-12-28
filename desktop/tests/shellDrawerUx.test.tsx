@@ -17,6 +17,7 @@ interface MockTerminalRecord {
   disposed: boolean;
   focusCalls: number;
   writes: Array<string | Uint8Array>;
+  resizes: Array<{ cols: number; rows: number }>;
   customKeyHandler: ((ev: KeyboardEvent) => boolean) | null;
   selection: string;
   options: Record<string, unknown>;
@@ -29,13 +30,16 @@ vi.mock('@xterm/xterm', () => ({
   Terminal: class MockTerminal {
     cols = 120;
     rows = 24;
+    buffer = { active: { cursorY: 34 } };
     record: MockTerminalRecord;
+    private resizeListeners: Array<(sz: { cols: number; rows: number }) => void> = [];
     constructor(options: Record<string, unknown> = {}) {
       this.record = {
         id: terminalRecords.length + 1,
         disposed: false,
         focusCalls: 0,
         writes: [],
+        resizes: [],
         customKeyHandler: null,
         selection: '',
         options,
@@ -44,8 +48,17 @@ vi.mock('@xterm/xterm', () => ({
     }
     loadAddon() {}
     open() {}
-    write(chunk: string | Uint8Array) {
+    resize(cols: number, rows: number) {
+      this.cols = cols;
+      this.rows = rows;
+      this.record.resizes.push({ cols, rows });
+      for (const l of this.resizeListeners) {
+        l({ cols, rows });
+      }
+    }
+    write(chunk: string | Uint8Array, cb?: () => void) {
       this.record.writes.push(chunk);
+      cb?.();
     }
     focus() {
       this.record.focusCalls += 1;
@@ -59,7 +72,8 @@ vi.mock('@xterm/xterm', () => ({
     onData() {
       return { dispose() {} };
     }
-    onResize() {
+    onResize(cb: (sz: { cols: number; rows: number }) => void) {
+      this.resizeListeners.push(cb);
       return { dispose() {} };
     }
     dispose() {
@@ -72,6 +86,9 @@ vi.mock('@xterm/addon-fit', () => ({
   FitAddon: class MockFitAddon {
     fit() {
       fitCalls.push(Date.now());
+    }
+    proposeDimensions() {
+      return { cols: 95, rows: 12 };
     }
   },
 }));
@@ -556,10 +573,179 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
     expect(css).toContain('background-color: #0a0c10 !important;');
   });
 
+  it('locks xterm to external tmux pane dimensions without fit distortion, shows size badge, and prevents Ctrl+` backtick leakage on keydown/keypress', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const client = getDaemonClient(serverId)!;
+    const sentResizes: Array<{ cols: number; rows: number }> = [];
+    let emitPaneSize: ((info: { cols: number; rows: number; resizedByDrawer: boolean }) => void) | null = null;
+    let emitOutput: ((chunk: string) => void) | null = null;
+
+    vi.spyOn(client, 'openPtyStream').mockImplementation(() => ({
+      sendInput() {},
+      sendResize(cols, rows) {
+        sentResizes.push({ cols, rows });
+      },
+      close() {},
+      onOutput(l) {
+        emitOutput = l;
+        return () => {};
+      },
+      onClose() {
+        return () => {};
+      },
+      onOpen(l) {
+        setTimeout(() => l(), 0);
+        return () => {};
+      },
+      onPaneSize(l) {
+        emitPaneSize = l;
+        return () => {};
+      },
+    }));
+
+    act(() => {
+      useWorkbenchStore.getState().setShellDrawerOpen(true);
+    });
+
+    await waitFor(() => {
+      expect(terminalRecords.length).toBe(1);
+      expect(emitPaneSize).not.toBeNull();
+    });
+
+    // External interactive client owns 142x37 pane -> xterm must lock to 142x37 and NOT bounce sendResize(142, 37)
+    act(() => {
+      emitPaneSize?.({ cols: 142, rows: 37, resizedByDrawer: false });
+      emitOutput?.('agy prompt line');
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pty-pane-size-badge')).toHaveTextContent('142×37');
+    });
+    expect(terminalRecords[0].resizes).toContainEqual({ cols: 142, rows: 37 });
+    expect(sentResizes.some((r) => r.cols === 142 && r.rows === 37)).toBe(false);
+    const mountEl = document.querySelector('.terminal-mount') as HTMLElement;
+    expect(mountEl).toHaveAttribute('data-pane-locked', 'true');
+    expect(mountEl.className).toContain('pane-locked');
+
+    // Ctrl+` must call preventDefault() on BOTH keydown and keypress to stop WebKit2GTK leaking '`'
+    const kd = new KeyboardEvent('keydown', {
+      key: '`',
+      code: 'Backquote',
+      ctrlKey: true,
+      cancelable: true,
+    });
+    expect(terminalRecords[0].customKeyHandler?.(kd)).toBe(false);
+    expect(kd.defaultPrevented).toBe(true);
+
+    const kp = new KeyboardEvent('keypress', {
+      key: '`',
+      code: 'Backquote',
+      ctrlKey: true,
+      cancelable: true,
+    });
+    expect(terminalRecords[0].customKeyHandler?.(kp)).toBe(false);
+    expect(kp.defaultPrevented).toBe(true);
+
+    // When external client detaches and backend grants drawer sizing, unlock and hide badge
+    const fitsBeforeUnlock = fitCalls.length;
+    act(() => {
+      emitPaneSize?.({ cols: 95, rows: 12, resizedByDrawer: true });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('pty-pane-size-badge')).not.toBeInTheDocument();
+    });
+    expect(mountEl).toHaveAttribute('data-pane-locked', 'false');
+    await waitFor(() => {
+      expect(fitCalls.length).toBeGreaterThan(fitsBeforeUnlock);
+    });
+  });
+
+  it('preserves user scrollTop in locked external pane across drawer resize and unchanged pane_size echoes, only auto-scrolling on initial lock or real dimension change', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const client = getDaemonClient(serverId)!;
+    let emitPaneSize: ((info: { cols: number; rows: number; resizedByDrawer: boolean }) => void) | null = null;
+    let emitOutput: ((chunk: string) => void) | null = null;
+
+    vi.spyOn(client, 'openPtyStream').mockImplementation(() => ({
+      sendInput() {},
+      sendResize() {},
+      close() {},
+      onOutput(l) {
+        emitOutput = l;
+        return () => {};
+      },
+      onClose() {
+        return () => {};
+      },
+      onOpen(l) {
+        setTimeout(() => l(), 0);
+        return () => {};
+      },
+      onPaneSize(l) {
+        emitPaneSize = l;
+        return () => {};
+      },
+    }));
+
+    act(() => {
+      useWorkbenchStore.getState().setShellDrawerOpen(true);
+    });
+
+    await waitFor(() => {
+      expect(terminalRecords.length).toBe(1);
+      expect(emitPaneSize).not.toBeNull();
+    });
+
+    const mountEl = document.querySelector('.terminal-mount') as HTMLElement;
+    Object.defineProperty(mountEl, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(mountEl, 'clientHeight', { configurable: true, value: 300 });
+    mountEl.scrollTop = 0;
+
+    // 1. Initial lock entry (!wasLocked) scrolls to cursor/bottom
+    await act(async () => {
+      emitPaneSize?.({ cols: 142, rows: 37, resizedByDrawer: false });
+      emitOutput?.('initial locked content');
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBeGreaterThan(0);
+
+    // 2. User scrolls up to inspect earlier history
+    mountEl.scrollTop = 120;
+
+    // 3. Resizing drawer (triggers runFitNow via window resize & layout) must keep user scrollTop
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBe(120);
+
+    // 4. Unchanged pane_size echo + subsequent output must NOT reset scrollTop or set pendingScrollAfterWrite
+    await act(async () => {
+      emitPaneSize?.({ cols: 142, rows: 37, resizedByDrawer: false });
+      emitOutput?.('streamed line while scrolled up');
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBe(120);
+
+    // 5. Actual external pane dimension change (142x37 -> 160x45) DOES re-scroll to cursor/bottom
+    await act(async () => {
+      emitPaneSize?.({ cols: 160, rows: 45, resizedByDrawer: false });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBeGreaterThan(120);
+  });
+
   it('aligns all unified bottom terminal & shell keys and placeholders across zh-CN, en, fr, and ru', () => {
     const unifiedKeys = [
       'terminal.sessionTabLabel',
       'terminal.sessionTabTitle',
+      'terminal.externalSizeTitle',
       'shell.ariaLabel',
       'shell.resizeAria',
       'shell.resizeTitle',

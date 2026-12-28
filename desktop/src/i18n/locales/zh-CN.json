@@ -342,6 +342,7 @@
   "terminal.closeTitle": "关闭并立即断开 /ws/pty 连接 (Cmd/Ctrl+J)",
   "terminal.sessionTabLabel": "当前会话 · {session}",
   "terminal.sessionTabTitle": "当前会话终端 (/ws/pty/{session}) — 固定标签页，随左侧会话切换自动跟随",
+  "terminal.externalSizeTitle": "跟随外部终端尺寸（{cols}×{rows}），可滚动查看或最大化抽屉一屏看全",
 
   "shell.ariaLabel": "统一底部终端面板",
   "shell.resizeAria": "拖拽调整终端面板高度",

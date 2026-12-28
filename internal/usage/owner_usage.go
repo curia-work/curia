@@ -123,6 +123,55 @@ func SessionCountable(engine string) bool {
 	}
 }
 
+// SecretarySessionSources collects active secretary session sources from
+// agy-secretary-state.json, secretary-agy.json, and secretary.session under home.
+func SecretarySessionSources(home, secretaryAgent string) []SessionSource {
+	if strings.TrimSpace(home) == "" {
+		return nil
+	}
+	eng := strings.ToLower(strings.TrimSpace(secretaryAgent))
+	seen := make(map[string]bool)
+	out := make([]SessionSource, 0, 2)
+
+	add := func(srcEng, sid string) {
+		sid = strings.TrimSpace(sid)
+		if sid == "" || !isSafeSessionID(sid) || seen[sid] {
+			return
+		}
+		if srcEng != "" && !SessionCountable(srcEng) {
+			return
+		}
+		seen[sid] = true
+		out = append(out, SessionSource{
+			Engine:    srcEng,
+			SessionID: sid,
+		})
+	}
+
+	if eng == "" || eng == "agy" {
+		for _, fname := range []string{"agy-secretary-state.json", "secretary-agy.json"} {
+			b, err := os.ReadFile(filepath.Join(home, fname))
+			if err != nil {
+				continue
+			}
+			var state map[string]any
+			if json.Unmarshal(b, &state) != nil || state == nil {
+				continue
+			}
+			if s, ok := state["session_id"].(string); ok && strings.TrimSpace(s) != "" {
+				add("agy", s)
+			}
+		}
+	}
+
+	if b, err := os.ReadFile(filepath.Join(home, "secretary.session")); err == nil {
+		if sid := strings.TrimSpace(string(b)); sid != "" {
+			add(eng, sid)
+		}
+	}
+	return out
+}
+
 // ManagedOwnerSessions collects all managed session IDs -> owners from history archives,
 // active/shelved registry.json workers, and secretary.session.
 func ManagedOwnerSessions(home, secretaryName, secretaryAgent string) []OwnerSession {
@@ -231,13 +280,17 @@ func ManagedOwnerSessionsSince(home, secretaryName, secretaryAgent string, since
 		}
 	}
 
-	// 3. Secretary session.
-	if b, err := os.ReadFile(filepath.Join(home, "secretary.session")); err == nil {
-		if sid := strings.TrimSpace(string(b)); sid != "" && SessionCountable(secretaryAgent) {
-			bySID[sid] = OwnerSession{
+	// 3. Secretary session (agy-secretary-state.json, secretary-agy.json, secretary.session).
+	for _, sec := range SecretarySessionSources(home, secretaryAgent) {
+		secEng := sec.Engine
+		if secEng == "" {
+			secEng = strings.ToLower(strings.TrimSpace(secretaryAgent))
+		}
+		if SessionCountable(secEng) {
+			bySID[sec.SessionID] = OwnerSession{
 				Owner:     secretaryName,
-				Engine:    strings.ToLower(strings.TrimSpace(secretaryAgent)),
-				SessionID: sid,
+				Engine:    secEng,
+				SessionID: sec.SessionID,
 			}
 		}
 	}
