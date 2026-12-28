@@ -2228,31 +2228,47 @@ func (d *Daemon) handleSecretaryStateChange(paths []string) {
 	if d.isStopped() || len(paths) == 0 {
 		return
 	}
-	touchedStateFile := ""
+	touchedPrimary := false
+	touchedFallback := false
 	for _, p := range paths {
-		base := filepath.Base(p)
-		if base == "agy-secretary-state.json" {
-			touchedStateFile = p
-			break
-		}
-		if base == "secretary-agy.json" {
-			touchedStateFile = p
+		switch filepath.Base(p) {
+		case "agy-secretary-state.json":
+			touchedPrimary = true
+		case "secretary-agy.json":
+			touchedFallback = true
 		}
 	}
-	if touchedStateFile == "" {
+	if !touchedPrimary && !touchedFallback {
 		return
 	}
 
-	curStatus := readJSONStatusField(touchedStateFile)
-	if curStatus == "" {
-		curStatus = d.readSecretaryStateFileStatus()
+	primaryPath := filepath.Join(d.Home, "agy-secretary-state.json")
+	fallbackPath := filepath.Join(d.Home, "secretary-agy.json")
+	_, primaryStatErr := os.Stat(primaryPath)
+	primaryExists := primaryStatErr == nil
+
+	if touchedPrimary && !primaryExists && !touchedFallback {
+		// Primary state file was removed: reset tracked status without broadcasting
+		// even if a stale fallback secretary-agy.json remains on disk.
+		d.secStatusMu.Lock()
+		d.secLastStateFileStatus = ""
+		d.secStatusMu.Unlock()
+		return
+	}
+
+	curStatus := ""
+	if primaryExists {
+		curStatus = readJSONStatusField(primaryPath)
+	} else if touchedFallback {
+		curStatus = readJSONStatusField(fallbackPath)
 	}
 
 	d.secStatusMu.Lock()
+	prevStatus := d.secLastStateFileStatus
 	d.secLastStateFileStatus = curStatus
 	d.secStatusMu.Unlock()
 
-	if curStatus != "idle" {
+	if curStatus != "idle" || prevStatus == "idle" {
 		return
 	}
 

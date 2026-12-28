@@ -76,6 +76,39 @@ func TestLiveThinkingClearedOnCompletionAndNewRound(t *testing.T) {
 		if res.LiveThinking != "" {
 			t.Fatalf("expected liveThinking cleared on new USER_INPUT, got %q", res.LiveThinking)
 		}
+
+		// 4. RUNNING empty step preserves liveThinking, while non-RUNNING empty completion step clears it.
+		step5 := `{"step_index":6,"type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-28T10:00:07Z","thinking":"Still streaming thought"}` + "\n"
+		f, err = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(step5)
+		_ = f.Close()
+
+		res, err = s.ReadTurns("agy", logPath, ReadTurnsOptions{})
+		if err != nil {
+			t.Fatalf("ReadTurns step5: %v", err)
+		}
+		if res.LiveThinking != "Still streaming thought" {
+			t.Fatalf("expected RUNNING empty step to preserve liveThinking, got %q", res.LiveThinking)
+		}
+
+		step6 := `{"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T10:00:08Z","thinking":"Final empty completion"}` + "\n"
+		f, err = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(step6)
+		_ = f.Close()
+
+		res, err = s.ReadTurns("agy", logPath, ReadTurnsOptions{})
+		if err != nil {
+			t.Fatalf("ReadTurns step6: %v", err)
+		}
+		if res.LiveThinking != "" {
+			t.Fatalf("expected non-RUNNING empty completion step to clear liveThinking, got %q", res.LiveThinking)
+		}
 	})
 
 	t.Run("claude clears on end_turn and new user message while preserving across tool_result", func(t *testing.T) {
@@ -151,8 +184,26 @@ func TestLiveThinkingClearedOnCompletionAndNewRound(t *testing.T) {
 			t.Fatalf("expected codex liveThinking, got %q", res.LiveThinking)
 		}
 
-		reply := `{"timestamp":"2026-12-28T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello!"}]}}` + "\n"
+		// Intermediate commentary assistant message MUST NOT prematurely clear liveThinking.
+		commentary := `{"timestamp":"2026-12-28T10:00:01.5Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Working on it..."}]}}` + "\n" +
+			`{"timestamp":"2026-12-28T10:00:01.8Z","type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"Still checking..."}}` + "\n"
 		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(commentary)
+		_ = f.Close()
+
+		res, err = s.ReadTurns("codex", logPath, ReadTurnsOptions{})
+		if err != nil {
+			t.Fatalf("ReadTurns codex commentary: %v", err)
+		}
+		if res.LiveThinking != "Thinking about greeting" {
+			t.Fatalf("expected codex commentary message to preserve liveThinking, got %q", res.LiveThinking)
+		}
+
+		reply := `{"timestamp":"2026-12-28T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Hello!"}]}}` + "\n"
+		f, err = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}

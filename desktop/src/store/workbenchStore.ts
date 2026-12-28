@@ -110,6 +110,7 @@ export interface PendingReplyEntry {
   sentAt: number;
   baselineAssistantTurnId: string | null;
   sawActiveTui: boolean;
+  sawRunningSession?: boolean;
 }
 
 export type PendingOutgoingStatus = 'sending' | 'queued';
@@ -1002,16 +1003,16 @@ function reconcilePendingReplyForSessionSummary(
     return map;
   }
   if (sessStatus === 'running') {
-    if (pending.sawActiveTui) return map;
+    if (pending.sawRunningSession) return map;
     return {
       ...map,
-      [key]: { ...pending, sawActiveTui: true },
+      [key]: { ...pending, sawRunningSession: true },
     };
   }
   const normCachedTui = String(cachedTuiStatus ?? '').trim().toLowerCase();
   if (
     sessStatus === 'idle' &&
-    pending.sawActiveTui &&
+    pending.sawRunningSession &&
     !ACTIVE_TUI_THINKING_STATUSES.has(normCachedTui)
   ) {
     return omitPendingReplyKey(map, key);

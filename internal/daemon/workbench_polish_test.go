@@ -1000,26 +1000,52 @@ func TestSecretaryStateFileIdleBroadcastsTurnsUpdated(t *testing.T) {
 		t.Fatalf("expected turns.updated with session=secretary reason=state.idle when agy-secretary-state.json flipped to idle")
 	}
 
-	// 2. Writing status=busy MUST NOT emit turns.updated with reason=state.idle.
-	if err := os.WriteFile(statePath, []byte(`{"session_id":"conv-idle-test","status":"busy"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	checkUntil := time.Now().Add(250 * time.Millisecond)
-	for time.Now().Before(checkUntil) {
-		op, raw, rerr := ws.recvFrame(time.Until(checkUntil))
-		if rerr != nil || op != OpText {
-			break
-		}
-		var ev map[string]any
-		if json.Unmarshal(raw, &ev) == nil && ev["type"] == "turns.updated" {
-			if p, ok := ev["payload"].(map[string]any); ok && p["reason"] == "state.idle" {
-				t.Fatalf("unexpected turns.updated reason=state.idle when status became busy: %+v", ev)
+	assertNoIdleTurnsUpdated := func(label string, dur time.Duration) {
+		t.Helper()
+		until := time.Now().Add(dur)
+		for time.Now().Before(until) {
+			op, raw, rerr := ws.recvFrame(time.Until(until))
+			if rerr != nil || op != OpText {
+				break
+			}
+			var ev map[string]any
+			if json.Unmarshal(raw, &ev) == nil && ev["type"] == "turns.updated" {
+				if p, ok := ev["payload"].(map[string]any); ok && p["reason"] == "state.idle" {
+					t.Fatalf("unexpected turns.updated reason=state.idle (%s): %+v", label, ev)
+				}
 			}
 		}
 	}
 
-	// 3. Fallback secretary-agy.json transitioning to idle also emits turns.updated (reason=state.idle).
+	// 1b. Writing status=idle a second time consecutively MUST NOT re-broadcast state.idle.
+	if err := os.WriteFile(statePath, []byte(`{"session_id":"conv-idle-test","status":"idle","updated_at":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertNoIdleTurnsUpdated("consecutive idle write", 250*time.Millisecond)
+
+	// 2. Writing status=busy MUST NOT emit turns.updated with reason=state.idle.
+	if err := os.WriteFile(statePath, []byte(`{"session_id":"conv-idle-test","status":"busy"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertNoIdleTurnsUpdated("status became busy", 250*time.Millisecond)
+
+	// 2b. Removing primary agy-secretary-state.json while a stale secretary-agy.json (status=idle)
+	// sits on disk MUST only reset tracked state and MUST NOT broadcast state.idle.
 	fallbackPath := filepath.Join(home, "secretary-agy.json")
+	if err := os.WriteFile(fallbackPath, []byte(`{"session_id":"conv-idle-test","status":"idle"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertNoIdleTurnsUpdated("fallback written while primary busy exists", 200*time.Millisecond)
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	assertNoIdleTurnsUpdated("primary state file removed with stale fallback", 250*time.Millisecond)
+
+	// 3. When primary does not exist, fallback secretary-agy.json transitioning busy -> IDLE emits state.idle once.
+	if err := os.WriteFile(fallbackPath, []byte(`{"session_id":"conv-idle-test","status":"busy"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertNoIdleTurnsUpdated("fallback became busy", 200*time.Millisecond)
 	if err := os.WriteFile(fallbackPath, []byte(`{"session_id":"conv-idle-test","status":"IDLE"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1035,6 +1061,6 @@ func TestSecretaryStateFileIdleBroadcastsTurnsUpdated(t *testing.T) {
 		}
 	}
 	if !gotFallbackIdle {
-		t.Fatalf("expected turns.updated with session=secretary reason=state.idle when secretary-agy.json flipped to IDLE")
+		t.Fatalf("expected turns.updated with session=secretary reason=state.idle when secretary-agy.json flipped busy->IDLE")
 	}
 }

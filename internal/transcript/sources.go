@@ -678,6 +678,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		rawTCs, _ := entry["tool_calls"].([]any)
 		hasText := strings.TrimSpace(text) != ""
 		hasSilent := agyToolCallsHaveSilent(rawTCs)
+		isRunningStep := strings.EqualFold(strings.TrimSpace(strVal(entry["status"])), "RUNNING")
 
 		state.agyPendingTCs = nil
 		var parsedCalls []ToolCall
@@ -919,7 +920,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 				if len(rawTCs) == 0 || hasSilent {
 					state.agyBgRoundDone = true
 					state.agyBgPendingTurn = nil
-					if hasSilent {
+					if !isRunningStep {
 						state.liveThinking = ""
 					}
 				}
@@ -972,14 +973,14 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		if state.agyRoundKind == "background" {
 			if len(rawTCs) == 0 || hasSilent {
 				state.agyBgRoundDone = true
-				if hasText || hasSilent {
+				if !isRunningStep {
 					state.liveThinking = ""
 				}
 			}
 		} else {
 			if len(rawTCs) == 0 || hasSilent {
 				state.agyUserRoundDone = true
-				if hasText || hasSilent {
+				if !isRunningStep {
 					state.liveThinking = ""
 				}
 			}
@@ -1722,7 +1723,8 @@ func (s *Streamer) consumeCodexPayload(state *streamState, payload map[string]an
 		}
 		state.lastCodexRole = role
 		state.lastCodexText = strings.TrimSpace(text)
-		if role == "user" || role == "assistant" {
+		isCommentary := strings.EqualFold(strings.TrimSpace(strVal(payload["phase"])), "commentary")
+		if role == "user" || (role == "assistant" && !isCommentary) {
 			state.liveThinking = ""
 		}
 		if role == "assistant" && len(state.turns) > 0 && state.turns[len(state.turns)-1].Role == "assistant" {
@@ -2067,7 +2069,10 @@ func (s *Streamer) consumeCodexEvent(state *streamState, payload map[string]any,
 		}
 		state.lastCodexRole = role
 		state.lastCodexText = text
-		state.liveThinking = ""
+		isCommentary := strings.EqualFold(strings.TrimSpace(strVal(payload["phase"])), "commentary")
+		if role == "user" || (role == "assistant" && !isCommentary) {
+			state.liveThinking = ""
+		}
 		if role == "assistant" && len(state.turns) > 0 && state.turns[len(state.turns)-1].Role == "assistant" {
 			turn := state.turns[len(state.turns)-1]
 			turnID := turn.TurnID

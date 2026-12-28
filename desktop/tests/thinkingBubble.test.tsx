@@ -982,7 +982,8 @@ describe('Dynamic Thinking Chat Bubble', () => {
       const client = getDaemonClient(serverId)!;
       vi.spyOn(client, 'sendMessage').mockResolvedValue({ ok: true, via: 'tmux' });
 
-      // 1. Secretary transitions running -> idle via sessions_updated (e.g. silent turn with no assistant reply)
+      // 1. Secretary transitions running -> idle via sessions_updated (e.g. silent turn with no assistant reply),
+      //    WITHOUT prematurely clearing pendingReply when an early getSessionTurns still observes tui_state='idle'.
       await act(async () => {
         await useWorkbenchStore.getState().sendMessage('静默处理这个提醒');
       });
@@ -1000,10 +1001,36 @@ describe('Dynamic Thinking Chat Bubble', () => {
           },
         });
       });
+      expect(
+        useWorkbenchStore.getState().pendingReplyBySession[key]?.sawRunningSession,
+      ).toBe(true);
       expect(useWorkbenchStore.getState().pendingReplyBySession[key]?.sawActiveTui).toBe(
-        true,
+        false,
       );
 
+      // Early turns fetch before TUI redraws spinner still returns tui_state='idle' with no new assistant turn:
+      // pendingReply MUST remain intact so the thinking bubble does not flash away!
+      const beforeEarlyFetch = useWorkbenchStore.getState().turnsCache[key]!;
+      vi.spyOn(client, 'getSessionTurns').mockResolvedValueOnce({
+        ...beforeEarlyFetch,
+        turns: [],
+        tui_state: { status: 'idle' },
+      });
+      await act(async () => {
+        await useWorkbenchStore.getState().syncActiveSessionTurns(serverId, 'secretary');
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
+      expect(
+        shouldShowThinkingBubble({
+          session: useWorkbenchStore
+            .getState()
+            .servers[serverId].state!.sessions.find((s) => s.name === 'secretary'),
+          tuiState: { status: 'idle' },
+          pendingReply: Boolean(useWorkbenchStore.getState().pendingReplyBySession[key]),
+        }),
+      ).toBe(true);
+
+      // Once secretary transitions back to idle via sessions_updated, pendingReply clears cleanly
       act(() => {
         useWorkbenchStore.getState().handleWsEvent(serverId, {
           type: 'sessions_updated',
