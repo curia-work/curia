@@ -663,6 +663,84 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
     });
   });
 
+  it('preserves user scrollTop in locked external pane across drawer resize and unchanged pane_size echoes, only auto-scrolling on initial lock or real dimension change', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const client = getDaemonClient(serverId)!;
+    let emitPaneSize: ((info: { cols: number; rows: number; resizedByDrawer: boolean }) => void) | null = null;
+    let emitOutput: ((chunk: string) => void) | null = null;
+
+    vi.spyOn(client, 'openPtyStream').mockImplementation(() => ({
+      sendInput() {},
+      sendResize() {},
+      close() {},
+      onOutput(l) {
+        emitOutput = l;
+        return () => {};
+      },
+      onClose() {
+        return () => {};
+      },
+      onOpen(l) {
+        setTimeout(() => l(), 0);
+        return () => {};
+      },
+      onPaneSize(l) {
+        emitPaneSize = l;
+        return () => {};
+      },
+    }));
+
+    act(() => {
+      useWorkbenchStore.getState().setShellDrawerOpen(true);
+    });
+
+    await waitFor(() => {
+      expect(terminalRecords.length).toBe(1);
+      expect(emitPaneSize).not.toBeNull();
+    });
+
+    const mountEl = document.querySelector('.terminal-mount') as HTMLElement;
+    Object.defineProperty(mountEl, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(mountEl, 'clientHeight', { configurable: true, value: 300 });
+    mountEl.scrollTop = 0;
+
+    // 1. Initial lock entry (!wasLocked) scrolls to cursor/bottom
+    await act(async () => {
+      emitPaneSize?.({ cols: 142, rows: 37, resizedByDrawer: false });
+      emitOutput?.('initial locked content');
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBeGreaterThan(0);
+
+    // 2. User scrolls up to inspect earlier history
+    mountEl.scrollTop = 120;
+
+    // 3. Resizing drawer (triggers runFitNow via window resize & layout) must keep user scrollTop
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBe(120);
+
+    // 4. Unchanged pane_size echo + subsequent output must NOT reset scrollTop or set pendingScrollAfterWrite
+    await act(async () => {
+      emitPaneSize?.({ cols: 142, rows: 37, resizedByDrawer: false });
+      emitOutput?.('streamed line while scrolled up');
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBe(120);
+
+    // 5. Actual external pane dimension change (142x37 -> 160x45) DOES re-scroll to cursor/bottom
+    await act(async () => {
+      emitPaneSize?.({ cols: 160, rows: 45, resizedByDrawer: false });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mountEl.scrollTop).toBeGreaterThan(120);
+  });
+
   it('aligns all unified bottom terminal & shell keys and placeholders across zh-CN, en, fr, and ru', () => {
     const unifiedKeys = [
       'terminal.sessionTabLabel',

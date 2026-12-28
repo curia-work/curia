@@ -163,6 +163,8 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
       let fitRafId = 0;
       let serverPaneSize: PtyPaneSizeInfo | null = null;
       let lockedToServer = false;
+      let lockedCols = 0;
+      let lockedRows = 0;
       let applyingServerSize = false;
       let pendingScrollAfterWrite = false;
       let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
@@ -215,11 +217,18 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
         }, RESIZE_SEND_DEBOUNCE_MS);
       };
 
-      const applyLockedServerSize = (info: PtyPaneSizeInfo) => {
+      const applyLockedServerSize = (info: PtyPaneSizeInfo): boolean => {
         const targetCols = Math.max(2, Math.floor(info.cols));
         const targetRows = Math.max(1, Math.floor(info.rows));
+        const wasLocked = lockedToServer;
+        const sizeChanged =
+          !wasLocked || lockedCols !== targetCols || lockedRows !== targetRows;
         lockedToServer = true;
-        setPaneLocked(true);
+        lockedCols = targetCols;
+        lockedRows = targetRows;
+        if (!wasLocked) {
+          setPaneLocked(true);
+        }
         if (
           typeof term.resize === 'function' &&
           (term.cols !== targetCols || term.rows !== targetRows)
@@ -233,6 +242,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
             applyingServerSize = false;
           }
         }
+        return sizeChanged;
       };
 
       const runFitNow = () => {
@@ -243,7 +253,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
           serverPaneSize.cols > 0 &&
           serverPaneSize.rows > 0
         ) {
-          applyLockedServerSize(serverPaneSize);
+          const shouldAutoScroll = applyLockedServerSize(serverPaneSize);
           // Probe proposed container dimensions so the backend can refresh external pane size
           // or unlock back to drawer sizing if the external interactive client detached.
           try {
@@ -263,11 +273,15 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
           } catch {
             // ignore
           }
-          scrollMountToCursorOrBottom();
+          if (shouldAutoScroll) {
+            scrollMountToCursorOrBottom();
+          }
           return;
         }
         if (lockedToServer) {
           lockedToServer = false;
+          lockedCols = 0;
+          lockedRows = 0;
           setPaneLocked(false);
         }
         try {
@@ -424,12 +438,16 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
             serverPaneSize = info;
             onPaneSizeChangeRef.current?.(info);
             if (!info.resizedByDrawer && info.cols > 0 && info.rows > 0) {
-              applyLockedServerSize(info);
-              pendingScrollAfterWrite = true;
-              scrollMountToCursorOrBottom();
+              const shouldAutoScroll = applyLockedServerSize(info);
+              if (shouldAutoScroll) {
+                pendingScrollAfterWrite = true;
+                scrollMountToCursorOrBottom();
+              }
             } else {
               if (lockedToServer) {
                 lockedToServer = false;
+                lockedCols = 0;
+                lockedRows = 0;
                 setPaneLocked(false);
               }
               scheduleFit();

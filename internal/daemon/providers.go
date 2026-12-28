@@ -1289,7 +1289,7 @@ func (p *RealPluginProvider) SessionCommands(session, engine string, voiceActive
 		commands = append(commands,
 			map[string]any{"command": "/context", "usage": "/context", "description": "Inspect context window usage", "category": "context", "supports_args": false},
 			map[string]any{"command": "/usage", "usage": "/usage", "description": "View model quota usage", "category": "info", "supports_args": false},
-			map[string]any{"command": "/status", "usage": "/status", "description": "Show session status", "category": "info", "supports_args": false},
+			map[string]any{"command": "/statusline", "usage": "/statusline", "description": "Configure CLI status line", "category": "config", "supports_args": false},
 			map[string]any{"command": "/tasks", "usage": "/tasks", "description": "Show background tasks", "category": "info", "supports_args": false},
 			map[string]any{"command": "/effort", "usage": "/effort <level>", "description": "Set reasoning effort", "category": "model", "supports_args": true},
 			map[string]any{"command": "/diff", "usage": "/diff", "description": "Inspect workspace diff", "category": "workflow", "supports_args": false},
@@ -1332,19 +1332,27 @@ func (p *RealPluginProvider) SessionCommands(session, engine string, voiceActive
 		)
 	}
 	if voiceSupported {
+		voiceUsage := "/voice"
+		voiceDesc := "Toggle native voice dictation"
+		voiceSupportsArgs := false
+		if engKey == "agy" {
+			voiceUsage = "/voice [dictate|live]"
+			voiceDesc = "Start native voice input"
+			voiceSupportsArgs = true
+		}
 		commands = append(commands, map[string]any{
 			"command":       "/voice",
-			"usage":         "/voice [start|stop|toggle]",
-			"description":   "Toggle voice dictation mode",
+			"usage":         voiceUsage,
+			"description":   voiceDesc,
 			"category":      "voice",
-			"supports_args": true,
+			"supports_args": voiceSupportsArgs,
 		})
 	}
 	if b, ok := plugins.LookupBuiltinAgent(engKey); ok {
 		if b.ResumeCmd != "" {
 			commands = append(commands, map[string]any{
 				"command":       "/resume",
-				"usage":         b.ResumeCmd,
+				"usage":         "/resume [id]",
 				"description":   "Resume session",
 				"category":      "session",
 				"supports_args": true,

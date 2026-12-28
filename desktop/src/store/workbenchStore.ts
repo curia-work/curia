@@ -380,18 +380,36 @@ function areJsonValuesEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
+function normalizeSessionsMetrics(
+  sessions: DaemonState['sessions'],
+): DaemonState['sessions'] {
+  if (!Array.isArray(sessions)) return sessions;
+  let nextSessions: SessionSummary[] | null = null;
+  for (let i = 0; i < sessions.length; i += 1) {
+    const raw = sessions[i];
+    const flattened = flattenSessionMetrics(raw);
+    if (flattened !== raw) {
+      if (nextSessions === null) {
+        nextSessions = sessions.slice(0, i);
+      }
+      nextSessions.push(flattened);
+    } else if (nextSessions !== null) {
+      nextSessions.push(raw);
+    }
+  }
+  return nextSessions ?? sessions;
+}
+
 /**
  * Reconcile an incoming `DaemonState` snapshot against the previous snapshot using structural
  * sharing and semantic equality (ignoring volatile `updated_at`). Returns the exact `prev`
  * reference when nothing substantive changed so Zustand skips notifying all subscribers.
  */
-function reconcileDaemonState(
+export function reconcileDaemonState(
   prev: DaemonState | undefined,
   rawNext: DaemonState,
 ): DaemonState {
-  const normalizedNextSessions = Array.isArray(rawNext.sessions)
-    ? rawNext.sessions.map(flattenSessionMetrics)
-    : rawNext.sessions;
+  const normalizedNextSessions = normalizeSessionsMetrics(rawNext.sessions);
   const next: DaemonState =
     normalizedNextSessions === rawNext.sessions
       ? rawNext

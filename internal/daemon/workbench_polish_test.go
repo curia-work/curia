@@ -19,6 +19,7 @@ import (
 
 	"github.com/curia-work/curia/internal/plugins"
 	"github.com/curia-work/curia/internal/ptyhost"
+	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/transcript"
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/usage"
@@ -805,16 +806,35 @@ func TestRealPluginProviderSessionCommands_AgyIncludesContextAndUsage(t *testing
 	if !ok {
 		t.Fatalf("expected commands slice, got %#v", agyResp["commands"])
 	}
-	seen := make(map[string]bool, len(rawCmds))
+	byName := make(map[string]map[string]any, len(rawCmds))
 	for _, c := range rawCmds {
 		if name, _ := c["command"].(string); name != "" {
-			seen[name] = true
+			byName[name] = c
 		}
 	}
-	for _, want := range []string{"/context", "/usage", "/status", "/tasks", "/compact", "/clear", "/model", "/voice", "/resume"} {
-		if !seen[want] {
-			t.Fatalf("expected agy SessionCommands to include %q, got %+v", want, seen)
+	wantAgy := []string{
+		"/model", "/compact", "/clear", "/context", "/usage", "/statusline",
+		"/tasks", "/effort", "/diff", "/plan", "/settings", "/permissions",
+		"/agents", "/skills", "/hooks", "/credits", "/help", "/voice", "/resume",
+	}
+	for _, want := range wantAgy {
+		if _, ok := byName[want]; !ok {
+			t.Fatalf("expected agy SessionCommands to include %q, got %+v", want, byName)
 		}
+	}
+	for _, forbidden := range []string{"/cost", "/review", "/status", "/voice dictate", "/voice live", "/voice stop", "/voice mute"} {
+		if _, ok := byName[forbidden]; ok {
+			t.Fatalf("expected agy SessionCommands to exclude %q, got %+v", forbidden, byName[forbidden])
+		}
+	}
+	if len(byName) != len(wantAgy) {
+		t.Fatalf("expected exactly %d agy commands, got %d (%+v)", len(wantAgy), len(byName), byName)
+	}
+	if gotVoiceUsage, _ := byName["/voice"]["usage"].(string); gotVoiceUsage != "/voice [dictate|live]" {
+		t.Fatalf("expected agy /voice usage=/voice [dictate|live], got %q", gotVoiceUsage)
+	}
+	if gotResumeUsage, _ := byName["/resume"]["usage"].(string); gotResumeUsage != "/resume [id]" {
+		t.Fatalf("expected agy /resume usage=/resume [id], got %q", gotResumeUsage)
 	}
 
 	claudeResp := prov.SessionCommands("w1", "claude", false, "default")
@@ -828,5 +848,106 @@ func TestRealPluginProviderSessionCommands_AgyIncludesContextAndUsage(t *testing
 	}
 	if !hasClaudeContext {
 		t.Fatalf("expected claude SessionCommands to include /context")
+	}
+}
+
+type countingUsageProvider struct {
+	costCalls       atomic.Int32
+	invalidateCalls atomic.Int32
+	turnSeq         atomic.Int32
+}
+
+func (c *countingUsageProvider) InvalidateTodayCache() {
+	c.invalidateCalls.Add(1)
+}
+
+func (c *countingUsageProvider) CostAndQuota(_ string, _ map[string]any, _ *registry.Registry) map[string]any {
+	c.costCalls.Add(1)
+	seq := c.turnSeq.Load()
+	return map[string]any{
+		"today_usd":    float64(seq),
+		"tokens_today": int64(seq) * 1000,
+	}
+}
+
+func TestBroadcastTurnsUpdated_CoalescesSnapshotsAndTodayCacheInvalidation(t *testing.T) {
+	home := t.TempDir()
+	usageProv := &countingUsageProvider{}
+	throttle := 120 * time.Millisecond
+	d := startTestDaemon(t, Options{
+		Home:          home,
+		StateThrottle: throttle,
+		Providers: EngineProviders{
+			Usage: usageProv,
+		},
+	})
+
+	sub, _, _, unsub := d.Events.Subscribe(nil, nil)
+	defer unsub()
+
+	if !d.Events.CanBroadcastState(false) {
+		t.Fatalf("expected initial CanBroadcastState(false)=true")
+	}
+	if delay := d.Events.NextStateBroadcastDelay(false); delay != 0 {
+		t.Fatalf("expected initial NextStateBroadcastDelay(false)=0, got %v", delay)
+	}
+
+	// Simulate 10 rapid streaming transcript updates well inside the throttle window.
+	for i := int32(1); i <= 10; i++ {
+		usageProv.turnSeq.Store(i)
+		d.broadcastTurnsUpdated(map[string]string{"secretary": "/tmp/secretary.jsonl"}, "fswatch")
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Inside the throttle window, only the leading broadcast should have run StateSnapshot / InvalidateTodayCache.
+	if got := usageProv.costCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 leading CostAndQuota call during burst, got %d", got)
+	}
+	if got := usageProv.invalidateCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 leading InvalidateTodayCache call during burst, got %d", got)
+	}
+	if d.Events.CanBroadcastState(false) {
+		t.Fatalf("expected CanBroadcastState(false)=false inside throttle window")
+	}
+	if delay := d.Events.NextStateBroadcastDelay(false); delay <= 0 {
+		t.Fatalf("expected NextStateBroadcastDelay(false)>0 inside throttle window, got %v", delay)
+	}
+	if !d.Events.CanBroadcastState(true) || d.Events.NextStateBroadcastDelay(true) != 0 {
+		t.Fatalf("expected urgent broadcast check to bypass throttle")
+	}
+
+	// Wait for the trailing state.updated snapshot to deliver the final turnSeq=10 cost.
+	deadline := time.After(2 * time.Second)
+	var stateEvents []float64
+	gotFinal := false
+	for !gotFinal {
+		select {
+		case ev := <-sub.sendCh:
+			if ev.Type != "state.updated" {
+				continue
+			}
+			st, _ := ev.Payload["state"].(map[string]any)
+			cost, _ := st["cost"].(map[string]any)
+			usd, _ := cost["today_usd"].(float64)
+			stateEvents = append(stateEvents, usd)
+			if usd == 10.0 {
+				gotFinal = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for trailing state.updated with today_usd=10, received=%v costCalls=%d invalCalls=%d",
+				stateEvents, usageProv.costCalls.Load(), usageProv.invalidateCalls.Load())
+		}
+	}
+
+	// Confirm no extra snapshots fire after the trailing broadcast settles.
+	time.Sleep(throttle + 40*time.Millisecond)
+	if got := usageProv.costCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 CostAndQuota calls (1 leading + 1 trailing), got %d", got)
+	}
+	if got := usageProv.invalidateCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 InvalidateTodayCache calls (1 leading + 1 trailing), got %d", got)
+	}
+	if len(stateEvents) != 2 || stateEvents[0] != 1.0 || stateEvents[1] != 10.0 {
+		t.Fatalf("expected [1, 10] state.updated costs, got %v", stateEvents)
 	}
 }

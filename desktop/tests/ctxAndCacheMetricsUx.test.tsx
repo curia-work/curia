@@ -6,7 +6,11 @@ import { App } from '../src/App';
 import { normalizeDaemonState } from '../src/api/client';
 import { useI18nStore } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
-import { sessionCacheKey, useWorkbenchStore } from '../src/store/workbenchStore';
+import {
+  reconcileDaemonState,
+  sessionCacheKey,
+  useWorkbenchStore,
+} from '../src/store/workbenchStore';
 import {
   computeQuotaRemainingPct,
   formatExactPct,
@@ -566,5 +570,76 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     );
     expect(screen.getByTestId('topbar-cache-badge')).toHaveTextContent('命中率 98%');
     expect(screen.getByTestId('topbar-cache-badge').getAttribute('title')).toContain('98.4%');
+  });
+
+  it('preserves prev === next reference identity in reconcileDaemonState when sessions need no metric flattening', () => {
+    const flatSession = {
+      name: 'secretary',
+      role: 'secretary' as const,
+      engine: 'agy',
+      model: 'gemini-4-neon-high',
+      status: 'idle' as const,
+      dir: '/repo',
+      context_pct: 35.3,
+      context_tokens: 353_000,
+      context_window: 1_000_000,
+      cache_hit_rate: 97.6,
+      tokens_total: 38_000_000,
+      metrics: {
+        context_pct: 35.3,
+        context_tokens: 353_000,
+        context_window: 1_000_000,
+        cache_hit_rate: 97.6,
+        tokens_total: 38_000_000,
+      },
+    };
+    const alreadyFlatState = {
+      server: {
+        server_id: 'local',
+        hostname: 'devbox',
+        platform: 'linux',
+        version: 'v1',
+        home: '/home/dev',
+      },
+      sessions: [flatSession],
+      decisions: [],
+      todos: [],
+      reminders: [],
+      updated_at: '2026-12-28T06:00:00Z',
+    };
+
+    // No element needed flattening -> exact state & sessions references preserved
+    const first = reconcileDaemonState(undefined, alreadyFlatState);
+    expect(first).toBe(alreadyFlatState);
+    expect(first.sessions).toBe(alreadyFlatState.sessions);
+
+    // Same reference passed as prev and next -> prev === next short-circuit returns exact prev
+    const same = reconcileDaemonState(alreadyFlatState, alreadyFlatState);
+    expect(same).toBe(alreadyFlatState);
+
+    // When one session has unflattened nested metrics, only that session is cloned while flat sibling keeps its reference
+    const unflattenedWorker = {
+      name: 'worker-1',
+      role: 'worker' as const,
+      engine: 'agy',
+      status: 'running' as const,
+      dir: '/repo',
+      metrics: {
+        context_pct: 42.5,
+        context_tokens: 425_000,
+        context_window: 1_000_000,
+        cache_hit_rate: 88.2,
+      },
+    };
+    const mixedState = {
+      ...alreadyFlatState,
+      sessions: [flatSession, unflattenedWorker],
+    };
+    const reconciledMixed = reconcileDaemonState(undefined, mixedState);
+    expect(reconciledMixed).not.toBe(mixedState);
+    expect(reconciledMixed.sessions[0]).toBe(flatSession);
+    expect(reconciledMixed.sessions[1]).not.toBe(unflattenedWorker);
+    expect(reconciledMixed.sessions[1].context_pct).toBe(42.5);
+    expect(reconciledMixed.sessions[1].cache_hit_rate).toBe(88.2);
   });
 });

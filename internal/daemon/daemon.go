@@ -160,6 +160,17 @@ type Daemon struct {
 	transcriptStats       map[string]transcriptFileSig
 	viewedSessions        map[string]time.Time
 
+	stateBroadcastMu      sync.Mutex
+	stateBroadcastTimer   *time.Timer
+	stateBroadcastPending bool
+	stateBroadcastReason  string
+	stateBroadcastDedup   bool
+	stateBroadcastLastAt  time.Time
+
+	todayCacheMu          sync.Mutex
+	todayCacheDirty       atomic.Bool
+	lastTodayCacheInvalAt time.Time
+
 	agyQuotaRefreshing atomic.Bool
 
 	wsMu     sync.Mutex
@@ -1191,6 +1202,7 @@ func (d *Daemon) cleanupOnStartFailure() {
 func (d *Daemon) Stop() error {
 	d.stopOnce.Do(func() {
 		d.stopped.Store(true)
+		d.stopPendingStateBroadcast()
 		if d.cancel != nil {
 			d.cancel()
 		}
@@ -1330,10 +1342,128 @@ func (d *Daemon) detectTmuxVersion() string {
 	return d.tmuxVersionVal
 }
 
+func (d *Daemon) markTodayCacheDirty() {
+	d.todayCacheDirty.Store(true)
+}
+
+func (d *Daemon) flushTodayCacheIfDirty(force bool) {
+	if !d.todayCacheDirty.Load() {
+		return
+	}
+	d.todayCacheMu.Lock()
+	defer d.todayCacheMu.Unlock()
+	if !d.todayCacheDirty.Load() {
+		return
+	}
+	minInterval := d.Events.ThrottleInterval()
+	if !force && minInterval > 0 && !d.lastTodayCacheInvalAt.IsZero() && time.Since(d.lastTodayCacheInvalAt) < minInterval {
+		return
+	}
+	if !d.todayCacheDirty.Swap(false) {
+		return
+	}
+	d.lastTodayCacheInvalAt = time.Now()
+	if inv, ok := d.Providers.Usage.(interface{ InvalidateTodayCache() }); ok {
+		inv.InvalidateTodayCache()
+	}
+}
+
+func (d *Daemon) stopPendingStateBroadcast() {
+	d.stateBroadcastMu.Lock()
+	if d.stateBroadcastTimer != nil {
+		d.stateBroadcastTimer.Stop()
+		d.stateBroadcastTimer = nil
+	}
+	d.stateBroadcastPending = false
+	d.stateBroadcastMu.Unlock()
+}
+
+func (d *Daemon) nextStateBroadcastDelayLocked(urgent bool) time.Duration {
+	if urgent {
+		return 0
+	}
+	delay := d.Events.NextStateBroadcastDelay(false)
+	throttle := d.Events.ThrottleInterval()
+	if throttle > 0 && !d.stateBroadcastLastAt.IsZero() {
+		elapsed := time.Since(d.stateBroadcastLastAt)
+		if elapsed < throttle {
+			if rem := throttle - elapsed; rem > delay {
+				delay = rem
+			}
+		}
+	}
+	return delay
+}
+
+func (d *Daemon) runPendingStateBroadcast() {
+	d.stateBroadcastMu.Lock()
+	d.stateBroadcastTimer = nil
+	if d.isStopped() || !d.stateBroadcastPending {
+		d.stateBroadcastPending = false
+		d.stateBroadcastMu.Unlock()
+		return
+	}
+	if d.Events.ClientCount() == 0 {
+		d.stateBroadcastPending = false
+		d.stateBroadcastMu.Unlock()
+		return
+	}
+	if delay := d.nextStateBroadcastDelayLocked(false); delay > 0 {
+		d.stateBroadcastTimer = time.AfterFunc(delay, d.runPendingStateBroadcast)
+		d.stateBroadcastMu.Unlock()
+		return
+	}
+	reason := d.stateBroadcastReason
+	dedup := d.stateBroadcastDedup
+	d.stateBroadcastPending = false
+	d.stateBroadcastLastAt = time.Now()
+	d.wg.Add(1)
+	d.stateBroadcastMu.Unlock()
+	defer d.wg.Done()
+
+	if d.isStopped() || d.Events.ClientCount() == 0 {
+		return
+	}
+	d.flushTodayCacheIfDirty(true)
+	snap := d.StateSnapshot(false)
+	d.Events.BroadcastStateUpdated(snap, false, reason, dedup)
+}
+
 func (d *Daemon) broadcastStateAsync(urgent bool, reason string, dedup bool) {
 	if d.isStopped() || d.Events.ClientCount() == 0 {
 		return
 	}
+	d.stateBroadcastMu.Lock()
+	if d.isStopped() {
+		d.stateBroadcastMu.Unlock()
+		return
+	}
+	if !urgent {
+		if delay := d.nextStateBroadcastDelayLocked(false); delay > 0 {
+			if !d.stateBroadcastPending {
+				d.stateBroadcastPending = true
+				d.stateBroadcastReason = reason
+				d.stateBroadcastDedup = dedup
+			} else {
+				d.stateBroadcastReason = reason
+				d.stateBroadcastDedup = d.stateBroadcastDedup && dedup
+			}
+			if d.stateBroadcastTimer == nil {
+				d.stateBroadcastTimer = time.AfterFunc(delay, d.runPendingStateBroadcast)
+			}
+			d.stateBroadcastMu.Unlock()
+			return
+		}
+	}
+	if d.stateBroadcastTimer != nil {
+		d.stateBroadcastTimer.Stop()
+		d.stateBroadcastTimer = nil
+	}
+	d.stateBroadcastPending = false
+	d.stateBroadcastLastAt = time.Now()
+	d.stateBroadcastMu.Unlock()
+
+	d.flushTodayCacheIfDirty(true)
 	snap := d.StateSnapshot(false)
 	d.Events.BroadcastStateUpdated(snap, urgent, reason, dedup)
 }
@@ -2139,6 +2269,7 @@ func (d *Daemon) StateSnapshot(full bool) map[string]any {
 	}
 	cfg := config.Load(d.Home)
 	reg, _ := d.Registry.Read()
+	d.flushTodayCacheIfDirty(false)
 	cost := d.Providers.Usage.CostAndQuota(d.Home, cfg.Raw, reg)
 	evLimit := stateRecentEventsLimit
 	if full {
