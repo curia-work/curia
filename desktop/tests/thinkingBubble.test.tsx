@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { StreamView } from '../src/components/StreamView';
+import { StreamView, THINKING_SETTLE_POLL_INTERVAL_MS } from '../src/components/StreamView';
 import { useI18nStore, type BuiltinLocaleId } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
@@ -179,11 +179,77 @@ describe('Dynamic Thinking Chat Bubble', () => {
         }),
       ).toBe(true);
 
-      // Headless DirectSecretary running without PTY capture
+      // Headless worker running without PTY capture
       expect(
         shouldShowThinkingBubble({
-          session: makeSession({ status: 'running', has_pty: false }),
+          session: makeSession({
+            name: 'worker-headless',
+            role: 'worker',
+            status: 'running',
+            has_pty: false,
+          }),
           tuiState: { status: 'idle' },
+        }),
+      ).toBe(true);
+    });
+
+    it('never falsely shows thinking for alive secretary when status is running and tuiState is empty or idle', () => {
+      // Secretary process alive (status='running') without tuiState or with has_pty omitted/false/true
+      for (const hasPty of [undefined, false, true] as const) {
+        expect(
+          shouldShowThinkingBubble({
+            session: makeSession({
+              name: 'secretary',
+              role: 'secretary',
+              status: 'running',
+              has_pty: hasPty,
+            }),
+            tuiState: undefined,
+          }),
+          `secretary status=running has_pty=${String(hasPty)} tuiState=undefined must be false`,
+        ).toBe(false);
+
+        expect(
+          shouldShowThinkingBubble({
+            session: makeSession({
+              name: 'secretary',
+              role: 'secretary',
+              status: 'running',
+              has_pty: hasPty,
+            }),
+            tuiState: { status: 'idle' },
+          }),
+          `secretary status=running has_pty=${String(hasPty)} tuiState=idle must be false`,
+        ).toBe(false);
+      }
+
+      // Also guard when only name === 'secretary' is set
+      expect(
+        shouldShowThinkingBubble({
+          session: {
+            name: 'secretary',
+            role: 'worker',
+            engine: 'agy',
+            status: 'running',
+            dir: '/home/dev/.curia',
+          },
+          tuiState: undefined,
+        }),
+      ).toBe(false);
+
+      // Secretary still shows thinking when tuiState is explicitly active, pendingReply is set,
+      // or an optimistic user turn is in flight
+      expect(
+        shouldShowThinkingBubble({
+          session: makeSession({ status: 'running', has_pty: undefined }),
+          tuiState: { status: 'tool_running' },
+        }),
+      ).toBe(true);
+      expect(
+        shouldShowThinkingBubble({
+          session: makeSession({ status: 'running', has_pty: undefined }),
+          tuiState: undefined,
+          pendingReply: true,
         }),
       ).toBe(true);
     });
@@ -839,6 +905,143 @@ describe('Dynamic Thinking Chat Bubble', () => {
       expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
       expect(getActivePendingReplyTimerCount()).toBe(0);
       expect(screen.queryByTestId('thinking-bubble')).not.toBeInTheDocument();
+    });
+
+    it('polls active session turns while thinking and stops immediately once tui_state settles to idle', async () => {
+      vi.useFakeTimers();
+      await useWorkbenchStore.getState().enterDemoMode();
+      const serverId = useWorkbenchStore.getState().selectedServerId;
+      const key = sessionCacheKey(serverId, 'secretary');
+      const client = getDaemonClient(serverId)!;
+
+      const baseTurns = makeTurns();
+      useWorkbenchStore.setState((s) => ({
+        turnsCache: {
+          ...s.turnsCache,
+          [key]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: baseTurns,
+            tui_state: { status: 'tool_running', active_tool: 'run_command' },
+            next_after: 'offset:100',
+            offset: 100,
+          },
+        },
+      }));
+
+      let pollCount = 0;
+      const getTurnsSpy = vi
+        .spyOn(client, 'getSessionTurns')
+        .mockImplementation(async () => {
+          pollCount += 1;
+          // 1st poll still reports tool_running; 2nd poll settles to idle
+          return {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state:
+              pollCount < 2
+                ? { status: 'tool_running', active_tool: 'run_command' }
+                : { status: 'idle' },
+            next_after: 'offset:100',
+            offset: 100,
+          };
+        });
+
+      render(
+        <StreamView serverId={serverId} sessionName="secretary" turns={baseTurns} />,
+      );
+      expect(screen.getByTestId('thinking-bubble')).toBeInTheDocument();
+      expect(getTurnsSpy).toHaveBeenCalledTimes(0);
+
+      // First settle poll (~1.8s): still tool_running -> bubble remains visible
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(THINKING_SETTLE_POLL_INTERVAL_MS);
+      });
+      expect(getTurnsSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('thinking-bubble')).toBeInTheDocument();
+
+      // Second settle poll (~3.6s total): backend returns tui_state=idle -> bubble hides
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(THINKING_SETTLE_POLL_INTERVAL_MS);
+      });
+      expect(getTurnsSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId('thinking-bubble')).not.toBeInTheDocument();
+
+      // Timer MUST be cleared immediately once idle: advancing 10s triggers 0 additional requests
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(THINKING_SETTLE_POLL_INTERVAL_MS * 5);
+      });
+      expect(getTurnsSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('clears pendingReply reliably on assistant reply, tui_state idle, and secretary running->idle transitions', async () => {
+      await useWorkbenchStore.getState().enterDemoMode();
+      const serverId = useWorkbenchStore.getState().selectedServerId;
+      const key = sessionCacheKey(serverId, 'secretary');
+      const client = getDaemonClient(serverId)!;
+      vi.spyOn(client, 'sendMessage').mockResolvedValue({ ok: true, via: 'tmux' });
+
+      // 1. Secretary transitions running -> idle via sessions_updated (e.g. silent turn with no assistant reply)
+      await act(async () => {
+        await useWorkbenchStore.getState().sendMessage('静默处理这个提醒');
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
+
+      const curSessions = useWorkbenchStore.getState().servers[serverId].state!.sessions;
+      act(() => {
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          type: 'sessions_updated',
+          session: 'secretary',
+          payload: {
+            sessions: curSessions.map((s) =>
+              s.name === 'secretary' ? { ...s, status: 'running' as const } : s,
+            ),
+          },
+        });
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]?.sawActiveTui).toBe(
+        true,
+      );
+
+      act(() => {
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          type: 'sessions_updated',
+          session: 'secretary',
+          payload: {
+            sessions: curSessions.map((s) =>
+              s.name === 'secretary' ? { ...s, status: 'idle' as const } : s,
+            ),
+          },
+        });
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+
+      // 2. syncActiveSessionTurns returning a new completed assistant reply + idle clears pendingReply
+      await act(async () => {
+        await useWorkbenchStore.getState().sendMessage('同步回复确认');
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
+
+      const existing = useWorkbenchStore.getState().turnsCache[key]!;
+      vi.spyOn(client, 'getSessionTurns').mockResolvedValueOnce({
+        ...existing,
+        turns: [
+          {
+            turn_id: 'a-sync-done-1',
+            role: 'assistant',
+            author: 'secretary',
+            timestamp: '14:05:00',
+            blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '已收到并完成。' }],
+          },
+        ],
+        tui_state: { status: 'idle' },
+      });
+
+      await act(async () => {
+        await useWorkbenchStore.getState().syncActiveSessionTurns(serverId, 'secretary');
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
     });
   });
 });

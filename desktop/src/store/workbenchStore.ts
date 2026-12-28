@@ -900,7 +900,10 @@ export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
     return true;
   }
 
-  if (sessionStatus === 'running') {
+  const isSecretary =
+    session?.role === 'secretary' || session?.name === 'secretary';
+
+  if (sessionStatus === 'running' && !isSecretary) {
     if (session?.has_pty === false) return true;
     if (!tuiStatus && session?.has_pty !== true) return true;
   }
@@ -908,14 +911,18 @@ export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
   return false;
 }
 
-function getLastAssistantTurnId(turns: Turn[] | undefined): string | null {
-  if (!turns || turns.length === 0) return null;
+function getLastAssistantTurn(turns: Turn[] | undefined): Turn | undefined {
+  if (!turns || turns.length === 0) return undefined;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     if (turns[i].role === 'assistant') {
-      return turns[i].turn_id;
+      return turns[i];
     }
   }
-  return null;
+  return undefined;
+}
+
+function getLastAssistantTurnId(turns: Turn[] | undefined): string | null {
+  return getLastAssistantTurn(turns)?.turn_id ?? null;
 }
 
 function hasRunningToolCall(turn: Turn | undefined): boolean {
@@ -946,6 +953,10 @@ function reconcilePendingReplyAfterTurnsFetch(
   const pending = map[key];
   if (!pending) return map;
 
+  if (Date.now() - pending.sentAt >= PENDING_REPLY_TTL_MS) {
+    return omitPendingReplyKey(map, key);
+  }
+
   const tuiStatus = String(resp.tui_state?.status ?? '').trim().toLowerCase();
   if (resp.tui_state?.prompt_dialog || NON_THINKING_TUI_STATUSES.has(tuiStatus)) {
     return omitPendingReplyKey(map, key);
@@ -957,12 +968,52 @@ function reconcilePendingReplyAfterTurnsFetch(
       [key]: { ...pending, sawActiveTui: true },
     };
   }
-  const latestAssistantId = getLastAssistantTurnId(resp.turns);
-  const lastTurn = resp.turns.length > 0 ? resp.turns[resp.turns.length - 1] : undefined;
+  const latestAssistantTurn = getLastAssistantTurn(resp.turns);
+  const latestAssistantId = latestAssistantTurn?.turn_id ?? null;
   const hasNewCompletedAssistantReply =
     Boolean(latestAssistantId && latestAssistantId !== pending.baselineAssistantTurnId) &&
-    !hasRunningToolCall(lastTurn);
+    !hasRunningToolCall(latestAssistantTurn);
   if (hasNewCompletedAssistantReply || (tuiStatus === 'idle' && pending.sawActiveTui)) {
+    return omitPendingReplyKey(map, key);
+  }
+  return map;
+}
+
+function reconcilePendingReplyForSessionSummary(
+  map: Record<string, PendingReplyEntry>,
+  key: string,
+  sess: SessionSummary,
+  cachedTuiStatus?: string,
+): Record<string, PendingReplyEntry> {
+  const pending = map[key];
+  if (!pending) return map;
+  const sessStatus = String(sess.status ?? '').trim().toLowerCase();
+  const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
+  if (
+    sess.pending_dialog ||
+    Boolean(sess.prompt_dialog) ||
+    NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
+    NON_THINKING_RAW_STATES.has(sessRaw)
+  ) {
+    return omitPendingReplyKey(map, key);
+  }
+  const isSecretary = sess.role === 'secretary' || sess.name === 'secretary';
+  if (!isSecretary) {
+    return map;
+  }
+  if (sessStatus === 'running') {
+    if (pending.sawActiveTui) return map;
+    return {
+      ...map,
+      [key]: { ...pending, sawActiveTui: true },
+    };
+  }
+  const normCachedTui = String(cachedTuiStatus ?? '').trim().toLowerCase();
+  if (
+    sessStatus === 'idle' &&
+    pending.sawActiveTui &&
+    !ACTIVE_TUI_THINKING_STATUSES.has(normCachedTui)
+  ) {
     return omitPendingReplyKey(map, key);
   }
   return map;
@@ -5099,20 +5150,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         let nextPendingReplyBySession = s.pendingReplyBySession;
         for (const sess of reconciledState.sessions ?? []) {
           const skey = sessionCacheKey(serverId, sess.name);
-          const sessStatus = String(sess.status ?? '').trim().toLowerCase();
-          const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
-          if (
-            skey in nextPendingReplyBySession &&
-            (sess.pending_dialog ||
-              Boolean(sess.prompt_dialog) ||
-              NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
-              NON_THINKING_RAW_STATES.has(sessRaw))
-          ) {
-            nextPendingReplyBySession = omitPendingReplyKey(
-              nextPendingReplyBySession,
-              skey,
-            );
-          }
+          nextPendingReplyBySession = reconcilePendingReplyForSessionSummary(
+            nextPendingReplyBySession,
+            skey,
+            sess,
+            s.turnsCache[skey]?.tui_state?.status,
+          );
         }
         if (
           reconciledState === entry.state &&
@@ -5156,20 +5199,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const sessions = reconciledState.sessions ?? [];
         for (const sess of sessions) {
           const skey = sessionCacheKey(serverId, sess.name);
-          const sessStatus = String(sess.status ?? '').trim().toLowerCase();
-          const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
-          if (
-            skey in nextPendingReplyBySession &&
-            (sess.pending_dialog ||
-              Boolean(sess.prompt_dialog) ||
-              NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
-              NON_THINKING_RAW_STATES.has(sessRaw))
-          ) {
-            nextPendingReplyBySession = omitPendingReplyKey(
-              nextPendingReplyBySession,
-              skey,
-            );
-          }
+          nextPendingReplyBySession = reconcilePendingReplyForSessionSummary(
+            nextPendingReplyBySession,
+            skey,
+            sess,
+            s.turnsCache[skey]?.tui_state?.status,
+          );
           if (sess.role === 'secretary' || sess.name === 'secretary') continue;
           const ikey = skey;
           const existingInsp = s.inspectorCache[ikey];

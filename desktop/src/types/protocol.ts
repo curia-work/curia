@@ -362,7 +362,14 @@ export interface SessionDialogAnswerResponse {
 }
 
 export interface TuiState {
-  status: 'idle' | 'thinking' | 'tool' | 'streaming' | 'waiting_permission' | 'error';
+  status:
+    | 'idle'
+    | 'thinking'
+    | 'tool'
+    | 'tool_running'
+    | 'streaming'
+    | 'waiting_permission'
+    | 'error';
   spinner_text?: string;
   active_tool?: string;
   stream_tokens?: number;
