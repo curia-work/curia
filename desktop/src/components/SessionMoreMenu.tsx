@@ -16,6 +16,7 @@ import {
   PlayCircle,
   Search,
   Settings,
+  Sparkles,
   Square,
   Terminal,
 } from 'lucide-react';
@@ -45,6 +46,9 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     anyOtherOverlayOpen,
     sshAttachCmd,
     remoteServerName,
+    selectedServerId,
+    serverConnected,
+    secretaryExited,
     sessionDiscuss,
     sessionStatus,
     toggleShellDrawer,
@@ -52,6 +56,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     toggleOutline,
     toggleFocusOnly,
     openMemoryInsights,
+    openTidyMemoryDialog,
     setCommandPaletteOpen,
     setModelPickerOpen,
     openSettingsModal,
@@ -67,6 +72,9 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
       const sessionMeta = serverEntry?.state?.sessions.find(
         (sess) => sess.name === s.activeSessionName,
       );
+      const secretaryMeta = serverEntry?.state?.sessions.find(
+        (sess) => sess.role === 'secretary' || sess.name === 'secretary',
+      );
       const isRemote = isRemoteServerProfile(serverEntry?.profile);
       return {
         shellDrawerOpen: s.shellDrawerOpen,
@@ -75,6 +83,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
         focusOnly: s.focusOnly,
         anyOtherOverlayOpen:
           s.memoryInsightsOpen ||
+          s.tidyMemoryDialogOpen ||
           s.settingsModalOpen ||
           s.commandPaletteOpen ||
           s.addServerModalOpen ||
@@ -92,6 +101,10 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             serverEntry?.profile.ssh?.hostName ||
             ''
           : '',
+        selectedServerId: s.selectedServerId,
+        serverConnected: serverEntry?.connectionStatus === 'connected',
+        secretaryExited:
+          String(secretaryMeta?.status || '').toLowerCase() === 'exited',
         sessionDiscuss: Boolean(sessionMeta?.discuss),
         sessionStatus: sessionMeta?.status,
         toggleShellDrawer: s.toggleShellDrawer,
@@ -99,6 +112,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
         toggleOutline: s.toggleOutline,
         toggleFocusOnly: s.toggleFocusOnly,
         openMemoryInsights: s.openMemoryInsights,
+        openTidyMemoryDialog: s.openTidyMemoryDialog,
         setCommandPaletteOpen: s.setCommandPaletteOpen,
         setModelPickerOpen: s.setModelPickerOpen,
         openSettingsModal: s.openSettingsModal,
@@ -368,6 +382,38 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
               <Brain size={13} />
               <span>{t('topbar.menuMemoryInsights')}</span>
             </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            data-testid="more-menu-tidy-memory"
+            disabled={!serverConnected || secretaryExited}
+            title={
+              !serverConnected
+                ? t('memory.tidyDisabledDisconnected')
+                : secretaryExited
+                  ? t('memory.tidyDisabledExited')
+                  : t('memory.tidyTitle')
+            }
+            onClick={() =>
+              runMenuAction(() =>
+                openTidyMemoryDialog(selectedServerId || undefined),
+              )
+            }
+          >
+            <span className="chrome-menu-left">
+              <Sparkles size={13} />
+              <span>{t('topbar.menuTidyMemory')}</span>
+            </span>
+            {(!serverConnected || secretaryExited) && (
+              <span className="chrome-menu-status-hint">
+                {!serverConnected
+                  ? t('memory.tidyDisconnectedShort')
+                  : t('memory.tidySecretaryExitedShort')}
+              </span>
+            )}
           </button>
 
           <button

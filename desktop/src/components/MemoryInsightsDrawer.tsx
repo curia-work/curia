@@ -252,8 +252,10 @@ export const MemoryInsightsDrawer: React.FC = () => {
   const {
     memoryInsightsOpen,
     memoryInsightsTab,
+    tidyMemorySubmitting,
     setMemoryInsightsOpen,
     setMemoryInsightsTab,
+    openTidyMemoryDialog,
     servers,
     serverOrder,
     selectedServerId,
@@ -266,8 +268,10 @@ export const MemoryInsightsDrawer: React.FC = () => {
     useShallow((s) => ({
       memoryInsightsOpen: s.memoryInsightsOpen,
       memoryInsightsTab: s.memoryInsightsTab,
+      tidyMemorySubmitting: s.tidyMemorySubmitting,
       setMemoryInsightsOpen: s.setMemoryInsightsOpen,
       setMemoryInsightsTab: s.setMemoryInsightsTab,
+      openTidyMemoryDialog: s.openTidyMemoryDialog,
       servers: s.memoryInsightsOpen ? s.servers : EMPTY_SERVERS,
       serverOrder: s.memoryInsightsOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
       selectedServerId: s.selectedServerId,
@@ -466,6 +470,9 @@ export const MemoryInsightsDrawer: React.FC = () => {
     if (!memoryInsightsOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (useWorkbenchStore.getState().tidyMemoryDialogOpen) {
+          return;
+        }
         e.stopPropagation();
         setMemoryInsightsOpen(false);
       }
@@ -552,6 +559,20 @@ export const MemoryInsightsDrawer: React.FC = () => {
   );
   const maxCorrCount = Math.max(1, ...correctionStats.map((c) => c.count));
 
+  const effectiveServerEntry = effectiveServerId ? servers[effectiveServerId] : undefined;
+  const isServerConnected = effectiveServerEntry?.connectionStatus === 'connected';
+  const secretarySession = effectiveServerEntry?.state?.sessions.find(
+    (sess) => sess.role === 'secretary' || sess.name === 'secretary',
+  );
+  const isSecretaryExited =
+    String(secretarySession?.status || '').toLowerCase() === 'exited';
+  const tidyDisabled = !isServerConnected || isSecretaryExited || tidyMemorySubmitting;
+  const tidyTooltip = !isServerConnected
+    ? t('memory.tidyDisabledDisconnected')
+    : isSecretaryExited
+      ? t('memory.tidyDisabledExited')
+      : t('memory.tidyTitle');
+
   return (
     <div
       className="drawer-backdrop memory-insights-backdrop"
@@ -593,6 +614,19 @@ export const MemoryInsightsDrawer: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm tidy-memory-btn"
+              data-testid="memory-tidy-btn"
+              disabled={tidyDisabled}
+              title={tidyTooltip}
+              aria-label={t('memory.tidyAria')}
+              onClick={() => openTidyMemoryDialog(effectiveServerId || undefined)}
+            >
+              <Sparkles size={13} />
+              <span>{t('memory.tidyBtn')}</span>
+            </button>
+
             <button
               type="button"
               className="btn btn-sm btn-ghost"

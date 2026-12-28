@@ -42,6 +42,7 @@ const (
 	defaultSecretaryAutostartTimeout  = 30 * time.Second
 	defaultSecretaryLivenessInterval  = 3 * time.Second
 	secretaryTmuxPaneCacheTTL         = 500 * time.Millisecond
+	defaultMemoryTidyCooldown         = 15 * time.Second
 )
 
 var (
@@ -76,6 +77,7 @@ type Options struct {
 	SecretaryAutostartCooldown time.Duration
 	SecretaryAutostartTimeout  time.Duration
 	SecretaryLivenessInterval  time.Duration
+	MemoryTidyCooldown         time.Duration
 	TranscriptPollInterval     time.Duration
 	DisableAgyQuotaRefresh     bool
 	AgyQuotaRefreshInterval    time.Duration
@@ -173,6 +175,9 @@ type Daemon struct {
 	lastTodayCacheInvalAt time.Time
 
 	agyQuotaRefreshing atomic.Bool
+
+	memoryTidyMu     sync.Mutex
+	memoryTidyLastAt time.Time
 
 	wsMu     sync.Mutex
 	activeWS map[*WSConn]struct{}
@@ -1888,6 +1893,55 @@ func (d *Daemon) secretaryLivenessInterval() time.Duration {
 		return d.opts.SecretaryLivenessInterval
 	}
 	return defaultSecretaryLivenessInterval
+}
+
+func (d *Daemon) memoryTidyCooldown() time.Duration {
+	if d.opts.MemoryTidyCooldown > 0 {
+		return d.opts.MemoryTidyCooldown
+	}
+	return defaultMemoryTidyCooldown
+}
+
+func (d *Daemon) memoryTidyNow() time.Time {
+	if d.opts.Clock != nil {
+		return d.opts.Clock.Now()
+	}
+	return time.Now()
+}
+
+// isActiveWorkerStatusForTidy reports whether a worker status represents an active/running
+// worker that should prevent rotating the secretary session during memory tidying.
+func isActiveWorkerStatusForTidy(status string) bool {
+	st := strings.ToUpper(strings.TrimSpace(status))
+	if lifecycle.IsActiveWorkerStatus(st) {
+		return true
+	}
+	switch st {
+	case "WAITING", "WAITING_PERMISSION", "DISCUSS", "DISCUSSING":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *Daemon) countActiveWorkersForTidy() int {
+	if d.Registry == nil {
+		return 0
+	}
+	reg, err := d.Registry.Read()
+	if err != nil || reg == nil {
+		return 0
+	}
+	count := 0
+	for _, w := range reg.Workers {
+		if w == nil {
+			continue
+		}
+		if isActiveWorkerStatusForTidy(w.String("status")) {
+			count++
+		}
+	}
+	return count
 }
 
 func (d *Daemon) resolveSecretaryStatus(rawStatus string) string {
