@@ -548,6 +548,12 @@
   "report.askImmediatelyPrompt": "По поводу «{quote}» в отчёте `{path}`, уточните:",
 
   "markdown.copyCodeAria": "Копировать код",
+  "markdown.revealInFolder": "Показать в папке",
+  "markdown.fileLinkOpenTitle": "Открыть {path} (Alt/Shift+клик — показать в папке)",
+  "markdown.fileLinkDowngradedToFolder": "В целях безопасности исполняемые файлы не запускаются напрямую; открыта папка с файлом",
+  "markdown.fileLinkBrowserCopied": "Режим браузера не может напрямую открывать локальные файлы; путь скопирован: {path}",
+  "markdown.fileLinkBrowserUnsupported": "Режим браузера не может напрямую открывать локальные файлы: {path}",
+  "markdown.fileLinkOpenFailed": "Не удалось открыть локальный путь: {error}",
 
   "palette.dialogAria": "Глобальная палитра команд",
   "palette.placeholder": "Поиск серверов, проектов, воркеров или команд...",

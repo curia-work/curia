@@ -5,6 +5,8 @@ import type {
   LocalVoiceDetection,
   NativeNotificationPayload,
   NavigatePayload,
+  OpenLocalPathOptions,
+  OpenLocalPathResult,
   PickedFileAttachment,
   QuitContext,
   QuitExecutionMode,
@@ -18,6 +20,7 @@ import type {
   WindowActivityState,
   WorkbenchDesktopBridge,
 } from '../types/protocol';
+import { normalizeLocalPathInput } from '../utils/url';
 
 const WORKBENCH_API_PREFIX = '/api/v1/workbench';
 
@@ -511,6 +514,36 @@ export function createTauriBridge(
         return { ok: Boolean(ok) };
       } catch {
         return { ok: false };
+      }
+    },
+
+    async openLocalPath(
+      path: string,
+      opts?: OpenLocalPathOptions,
+    ): Promise<OpenLocalPathResult> {
+      const normalized = normalizeLocalPathInput(path);
+      if (!normalized) {
+        return { ok: false, error: 'Invalid local path' };
+      }
+      try {
+        const res = await invokeFn<OpenLocalPathResult>('open_local_path', {
+          path: normalized,
+          reveal: Boolean(opts?.reveal),
+        });
+        return {
+          ok: Boolean(res?.ok),
+          ...(res?.revealed !== undefined ? { revealed: Boolean(res.revealed) } : {}),
+          ...(res?.downgraded !== undefined ? { downgraded: Boolean(res.downgraded) } : {}),
+          ...(res?.error ? { error: String(res.error) } : {}),
+        };
+      } catch (err) {
+        const message =
+          typeof err === 'string'
+            ? err
+            : err instanceof Error
+              ? err.message
+              : String(err || 'Failed to open local path');
+        return { ok: false, error: message };
       }
     },
 

@@ -2956,6 +2956,51 @@ button {
   word-break: break-word;
 }
 
+.md-file-link-wrap {
+  display: inline;
+}
+
+.md-file-link {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+.md-file-link:hover {
+  text-decoration-color: var(--accent);
+}
+
+.md-file-reveal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: -0.15em;
+  margin-left: 3px;
+  padding: 2px 3px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.42;
+  cursor: pointer;
+  line-height: 1;
+  user-select: none;
+  transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.md-file-link-wrap:hover .md-file-reveal-btn,
+.md-file-reveal-btn:hover,
+.md-file-reveal-btn:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.md-file-reveal-btn:disabled {
+  opacity: 0.25;
+  cursor: wait;
+}
+
 .md-body h1,
 .md-body h2,
 .md-body h3 {

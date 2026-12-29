@@ -192,6 +192,18 @@ export interface QuitContext {
 
 export type QuitExecutionMode = 'shell_only' | 'stop_all' | 'cancel';
 
+export interface OpenLocalPathOptions {
+  reveal?: boolean;
+}
+
+export interface OpenLocalPathResult {
+  ok: boolean;
+  revealed?: boolean;
+  downgraded?: boolean;
+  unsupported?: boolean;
+  error?: string;
+}
+
 export interface DesktopBridge {
   isElectron: boolean;
   /** True when running inside the native Tauri 2 desktop shell. */
@@ -221,6 +233,7 @@ export interface DesktopBridge {
   pickFiles(): Promise<PickedFileAttachment[]>;
   showNotification(payload: NativeNotificationPayload): Promise<{ ok: boolean }>;
   openExternal(url: string): Promise<{ ok: boolean }>;
+  openLocalPath?(path: string, opts?: OpenLocalPathOptions): Promise<OpenLocalPathResult>;
   onNavigate(listener: (payload: NavigatePayload) => void): () => void;
   minimizeWindow(): Promise<{ ok: boolean }>;
   toggleMaximizeWindow(): Promise<WindowStateResult>;

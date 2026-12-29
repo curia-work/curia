@@ -548,6 +548,12 @@
   "report.askImmediatelyPrompt": "关于报告 `{path}` 中的「{quote}」，请补充说明：",
 
   "markdown.copyCodeAria": "复制代码",
+  "markdown.revealInFolder": "打开所在目录",
+  "markdown.fileLinkOpenTitle": "打开 {path}（按住 Alt/Shift 点击打开所在目录）",
+  "markdown.fileLinkDowngradedToFolder": "出于安全考虑，未直接执行该可执行文件，已打开所在目录",
+  "markdown.fileLinkBrowserCopied": "浏览器模式无法直接打开本地文件，已复制路径：{path}",
+  "markdown.fileLinkBrowserUnsupported": "浏览器模式无法直接打开本地文件：{path}",
+  "markdown.fileLinkOpenFailed": "无法打开本地路径：{error}",
 
   "palette.dialogAria": "全局快速跳转",
   "palette.placeholder": "搜索服务器、项目、Worker 或命令...",

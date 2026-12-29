@@ -5,6 +5,8 @@ import type {
   LocalVoiceDetection,
   NativeNotificationPayload,
   NavigatePayload,
+  OpenLocalPathOptions,
+  OpenLocalPathResult,
   PickedFileAttachment,
   ServerConnectionResult,
   ServerProfile,
@@ -18,6 +20,7 @@ import type {
 } from '../types/protocol';
 import { createTauriBridge, isTauriRuntime } from './tauriBridge';
 import { copyViaLegacyExecCommand } from '../utils/clipboardLegacy';
+import { normalizeLocalPathInput } from '../utils/url';
 
 const STORAGE_KEY = 'curia.desktop.servers.v1';
 const ACTIVE_SERVER_STORAGE_KEY = 'curia.desktop.active_server_id';
@@ -599,6 +602,21 @@ export function createBrowserBridge(
         return { ok: true };
       }
       return { ok: false };
+    },
+
+    async openLocalPath(
+      path: string,
+      _opts?: OpenLocalPathOptions,
+    ): Promise<OpenLocalPathResult> {
+      const normalized = normalizeLocalPathInput(path);
+      if (!normalized) {
+        return { ok: false, error: 'Invalid local path' };
+      }
+      return {
+        ok: false,
+        unsupported: true,
+        error: 'Opening local files directly is not supported in browser mode',
+      };
     },
 
     onNavigate(listener) {
