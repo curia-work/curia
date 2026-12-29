@@ -27,6 +27,7 @@ import {
   hasActiveSessionDialog,
   modelCatalogCacheKey,
   normalizeCatalogEngine,
+  resolveEffectiveSessionStatus,
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
@@ -34,8 +35,16 @@ import type {
   ModelCatalogItem,
   SlashCommandItem,
   TuiPromptDialog,
+  Turn,
   UploadedAttachment,
 } from '../types/protocol';
+import {
+  isCaretOnFirstLine,
+  isCaretOnLastLine,
+  isEditableTarget,
+  isImeComposingEvent,
+  isTerminalTarget,
+} from '../utils/keyboard';
 import {
   extractFilesFromClipboard,
   extractFilesFromDrop,
@@ -173,6 +182,35 @@ export function formatCompactModelChip(rawModel?: string): string {
 
 const SLASH_QUERY_RE = /^\/([a-z0-9 _-]*)$/i;
 const CLI_VOICE_ENGINES = new Set(['agy', 'claude']);
+const MAX_LOCAL_SENT_HISTORY = 100;
+
+export function extractSessionUserHistory(
+  turns: Turn[] | undefined,
+  localSent: string[] = [],
+): string[] {
+  const out: string[] = [];
+  const pushUnique = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    if (out.length === 0 || out[out.length - 1] !== clean) {
+      out.push(clean);
+    }
+  };
+  if (turns && turns.length > 0) {
+    for (const turn of turns) {
+      if (turn.role !== 'user') continue;
+      const joined = (turn.blocks ?? [])
+        .map((b) => b.raw_markdown || '')
+        .filter((s) => s.trim().length > 0)
+        .join('\n');
+      pushUnique(joined);
+    }
+  }
+  for (const item of localSent) {
+    pushUnique(item);
+  }
+  return out;
+}
 
 async function blobToBase64(blob: Blob): Promise<string> {
   if (typeof blob.arrayBuffer === 'function') {
@@ -231,6 +269,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     switchSessionModel,
     sendMessage,
     controlSession,
+    sendTuiActionForSession,
+    hasPendingReply,
     toggleCliVoice,
     uploadAttachment,
     showToast,
@@ -257,6 +297,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
           s.helpModalOpen ||
           s.spawnModalOpen,
         replyTarget: s.replyTargetBySession[key] ?? null,
+        hasPendingReply: Boolean(s.pendingReplyBySession[key]),
         composerFocusNonce: s.composerFocusNonce,
         sendShortcut: s.sendShortcut,
         voiceSettings: s.voiceSettings,
@@ -267,6 +308,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
         switchSessionModel: s.switchSessionModel,
         sendMessage: s.sendMessage,
         controlSession: s.controlSession,
+        sendTuiActionForSession: s.sendTuiActionForSession,
         toggleCliVoice: s.toggleCliVoice,
         uploadAttachment: s.uploadAttachment,
         showToast: s.showToast,
@@ -282,6 +324,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [localSentBySession, setLocalSentBySession] = useState<Record<string, string[]>>({});
 
   // Audio recording state for `local` & `api` voice dictation modes
   const [voiceRecording, setVoiceRecording] = useState(false);
@@ -291,6 +334,10 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   const isComposingRef = useRef(false);
   const isMountedRef = useRef(true);
   const startingRecordingRef = useRef(false);
+  const interruptingEscRef = useRef(false);
+  const historyIdxRef = useRef<number>(-1);
+  const draftStashRef = useRef<string>('');
+  const pendingCaretRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const capsuleAnchorRef = useRef<HTMLDivElement | null>(null);
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
@@ -310,8 +357,23 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   const cacheKey = sessionCacheKey(selectedServerId, sessionName);
   const sessionMeta = serverEntry?.state?.sessions.find((s) => s.name === sessionName);
   const tuiStatus = turnsResp?.tui_state?.status || 'idle';
+  const effectiveSessionStatus = sessionMeta
+    ? resolveEffectiveSessionStatus(sessionMeta, turnsResp)
+    : undefined;
   const isActivelyGenerating =
-    tuiStatus === 'thinking' || tuiStatus === 'tool' || tuiStatus === 'streaming';
+    tuiStatus === 'thinking' ||
+    tuiStatus === 'tool' ||
+    tuiStatus === 'tool_running' ||
+    tuiStatus === 'streaming';
+  const isSessionInterruptible =
+    isActivelyGenerating ||
+    hasPendingReply ||
+    effectiveSessionStatus === 'running';
+
+  const sessionUserHistory = useMemo(
+    () => extractSessionUserHistory(turnsResp?.turns, localSentBySession[cacheKey]),
+    [turnsResp?.turns, localSentBySession, cacheKey],
+  );
 
   const resolvedDialog = useMemo<TuiPromptDialog | null>(() => {
     if (activeDialog !== undefined) return activeDialog;
@@ -417,7 +479,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     if (
       typeof document !== 'undefined' &&
       document.querySelector(
-        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .chrome-more-popover, .ask-question-dialog, .permission-banner',
+        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .chrome-more-popover, .quota-popover, [data-testid="quota-popover"], .ask-question-dialog, .permission-banner',
       )
     ) {
       return true;
@@ -453,17 +515,11 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     if (!replyTarget || text) return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (isComposingRef.current || e.isComposing || e.keyCode === 229) return;
+      if (isImeComposingEvent(e, isComposingRef.current)) return;
+      if (isTerminalTarget(e.target)) return;
       if (hasBlockingUpperOverlay()) return;
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        target !== textareaRef.current &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+      if (target && target !== textareaRef.current && isEditableTarget(target)) {
         return;
       }
       e.preventDefault();
@@ -630,7 +686,10 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   useEffect(() => {
     setDraftConflict(false);
     setDialogConflict(false);
-  }, [sessionName]);
+    historyIdxRef.current = -1;
+    draftStashRef.current = '';
+    pendingCaretRef.current = null;
+  }, [cacheKey]);
 
   useEffect(() => {
     if (hasActiveDialog) {
@@ -643,6 +702,18 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
 
   useLayoutEffect(() => {
     syncTextareaHeight();
+    if (pendingCaretRef.current !== null && textareaRef.current) {
+      const el = textareaRef.current;
+      const pos = Math.max(0, Math.min(el.value.length, pendingCaretRef.current));
+      pendingCaretRef.current = null;
+      if (typeof el.setSelectionRange === 'function') {
+        try {
+          el.setSelectionRange(pos, pos);
+        } catch {
+          // ignore selection range errors
+        }
+      }
+    }
   }, [text, sessionName, syncTextareaHeight]);
 
   useEffect(() => {
@@ -711,6 +782,20 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
         );
       }
       await sendMessage(payloadText, attachments, force ? { force: true } : undefined);
+      const sentTrimmed = rawPayload.trim();
+      if (sentTrimmed) {
+        setLocalSentBySession((prev) => {
+          const existing = prev[cacheKey] ?? [];
+          if (existing[existing.length - 1] === sentTrimmed) {
+            return prev;
+          }
+          const nextList = [...existing, sentTrimmed].slice(-MAX_LOCAL_SENT_HISTORY);
+          return { ...prev, [cacheKey]: nextList };
+        });
+      }
+      historyIdxRef.current = -1;
+      draftStashRef.current = '';
+      pendingCaretRef.current = null;
       setText('');
       setAttachments([]);
       if (activeReply) {
@@ -1045,6 +1130,22 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     }
   };
 
+  const handleInterruptWithEscape = useCallback(async () => {
+    if (interruptingEscRef.current) return;
+    interruptingEscRef.current = true;
+    try {
+      await sendTuiActionForSession(selectedServerId, sessionName, ['Escape'], {
+        toastMessage: t('composer.interruptEscSent'),
+        toastKind: 'info',
+        clearPendingReply: true,
+      });
+    } catch {
+      // error toast already displayed by store
+    } finally {
+      interruptingEscRef.current = false;
+    }
+  }, [sendTuiActionForSession, selectedServerId, sessionName, t]);
+
   const handlePaste = async (e: React.ClipboardEvent) => {
     const files = await extractFilesFromClipboard(e.clipboardData);
     if (files.length > 0) {
@@ -1336,7 +1437,11 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                   : t('composer.placeholderModEnter', { session: sessionName })
               }
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                historyIdxRef.current = -1;
+                draftStashRef.current = '';
+                setText(e.target.value);
+              }}
               onPaste={(e) => void handlePaste(e)}
               onCompositionStart={() => {
                 isComposingRef.current = true;
@@ -1345,14 +1450,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                 isComposingRef.current = false;
               }}
               onKeyDown={(e) => {
-                const nativeEvent = e.nativeEvent as KeyboardEvent & { keyCode?: number };
-                const isImeComposing =
-                  isComposingRef.current ||
-                  Boolean(nativeEvent?.isComposing) ||
-                  e.keyCode === 229 ||
-                  nativeEvent?.keyCode === 229 ||
-                  e.key === 'Process';
-                if (isImeComposing) return;
+                if (isImeComposingEvent(e, isComposingRef.current)) return;
 
                 if (e.key === 'Escape' && voiceRecording) {
                   e.preventDefault();
@@ -1398,6 +1496,72 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                   }
                 }
 
+                // Composer ↑ / ↓ sent-message history navigation (preserves multi-line editing)
+                if (
+                  !slashMenuOpen &&
+                  !e.ctrlKey &&
+                  !e.metaKey &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+                ) {
+                  const el = e.currentTarget;
+                  const selStart =
+                    typeof el.selectionStart === 'number' ? el.selectionStart : null;
+                  const selEnd =
+                    typeof el.selectionEnd === 'number' ? el.selectionEnd : null;
+
+                  if (e.key === 'ArrowUp' && sessionUserHistory.length > 0) {
+                    const curIdx = historyIdxRef.current;
+                    if (curIdx === -1) {
+                      const canEnterHistory =
+                        text === '' ||
+                        (!text.includes('\n') &&
+                          (selStart === null || selEnd === null || selStart === selEnd));
+                      if (canEnterHistory) {
+                        e.preventDefault();
+                        draftStashRef.current = text;
+                        const nextIdx = sessionUserHistory.length - 1;
+                        historyIdxRef.current = nextIdx;
+                        const recalled = sessionUserHistory[nextIdx];
+                        const nl = recalled.indexOf('\n');
+                        pendingCaretRef.current = nl >= 0 ? nl : recalled.length;
+                        setText(recalled);
+                        return;
+                      }
+                    } else if (isCaretOnFirstLine(text, selStart, selEnd)) {
+                      e.preventDefault();
+                      const nextIdx = Math.max(0, curIdx - 1);
+                      historyIdxRef.current = nextIdx;
+                      const recalled = sessionUserHistory[nextIdx];
+                      const nl = recalled.indexOf('\n');
+                      pendingCaretRef.current = nl >= 0 ? nl : recalled.length;
+                      setText(recalled);
+                      return;
+                    }
+                  } else if (
+                    e.key === 'ArrowDown' &&
+                    historyIdxRef.current >= 0 &&
+                    isCaretOnLastLine(text, selStart, selEnd)
+                  ) {
+                    e.preventDefault();
+                    const nextIdx = historyIdxRef.current + 1;
+                    if (nextIdx < sessionUserHistory.length) {
+                      historyIdxRef.current = nextIdx;
+                      const recalled = sessionUserHistory[nextIdx];
+                      pendingCaretRef.current = recalled.length;
+                      setText(recalled);
+                    } else {
+                      historyIdxRef.current = -1;
+                      const restored = draftStashRef.current;
+                      draftStashRef.current = '';
+                      pendingCaretRef.current = restored.length;
+                      setText(restored);
+                    }
+                    return;
+                  }
+                }
+
                 if (
                   e.key === 'Escape' &&
                   replyTarget &&
@@ -1411,16 +1575,51 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                   return;
                 }
 
+                // Esc to interrupt running / thinking session (aligned with agy / claude CLI muscle memory)
+                if (
+                  e.key === 'Escape' &&
+                  isSessionInterruptible &&
+                  !e.defaultPrevented &&
+                  !hasBlockingUpperOverlay()
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!e.repeat) {
+                    void handleInterruptWithEscape();
+                  }
+                  return;
+                }
+
                 if (e.key !== 'Enter') return;
+
+                // Alt+Enter inserts a newline explicitly across all platforms & WebKitGTK
+                if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                  e.preventDefault();
+                  const el = e.currentTarget;
+                  const start =
+                    typeof el.selectionStart === 'number' ? el.selectionStart : text.length;
+                  const end =
+                    typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+                  const nextVal = `${text.slice(0, start)}\n${text.slice(end)}`;
+                  historyIdxRef.current = -1;
+                  draftStashRef.current = '';
+                  pendingCaretRef.current = start + 1;
+                  setText(nextVal);
+                  return;
+                }
+
+                // Ctrl+Enter / Cmd+Enter always sends regardless of Enter preference
+                if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                  return;
+                }
 
                 if (sendShortcut === 'enter') {
                   if (!e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
                     e.preventDefault();
                     void handleSend();
                   }
-                } else if ((e.metaKey || e.ctrlKey) && !e.altKey) {
-                  e.preventDefault();
-                  void handleSend();
                 }
               }}
             />

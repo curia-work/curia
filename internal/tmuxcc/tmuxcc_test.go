@@ -788,3 +788,106 @@ func TestTmuxCCHasInteractiveClientGroupedSession(t *testing.T) {
 	}
 	t.Fatalf("expected HasInteractiveClient(%q)=false after grouped client detached", winID)
 }
+
+func TestTmuxCCSendRawBytesEscapeAndArrowKeys(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir, err := os.MkdirTemp("", "curia-cckeys-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	sockName := fmt.Sprintf("ck-%d", time.Now().UnixNano()%1000000)
+	sessName := "keys-test"
+	t.Cleanup(func() {
+		_ = KillIsolatedServer(tmpDir, sockName, sessName)
+		_ = os.RemoveAll(tmpDir)
+	})
+
+	client, err := StartLocal(LocalOptions{
+		Session:         sessName,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmpDir,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		_ = KillIsolatedServer(tmpDir, sockName, sessName)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	paneID, err := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", TmuxQuote(sessName), TmuxQuote("#{pane_id}")))
+	if err != nil {
+		t.Fatalf("resolve pane_id: %v", err)
+	}
+	paneID = strings.TrimSpace(paneID)
+
+	// Run a POSIX-portable raw TTY hex dumper (no GNU -w1 flag, works on Alpine BusyBox & macOS).
+	// Default `od -An -tx1 -v` prints a complete line every 16 bytes, so we send 16 bytes total.
+	readerCmd := `stty raw -echo; od -An -tx1 -v`
+	if _, err := client.SendCommand(ctx, fmt.Sprintf("respawn-pane -k -t %s %s", TmuxQuote(paneID), TmuxQuote(readerCmd))); err != nil {
+		t.Fatalf("respawn-pane raw reader: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	var mu sync.Mutex
+	var out strings.Builder
+	unsub, err := client.SubscribePaneOutput(ctx, paneID, func(_ string, data []byte) {
+		mu.Lock()
+		out.Write(data)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("SubscribePaneOutput: %v", err)
+	}
+	defer unsub()
+
+	// Send: Escape (\x1b), ArrowUp (\x1b[A), App ArrowUp (\x1bOA), ArrowDown (\x1b[B), Shift+Tab (\x1b[Z),
+	// plus 3 sentinel bytes ('Z','Z','Z') = 16 bytes total so `od` flushes the 16-byte line immediately.
+	seqs := [][]byte{
+		{0x1b},
+		{0x1b, '[', 'A'},
+		{0x1b, 'O', 'A'},
+		{0x1b, '[', 'B'},
+		{0x1b, '[', 'Z'},
+		{'Z', 'Z', 'Z'},
+	}
+	for _, seq := range seqs {
+		if err := client.SendRawBytes(ctx, paneID, seq); err != nil {
+			t.Fatalf("SendRawBytes(%x): %v", seq, err)
+		}
+	}
+
+	wantTokens := []string{
+		"1b",
+		"1b", "5b", "41",
+		"1b", "4f", "41",
+		"1b", "5b", "42",
+		"1b", "5b", "5a",
+		"5a", "5a", "5a",
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		mu.Lock()
+		fields := strings.Fields(strings.ToLower(out.String()))
+		mu.Unlock()
+		if len(fields) >= len(wantTokens) {
+			for i, w := range wantTokens {
+				if fields[i] != w {
+					t.Fatalf("hex byte[%d] mismatch: got %q, want %q (all=%v)", i, fields[i], w, fields)
+				}
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for raw Escape/Arrow bytes; got %v, want %v", fields, wantTokens)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

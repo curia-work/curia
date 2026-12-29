@@ -1330,3 +1330,86 @@ func TestWSShellImmediateExitReadyBeforeSingleExit(t *testing.T) {
 		t.Fatalf("received duplicate exit frame: %q", string(p))
 	}
 }
+
+func TestWSPTYForwardEscapeAndArrowKeysToTmuxPane(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmuxTmp, err := os.MkdirTemp("", "curia-wskeys-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	sockName := fmt.Sprintf("wk-%d", time.Now().UnixNano()%1000000)
+	sessName := fmt.Sprintf("wk-%d", time.Now().UnixNano()%100000)
+	t.Cleanup(func() {
+		_ = tmuxcc.KillIsolatedServer(tmuxTmp, sockName, sessName)
+		_ = os.RemoveAll(tmuxTmp)
+	})
+
+	client, err := tmuxcc.StartLocal(tmuxcc.LocalOptions{
+		Session:         sessName,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmuxTmp,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		_ = tmuxcc.KillIsolatedServer(tmuxTmp, sockName, sessName)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	panes, err := client.ListPanes(ctx)
+	cancel()
+	if err != nil || len(panes) == 0 {
+		t.Fatalf("ListPanes: %v panes=%v", err, panes)
+	}
+	paneID := panes[0]
+
+	respawnCtx, respawnCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if _, err := client.SendCommand(respawnCtx, fmt.Sprintf("respawn-pane -k -t %s %s", tmuxcc.TmuxQuote(paneID), tmuxcc.TmuxQuote("stty raw -echo; od -An -tx1 -v"))); err != nil {
+		respawnCancel()
+		t.Fatalf("respawn-pane raw reader: %v", err)
+	}
+	respawnCancel()
+	time.Sleep(150 * time.Millisecond)
+
+	d := startTestDaemon(t, Options{TmuxBridge: client})
+	ws := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=90&rows=28", nil)
+	defer ws.Close()
+
+	snap := ws.recvJSON(t, 4*time.Second)
+	if snap["type"] != "snapshot" {
+		t.Fatalf("expected initial snapshot, got %+v", snap)
+	}
+
+	// 16 bytes total (13 bytes of escape/arrow/shift-tab + 3 sentinel bytes) so POSIX `od` flushes its 16-byte line.
+	inputs := []string{"\x1b", "\x1b[A", "\x1bOA", "\x1b[B", "\x1b[Z", "ZZZ"}
+	for _, seq := range inputs {
+		if err := ws.sendJSON(map[string]any{"type": "input", "data": seq}); err != nil {
+			t.Fatalf("sendJSON %q: %v", seq, err)
+		}
+	}
+
+	want := []string{"1b", "1b", "5b", "41", "1b", "4f", "41", "1b", "5b", "42", "1b", "5b", "5a", "5a", "5a", "5a"}
+	var raw strings.Builder
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		msg := ws.recvJSON(t, 2*time.Second)
+		if msg["type"] == "output" {
+			raw.WriteString(fmt.Sprint(msg["data"]))
+			fields := strings.Fields(strings.ToLower(raw.String()))
+			if len(fields) >= len(want) {
+				for i, w := range want {
+					if fields[i] != w {
+						t.Fatalf("ws /ws/pty hex byte[%d]: got %q want %q (all=%v)", i, fields[i], w, fields)
+					}
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("timed out waiting for /ws/pty Escape/Arrow bytes; got %q", raw.String())
+}

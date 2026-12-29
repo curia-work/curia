@@ -228,7 +228,7 @@ export const SettingsModal: React.FC = () => {
       {
         title: t('shortcuts.groupNav'),
         items: [
-          { keys: 'j / k', desc: t('shortcuts.navJK') },
+          { keys: 'j / k / ↑ / ↓', desc: t('shortcuts.navJK') },
           { keys: 'Enter', desc: t('shortcuts.navEnter') },
           { keys: 'Esc', desc: t('shortcuts.navEsc') },
           { keys: '↑ / ↓ + Enter', desc: t('shortcuts.navPaletteArrows') },
@@ -237,6 +237,8 @@ export const SettingsModal: React.FC = () => {
       {
         title: t('shortcuts.groupCompose'),
         items: [
+          { keys: '↑ / ↓', desc: t('shortcuts.composeHistory') },
+          { keys: 'Esc', desc: t('shortcuts.composeEscInterrupt') },
           { keys: t('shortcuts.composeSelectKey'), desc: t('shortcuts.composeSelect') },
           { keys: 'Ctrl / ⌘ + C', desc: t('shortcuts.composeCopySelected') },
           { keys: 'Ctrl / ⌘ + V', desc: t('shortcuts.composePaste') },
@@ -246,7 +248,11 @@ export const SettingsModal: React.FC = () => {
             desc: t('shortcuts.composeSend'),
           },
           {
-            keys: sendShortcut === 'enter' ? 'Shift + Enter' : 'Enter',
+            keys: 'Ctrl / ⌘ + Enter',
+            desc: t('shortcuts.composeModEnter'),
+          },
+          {
+            keys: sendShortcut === 'enter' ? 'Shift / Alt + Enter' : 'Enter / Alt + Enter',
             desc: t('shortcuts.composeNewline'),
           },
         ],
@@ -254,6 +260,8 @@ export const SettingsModal: React.FC = () => {
       {
         title: t('shortcuts.groupTerminal'),
         items: [
+          { keys: 'Ctrl + Shift + C / V', desc: t('shortcuts.terminalCopyPaste') },
+          { keys: 'Ctrl + PageUp / PageDown', desc: t('shortcuts.terminalTabSwitch') },
           { keys: t('shortcuts.terminalUrlKey'), desc: t('shortcuts.terminalUrl') },
           { keys: t('shortcuts.terminalTriageKey'), desc: t('shortcuts.terminalTriage') },
         ],
@@ -261,6 +269,29 @@ export const SettingsModal: React.FC = () => {
     ],
     [t, sendShortcut],
   );
+
+  useEffect(() => {
+    if (!settingsModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      // Allow inline rename inputs inside SettingsModal to handle Escape locally first
+      if (
+        target &&
+        typeof target.closest === 'function' &&
+        target.closest('.settings-server-rename-input')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setSettingsModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [settingsModalOpen, setSettingsModalOpen]);
 
   useEffect(() => {
     if (!settingsModalOpen || settingsTab !== 'about') return;

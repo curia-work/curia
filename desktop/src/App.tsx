@@ -19,6 +19,11 @@ import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 import { useI18nStore } from './i18n';
 import {
+  isEditableTarget,
+  isImeComposingEvent,
+  isTerminalTarget,
+} from './utils/keyboard';
+import {
   clearAllPendingDialogNotifications,
   formatShortServerName,
   isRemoteServerProfile,
@@ -238,6 +243,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       const st = useWorkbenchStore.getState();
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'q') {
         const bridge = getDesktopBridge();
@@ -249,34 +255,7 @@ export const App: React.FC = () => {
           return;
         }
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setCommandPaletteOpen(!st.commandPaletteOpen);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
-        e.preventDefault();
-        if (e.shiftKey) {
-          toggleRightInspector();
-        } else {
-          toggleLeftSidebar();
-        }
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
-        e.preventDefault();
-        if (st.settingsModalOpen) {
-          setSettingsModalOpen(false);
-        } else {
-          openSettingsModal('appearance');
-        }
-        return;
-      }
-      if (e.key === 'F1') {
-        e.preventDefault();
-        openSettingsModal('shortcuts');
-        return;
-      }
+
       if (e.key === 'Escape') {
         if (e.defaultPrevented) {
           return;
@@ -289,23 +268,55 @@ export const App: React.FC = () => {
           st.simModalOpen ||
           st.settingsModalOpen
         ) {
-          if (st.settingsModalOpen) {
+          if (st.commandPaletteOpen) {
+            setCommandPaletteOpen(false);
+          } else if (st.settingsModalOpen) {
             setSettingsModalOpen(false);
           } else if (st.addServerModalOpen) {
             setAddServerModalOpen(false);
           }
           return;
         }
-        const target = e.target as HTMLElement | null;
-        if (
-          target &&
-          (target.tagName === 'INPUT' ||
-            target.tagName === 'TEXTAREA' ||
-            target.isContentEditable)
-        ) {
+        if (isTerminalTarget(e.target) || isEditableTarget(e.target)) {
           return;
         }
         void popBreadcrumb();
+        return;
+      }
+
+      // Never hijack terminal keystrokes (Ctrl+K, Ctrl+B, Ctrl+C/D/R/L/U/W/A/E,
+      // arrows, Tab, F1, j/k, Enter, etc.) while focus is inside any terminal surface.
+      if (isTerminalTarget(e.target)) {
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen(!st.commandPaletteOpen);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          toggleRightInspector();
+        } else {
+          toggleLeftSidebar();
+        }
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        if (st.settingsModalOpen) {
+          setSettingsModalOpen(false);
+        } else {
+          openSettingsModal('appearance');
+        }
+        return;
+      }
+      if (e.key === 'F1') {
+        e.preventDefault();
+        openSettingsModal('shortcuts');
+        return;
       }
     };
 
