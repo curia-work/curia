@@ -1368,14 +1368,6 @@ func TestWSPTYForwardEscapeAndArrowKeysToTmuxPane(t *testing.T) {
 	}
 	paneID := panes[0]
 
-	respawnCtx, respawnCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	if _, err := client.SendCommand(respawnCtx, fmt.Sprintf("respawn-pane -k -t %s %s", tmuxcc.TmuxQuote(paneID), tmuxcc.TmuxQuote("stty raw -echo; od -An -tx1 -v"))); err != nil {
-		respawnCancel()
-		t.Fatalf("respawn-pane raw reader: %v", err)
-	}
-	respawnCancel()
-	time.Sleep(150 * time.Millisecond)
-
 	d := startTestDaemon(t, Options{TmuxBridge: client})
 	ws := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=90&rows=28", nil)
 	defer ws.Close()
@@ -1385,31 +1377,43 @@ func TestWSPTYForwardEscapeAndArrowKeysToTmuxPane(t *testing.T) {
 		t.Fatalf("expected initial snapshot, got %+v", snap)
 	}
 
-	// 16 bytes total (13 bytes of escape/arrow/shift-tab + 3 sentinel bytes) so POSIX `od` flushes its 16-byte line.
-	inputs := []string{"\x1b", "\x1b[A", "\x1bOA", "\x1b[B", "\x1b[Z", "ZZZ"}
+	// Respawn pane into raw echo mode and synchronize on READY before sending Escape/Arrow keys.
+	respawnCtx, respawnCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if _, err := client.SendCommand(respawnCtx, fmt.Sprintf("respawn-pane -k -t %s %s", tmuxcc.TmuxQuote(paneID), tmuxcc.TmuxQuote("stty raw -echo; printf READY; exec cat"))); err != nil {
+		respawnCancel()
+		t.Fatalf("respawn-pane raw echo: %v", err)
+	}
+	respawnCancel()
+
+	var raw strings.Builder
+	readyDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(readyDeadline) && !strings.Contains(raw.String(), "READY") {
+		msg := ws.recvJSON(t, 3*time.Second)
+		if msg["type"] == "output" {
+			raw.WriteString(fmt.Sprint(msg["data"]))
+		}
+	}
+	if !strings.Contains(raw.String(), "READY") {
+		t.Fatalf("timed out waiting for raw echo READY; got %q", raw.String())
+	}
+
+	inputs := []string{"\x1b", "\x1b[A", "\x1bOA", "\x1b[B", "\x1b[Z", "END"}
 	for _, seq := range inputs {
 		if err := ws.sendJSON(map[string]any{"type": "input", "data": seq}); err != nil {
 			t.Fatalf("sendJSON %q: %v", seq, err)
 		}
 	}
 
-	want := []string{"1b", "1b", "5b", "41", "1b", "4f", "41", "1b", "5b", "42", "1b", "5b", "5a", "5a", "5a", "5a"}
-	var raw strings.Builder
+	wantSeq := "\x1b\x1b[A\x1bOA\x1b[B\x1b[ZEND"
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		msg := ws.recvJSON(t, 2*time.Second)
+		if strings.Contains(raw.String(), wantSeq) {
+			return
+		}
+		msg := ws.recvJSON(t, 3*time.Second)
 		if msg["type"] == "output" {
 			raw.WriteString(fmt.Sprint(msg["data"]))
-			fields := strings.Fields(strings.ToLower(raw.String()))
-			if len(fields) >= len(want) {
-				for i, w := range want {
-					if fields[i] != w {
-						t.Fatalf("ws /ws/pty hex byte[%d]: got %q want %q (all=%v)", i, fields[i], w, fields)
-					}
-				}
-				return
-			}
 		}
 	}
-	t.Fatalf("timed out waiting for /ws/pty Escape/Arrow bytes; got %q", raw.String())
+	t.Fatalf("timed out waiting for /ws/pty Escape/Arrow bytes; got %x (%q), want substring %x", []byte(raw.String()), raw.String(), []byte(wantSeq))
 }

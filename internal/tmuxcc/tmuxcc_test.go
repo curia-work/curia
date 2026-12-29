@@ -827,16 +827,8 @@ func TestTmuxCCSendRawBytesEscapeAndArrowKeys(t *testing.T) {
 	}
 	paneID = strings.TrimSpace(paneID)
 
-	// Run a POSIX-portable raw TTY hex dumper (no GNU -w1 flag, works on Alpine BusyBox & macOS).
-	// Default `od -An -tx1 -v` prints a complete line every 16 bytes, so we send 16 bytes total.
-	readerCmd := `stty raw -echo; od -An -tx1 -v`
-	if _, err := client.SendCommand(ctx, fmt.Sprintf("respawn-pane -k -t %s %s", TmuxQuote(paneID), TmuxQuote(readerCmd))); err != nil {
-		t.Fatalf("respawn-pane raw reader: %v", err)
-	}
-	time.Sleep(150 * time.Millisecond)
-
 	var mu sync.Mutex
-	var out strings.Builder
+	var out bytes.Buffer
 	unsub, err := client.SubscribePaneOutput(ctx, paneID, func(_ string, data []byte) {
 		mu.Lock()
 		out.Write(data)
@@ -847,15 +839,38 @@ func TestTmuxCCSendRawBytesEscapeAndArrowKeys(t *testing.T) {
 	}
 	defer unsub()
 
-	// Send: Escape (\x1b), ArrowUp (\x1b[A), App ArrowUp (\x1bOA), ArrowDown (\x1b[B), Shift+Tab (\x1b[Z),
-	// plus 3 sentinel bytes ('Z','Z','Z') = 16 bytes total so `od` flushes the 16-byte line immediately.
+	// Run a zero-buffering raw TTY echo loop (`stty raw -echo; printf READY; exec cat`)
+	// so we synchronize deterministically on READY before sending Escape/Arrow sequences
+	// and assert exact byte-for-byte delivery across GNU, Alpine BusyBox, and macOS.
+	readerCmd := `stty raw -echo; printf READY; exec cat`
+	if _, err := client.SendCommand(ctx, fmt.Sprintf("respawn-pane -k -t %s %s", TmuxQuote(paneID), TmuxQuote(readerCmd))); err != nil {
+		t.Fatalf("respawn-pane raw echo: %v", err)
+	}
+
+	readyDeadline := time.Now().Add(4 * time.Second)
+	for {
+		mu.Lock()
+		ready := bytes.Contains(out.Bytes(), []byte("READY"))
+		mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(readyDeadline) {
+			mu.Lock()
+			t.Fatalf("timed out waiting for raw echo READY; got %q", out.Bytes())
+			mu.Unlock()
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Send: Escape (\x1b), ArrowUp (\x1b[A), App ArrowUp (\x1bOA), ArrowDown (\x1b[B), Shift+Tab (\x1b[Z), sentinel END
 	seqs := [][]byte{
 		{0x1b},
 		{0x1b, '[', 'A'},
 		{0x1b, 'O', 'A'},
 		{0x1b, '[', 'B'},
 		{0x1b, '[', 'Z'},
-		{'Z', 'Z', 'Z'},
+		[]byte("END"),
 	}
 	for _, seq := range seqs {
 		if err := client.SendRawBytes(ctx, paneID, seq); err != nil {
@@ -863,31 +878,18 @@ func TestTmuxCCSendRawBytesEscapeAndArrowKeys(t *testing.T) {
 		}
 	}
 
-	wantTokens := []string{
-		"1b",
-		"1b", "5b", "41",
-		"1b", "4f", "41",
-		"1b", "5b", "42",
-		"1b", "5b", "5a",
-		"5a", "5a", "5a",
-	}
-
+	wantSeq := []byte("\x1b\x1b[A\x1bOA\x1b[B\x1b[ZEND")
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		mu.Lock()
-		fields := strings.Fields(strings.ToLower(out.String()))
+		got := append([]byte(nil), out.Bytes()...)
 		mu.Unlock()
-		if len(fields) >= len(wantTokens) {
-			for i, w := range wantTokens {
-				if fields[i] != w {
-					t.Fatalf("hex byte[%d] mismatch: got %q, want %q (all=%v)", i, fields[i], w, fields)
-				}
-			}
+		if bytes.Contains(got, wantSeq) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for raw Escape/Arrow bytes; got %v, want %v", fields, wantTokens)
+			t.Fatalf("timed out waiting for raw Escape/Arrow bytes; got %x (%q), want substring %x", got, string(got), wantSeq)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 }
