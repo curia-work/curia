@@ -30,11 +30,15 @@ var (
 )
 
 // Options configures command output slimming.
+// Zero-valued HeadLines/TailLines backfill DefaultHeadLines/DefaultTailLines
+// unless HeadLinesSet/TailLinesSet is true (to allow an explicit 0-line window).
 type Options struct {
 	Home           string
 	MaxBytes       int
 	HeadLines      int
+	HeadLinesSet   bool
 	TailLines      int
+	TailLinesSet   bool
 	Label          string
 	MaxSignalLines int
 	MaxLineRunes   int
@@ -57,10 +61,10 @@ func (o Options) withDefaults() Options {
 	if o.MaxBytes <= 0 {
 		o.MaxBytes = DefaultMaxBytes
 	}
-	if o.HeadLines < 0 {
+	if o.HeadLines < 0 || (o.HeadLines == 0 && !o.HeadLinesSet) {
 		o.HeadLines = DefaultHeadLines
 	}
-	if o.TailLines < 0 {
+	if o.TailLines < 0 || (o.TailLines == 0 && !o.TailLinesSet) {
 		o.TailLines = DefaultTailLines
 	}
 	if o.MaxSignalLines <= 0 {
@@ -115,13 +119,12 @@ func Process(raw []byte, opts Options) (Result, error) {
 	now := opts.Now()
 	label := SanitizeLabel(opts.Label)
 	reportsDir := filepath.Join(opts.Home, "reports")
-	dumpName := fmt.Sprintf("slim-%s-%06d-%s.log", now.Format("20060102-150405"), now.UnixNano()%1e6, label)
-	dumpPath := filepath.Join(reportsDir, dumpName)
-	if abs, err := filepath.Abs(dumpPath); err == nil {
-		dumpPath = abs
-	}
-	if err := util.AtomicWriteFile(dumpPath, raw, 0o644, 0o755); err != nil {
-		return Result{}, fmt.Errorf("write slim dump %s: %w", dumpPath, err)
+	tsPrefix := fmt.Sprintf("slim-%s-%06d", now.Format("20060102-150405"), now.Nanosecond()/1000)
+	dumpPath, err := util.AtomicWriteUniqueFile(reportsDir, func(randHex string) string {
+		return fmt.Sprintf("%s-%s-%s.log", tsPrefix, randHex, label)
+	}, raw, 0o600, 0o700)
+	if err != nil {
+		return Result{}, fmt.Errorf("write slim dump in %s: %w", reportsDir, err)
 	}
 
 	cleanLines := util.SplitLines(util.StripANSI(string(raw)))

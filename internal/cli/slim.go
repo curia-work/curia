@@ -31,7 +31,9 @@ type slimCLIArgs struct {
 	help     bool
 	maxBytes int
 	head     int
+	hasHead  bool
 	tail     int
+	hasTail  bool
 	label    string
 	hasLabel bool
 	cmdMode  bool
@@ -105,6 +107,7 @@ func parseSlimArgs(args []string) (*slimCLIArgs, error) {
 					return nil, fmt.Errorf("invalid --head %q (expected >= 0)", v)
 				}
 				res.head = n
+				res.hasHead = true
 			case "tail":
 				v, err := readVal()
 				if err != nil {
@@ -115,6 +118,7 @@ func parseSlimArgs(args []string) (*slimCLIArgs, error) {
 					return nil, fmt.Errorf("invalid --tail %q (expected >= 0)", v)
 				}
 				res.tail = n
+				res.hasTail = true
 			case "label":
 				v, err := readVal()
 				if err != nil {
@@ -186,12 +190,14 @@ func runSlim(args []string) int {
 	}
 
 	res, err := slim.Process(raw, slim.Options{
-		Home:      home,
-		MaxBytes:  pa.maxBytes,
-		HeadLines: pa.head,
-		TailLines: pa.tail,
-		Label:     pa.label,
-		Zh:        cfg.IsZh(),
+		Home:         home,
+		MaxBytes:     pa.maxBytes,
+		HeadLines:    pa.head,
+		HeadLinesSet: pa.hasHead,
+		TailLines:    pa.tail,
+		TailLinesSet: pa.hasTail,
+		Label:        pa.label,
+		Zh:           cfg.IsZh(),
 	})
 	if err != nil {
 		// Fail-open: never hide output if dump file cannot be written.

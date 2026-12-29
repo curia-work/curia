@@ -3,6 +3,8 @@ package uds
 import (
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +240,150 @@ func TestReportDigestThresholdOverridesAndCompactStatus(t *testing.T) {
 	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
 		if strings.HasSuffix(line, " ") {
 			t.Fatalf("status line has trailing whitespace: %q", line)
+		}
+	}
+}
+
+func TestParseReportAnchoringAndNoTypeOverwrite(t *testing.T) {
+	body := strings.Join([]string{
+		"TYPE: NEED_DECISION",
+		"DID: 排查上下文瘦身配置与代码片段",
+		"RESULT:",
+		"配置样例：",
+		`  type: "slim"`,
+		"  result: ok",
+		"```yaml",
+		"type: foo",
+		"result: bar",
+		"```",
+		"引用日志里也有一行列首大写 TYPE：",
+		"TYPE: PROGRESS",
+		"其余上下文行仍属于 RESULT。",
+		"ASK: 请选择方案：",
+		"A: 严格列首大写锚定（推荐）",
+		"B: 兼容旧格式",
+	}, "\n")
+
+	parsed := ParseReport(body)
+	if got := ReportType(parsed); got != "NEED_DECISION" {
+		t.Fatalf("ReportType = %q, want NEED_DECISION (parsed[TYPE]=%q)", got, parsed["TYPE"])
+	}
+	if parsed["TYPE"] != "NEED_DECISION" {
+		t.Fatalf("parsed[TYPE] = %q, want NEED_DECISION", parsed["TYPE"])
+	}
+	for _, mustInResult := range []string{
+		`  type: "slim"`,
+		"  result: ok",
+		"type: foo",
+		"TYPE: PROGRESS",
+		"其余上下文行仍属于 RESULT。",
+	} {
+		if !strings.Contains(parsed["RESULT"], mustInResult) {
+			t.Fatalf("parsed[RESULT] missing %q:\n%s", mustInResult, parsed["RESULT"])
+		}
+	}
+	for _, mustInAsk := range []string{
+		"请选择方案：",
+		"A: 严格列首大写锚定（推荐）",
+		"B: 兼容旧格式",
+	} {
+		if !strings.Contains(parsed["ASK"], mustInAsk) {
+			t.Fatalf("parsed[ASK] missing %q:\n%s", mustInAsk, parsed["ASK"])
+		}
+	}
+
+	// End-to-end through ReportSubmit + reportDigest: TYPE stays NEED_DECISION and ASK survives intact.
+	home := setupReportTestHome(t, `{"language":"zh","secretary_agent":"agy"}`)
+	svc := NewService(home)
+	defer svc.Close()
+	svc.HasActiveWatcher = func(string) bool { return true }
+
+	longBody := body + "\n" + strings.Repeat("补充选项说明行。\n", 15)
+	res, errCode, errMsg, code := svc.ReportSubmit("w-slim", longBody, "conv-w-slim")
+	if errCode != "" || code != 0 {
+		t.Fatalf("ReportSubmit failed: code=%d errCode=%s msg=%s", code, errCode, errMsg)
+	}
+	if gotType, _ := res["type"].(string); gotType != "NEED_DECISION" {
+		t.Fatalf("ReportSubmit type = %q, want NEED_DECISION", gotType)
+	}
+	st, err := svc.UMB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs, err := st.ListEvents("secretary", []string{"new"}, 0, 10)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("expected 1 UMB event, got len=%d err=%v", len(evs), err)
+	}
+	if !strings.Contains(evs[0].Text, "TYPE: NEED_DECISION") ||
+		!strings.Contains(evs[0].Text, "A: 严格列首大写锚定（推荐）") ||
+		!strings.Contains(evs[0].Text, "B: 兼容旧格式") {
+		t.Fatalf("delivered NEED_DECISION event lost TYPE or ASK:\n%s", evs[0].Text)
+	}
+}
+
+func TestReportDigestPermissionsAndFixedTimestampCollisionFree(t *testing.T) {
+	home := setupReportTestHome(t, `{"language":"zh","secretary_agent":"agy","report_slim_max_lines":4}`)
+	svc := NewService(home)
+	defer svc.Close()
+	svc.HasActiveWatcher = func(string) bool { return true }
+
+	// 123456789 ns -> real 6-digit microseconds must be 123456 (NOT 456789 from UnixNano()%1e6).
+	fixedNow := time.Date(2026, 12, 29, 17, 30, 0, 123456789, time.UTC)
+	svc.Now = func() time.Time { return fixedNow }
+
+	body1 := "TYPE: DONE\nDID: first report\nRESULT:\n" + strings.Repeat("first-payload-line\n", 8)
+	body2 := "TYPE: DONE\nDID: second report\nRESULT:\n" + strings.Repeat("second-payload-line\n", 8)
+
+	res1, errCode, errMsg, code := svc.ReportSubmit("w-slim", body1, "conv-w-slim")
+	if errCode != "" || code != 0 {
+		t.Fatalf("first ReportSubmit failed: %d %s %s", code, errCode, errMsg)
+	}
+	res2, errCode, errMsg, code := svc.ReportSubmit("w-slim", body2, "conv-w-slim")
+	if errCode != "" || code != 0 {
+		t.Fatalf("second ReportSubmit failed: %d %s %s", code, errCode, errMsg)
+	}
+
+	dp1, _ := res1["digest_path"].(string)
+	dp2, _ := res2["digest_path"].(string)
+	if dp1 == "" || dp2 == "" {
+		t.Fatalf("expected both reports to offload, got dp1=%q dp2=%q", dp1, dp2)
+	}
+	if dp1 == dp2 {
+		t.Fatalf("fixed-timestamp offloads collided on same path: %q", dp1)
+	}
+
+	nameRe := regexp.MustCompile(`^w-slim-report-20261229-173000-123456-[0-9a-f]{8}\.md$`)
+	for _, dp := range []string{dp1, dp2} {
+		if !nameRe.MatchString(filepath.Base(dp)) {
+			t.Fatalf("unexpected offload filename %q (want %s)", filepath.Base(dp), nameRe.String())
+		}
+	}
+
+	raw1, err := os.ReadFile(dp1)
+	if err != nil || strings.TrimSpace(string(raw1)) != strings.TrimSpace(body1) {
+		t.Fatalf("first offloaded report overwritten or corrupted: err=%v got=%q", err, string(raw1))
+	}
+	raw2, err := os.ReadFile(dp2)
+	if err != nil || strings.TrimSpace(string(raw2)) != strings.TrimSpace(body2) {
+		t.Fatalf("second offloaded report corrupted: err=%v got=%q", err, string(raw2))
+	}
+
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(filepath.Join(home, "reports"))
+		if err != nil {
+			t.Fatalf("stat reports dir: %v", err)
+		}
+		if dirPerm := dirInfo.Mode().Perm(); dirPerm != 0o700 || dirPerm&0o077 != 0 {
+			t.Fatalf("reports dir perm = %04o, want 0700 (no group/other bits)", dirPerm)
+		}
+		for _, p := range []string{dp1, dp2, filepath.Join(home, "reports", "w-slim.log")} {
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("stat %s: %v", p, err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o600 || perm&0o077 != 0 {
+				t.Fatalf("file %s perm = %04o, want 0600 (no group/other bits)", p, perm)
+			}
 		}
 	}
 }

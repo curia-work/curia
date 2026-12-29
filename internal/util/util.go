@@ -115,6 +115,106 @@ func AtomicWriteFile(path string, data []byte, perm, dirPerm os.FileMode) error 
 	return nil
 }
 
+func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// AtomicWriteNewFile atomically writes data to path without overwriting an
+// existing file. It stages into a temp file created with O_CREATE|O_EXCL and
+// perm (respecting process umask), fsyncs, and publishes via os.Link so any
+// pre-existing path returns os.ErrExist untouched. On filesystems that do not
+// support hard links, it falls back to O_CREATE|O_EXCL directly.
+func AtomicWriteNewFile(path string, data []byte, perm, dirPerm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if dirPerm == 0 {
+		dirPerm = 0o700
+	}
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
+	}
+	var rnd [6]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.%d.%s.tmp", filepath.Base(path), os.Getpid(), hex.EncodeToString(rnd[:])))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Link(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EINVAL) {
+			return writeFileExclusive(path, data, perm)
+		}
+		return err
+	}
+	_ = os.Remove(tmp)
+	return nil
+}
+
+// AtomicWriteUniqueFile creates a uniquely named new file in dir using
+// makeName(randHex) (4 random bytes = 8 lowercase hex chars) without ever
+// overwriting an existing file. It retries with fresh randomness on os.ErrExist
+// and returns the absolute path of the written file.
+func AtomicWriteUniqueFile(dir string, makeName func(randHex string) string, data []byte, perm, dirPerm os.FileMode) (string, error) {
+	const maxAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var rnd [4]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", err
+		}
+		p := filepath.Join(dir, makeName(hex.EncodeToString(rnd[:])))
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		err := AtomicWriteNewFile(p, data, perm, dirPerm)
+		if err == nil {
+			return p, nil
+		}
+		lastErr = err
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("create unique file in %s after %d attempts: %w", dir, maxAttempts, lastErr)
+}
+
 // PIDAlive returns true if pid exists and is not a Linux zombie ('Z').
 func PIDAlive(pid int) bool {
 	if pid <= 0 {

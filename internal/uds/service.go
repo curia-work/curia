@@ -33,7 +33,7 @@ const (
 )
 
 var (
-	reportKeyRe  = regexp.MustCompile(`(?i)^\s*(TYPE|DID|RESULT|DECISIONS|NEXT|ASK|ISSUE|NOTIFY|TODO)\s*[:：]\s?(.*)$`)
+	reportKeyRe  = regexp.MustCompile(`^(TYPE|DID|RESULT|DECISIONS|NEXT|ASK|ISSUE|NOTIFY|TODO)\s*[:：]\s?(.*)$`)
 	typeWordRe   = regexp.MustCompile(`^[A-Za-z_]+`)
 	noNewDoneRe  = regexp.MustCompile(`(?i)无新增(?:变更|改动)|无新(?:增)?(?:改动|变更)|无变更|没有(?:新的?)?(?:改动|变更)|no (?:new|further) changes?|nothing new|no changes? (?:made|since)`)
 	modelCmdRe   = regexp.MustCompile(`^/model\b`)
@@ -58,6 +58,16 @@ type Service struct {
 
 	// Optional hook supplied by UDS Server so Report can detect an active in-process watcher.
 	HasActiveWatcher func(owner string) bool
+
+	// Optional clock override for deterministic unit tests; defaults to time.Now.
+	Now func() time.Time
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 // NewService creates a Service for home.
@@ -656,12 +666,31 @@ func (s *Service) readOpenReminders() []map[string]any {
 func ParseReport(text string) map[string]string {
 	fields := map[string]string{}
 	curKey := ""
+	hasValidType := false
+	isValidType := func(v string) bool {
+		m := typeWordRe.FindString(strings.TrimSpace(v))
+		return m != "" && strings.ToUpper(m) != "UNTYPED"
+	}
 	for _, line := range queue.SplitLines(text) {
 		if m := reportKeyRe.FindStringSubmatch(line); len(m) == 3 {
-			curKey = strings.ToUpper(m[1])
-			fields[curKey] = m[2]
+			key := m[1]
+			val := m[2]
+			if key == "TYPE" && hasValidType {
+				if curKey != "" && curKey != "TYPE" {
+					fields[curKey] += "\n" + line
+				}
+				continue
+			}
+			curKey = key
+			fields[curKey] = val
+			if key == "TYPE" && isValidType(val) {
+				hasValidType = true
+			}
 		} else if curKey != "" {
 			fields[curKey] += "\n" + line
+			if curKey == "TYPE" && !hasValidType && isValidType(fields[curKey]) {
+				hasValidType = true
+			}
 		}
 	}
 	for k, v := range fields {
@@ -689,10 +718,10 @@ func reportNotifyText(r map[string]string) string {
 
 func (s *Service) appendLog(name, direction, text string) error {
 	dir := filepath.Join(s.Home, "reports")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -823,12 +852,12 @@ func (s *Service) reportDigest(name, text, typ string, r map[string]string, zh b
 	}
 
 	dir := filepath.Join(s.Home, "reports")
-	now := time.Now()
-	p := filepath.Join(dir, fmt.Sprintf("%s-report-%s-%06d.md", sanitizeReportFilename(name), now.Format("20060102-150405"), now.UnixNano()%1e6))
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
-	}
-	if err := util.AtomicWriteFile(p, []byte(text+"\n"), 0o644, 0o755); err != nil {
+	now := s.now()
+	prefix := fmt.Sprintf("%s-report-%s-%06d", sanitizeReportFilename(name), now.Format("20060102-150405"), now.Nanosecond()/1000)
+	p, err := util.AtomicWriteUniqueFile(dir, func(randHex string) string {
+		return fmt.Sprintf("%s-%s.md", prefix, randHex)
+	}, []byte(text+"\n"), 0o600, 0o700)
+	if err != nil {
 		// Fail-open to inline text if disk write fails so no information is ever lost.
 		return text, ""
 	}
