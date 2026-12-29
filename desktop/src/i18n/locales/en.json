@@ -11,6 +11,7 @@
   "common.back": "Back",
   "common.copy": "Copy",
   "common.copied": "Copied",
+  "common.copyFailed": "Copy failed",
   "common.switch": "Switch",
   "common.expand": "Expand",
   "common.collapse": "Collapse",
@@ -527,6 +528,7 @@
   "annotation.placeholder": "Write annotation (Enter to add, Shift+Enter newline, Ctrl/Cmd+V paste image)...",
   "annotation.copyQuoteTitle": "Copy selected text (Ctrl/Cmd+C)",
   "annotation.copiedTitle": "Copied",
+  "annotation.copyFailed": "Copy failed. Check clipboard permission or copy manually.",
   "annotation.hint": "Enter to add · Shift+Enter newline · Esc cancel",
   "annotation.addToTray": "Add to Draft Tray",
 
@@ -888,6 +890,7 @@
   "toast.simFailed": "Failed to start simulation: {error}",
   "toast.reviewSubmitted": "Sent {count} review item(s) to {target}",
   "toast.copiedAttachCmd": "Copied attach command: {cmd}",
+  "toast.copyFailed": "Failed to copy to clipboard",
   "toast.noServerConnected": "No available server connected",
   "toast.memoryTidyDispatchedRotate": "Notified secretary to tidy memory and rotate to a fresh session once done",
   "toast.memoryTidyDispatchedKeepWithWorkers": "Detected {count} running task(s); notified secretary to tidy memory (keeping current session)",

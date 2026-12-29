@@ -11,6 +11,7 @@
   "common.back": "返回",
   "common.copy": "复制",
   "common.copied": "已复制",
+  "common.copyFailed": "复制失败",
   "common.switch": "切换",
   "common.expand": "展开",
   "common.collapse": "收起",
@@ -527,6 +528,7 @@
   "annotation.placeholder": "输入批注意见（Enter 加入草稿箱，Shift+Enter 换行，Ctrl/Cmd+V 贴图）...",
   "annotation.copyQuoteTitle": "复制选中原文 (Ctrl/Cmd+C)",
   "annotation.copiedTitle": "已复制原文",
+  "annotation.copyFailed": "复制失败，请检查系统剪贴板权限或手动复制",
   "annotation.hint": "Enter 提交 · Shift+Enter 换行 · Esc 取消",
   "annotation.addToTray": "加入批注草稿箱",
 
@@ -888,6 +890,7 @@
   "toast.simFailed": "启动模拟演练失败：{error}",
   "toast.reviewSubmitted": "已打包发送 {count} 条批注至 {target}",
   "toast.copiedAttachCmd": "已复制连接命令：{cmd}",
+  "toast.copyFailed": "复制到剪贴板失败",
   "toast.noServerConnected": "当前未连接到可用服务器",
   "toast.memoryTidyDispatchedRotate": "已通知秘书整理记忆，完成后自动换新会话",
   "toast.memoryTidyDispatchedKeepWithWorkers": "检测到 {count} 个在跑任务，已通知秘书整理记忆（暂不换会话）",

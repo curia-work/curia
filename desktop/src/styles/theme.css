@@ -3336,6 +3336,10 @@ button {
   color: var(--green);
 }
 
+.selection-popover-icon-btn.is-copy-failed {
+  color: var(--red);
+}
+
 .composer-textarea.selection-popover-textarea {
   height: auto;
   min-height: 52px;
@@ -3370,6 +3374,11 @@ button {
 
 .selection-popover-hint.is-copied {
   color: var(--green);
+  font-weight: 500;
+}
+
+.selection-popover-hint.is-copy-failed {
+  color: var(--red);
   font-weight: 500;
 }
 

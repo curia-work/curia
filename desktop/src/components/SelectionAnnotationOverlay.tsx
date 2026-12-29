@@ -13,6 +13,7 @@ import {
   hasClipboardImageData,
   uploadAttachmentList,
 } from '../utils/attachments';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 export interface PendingSelection {
   anchor: CommentAnchor;
@@ -40,84 +41,6 @@ const TOP_SAFE_MARGIN = 54;
 const BOTTOM_STATUSBAR_MARGIN = 36; // 28px bottom status bar + 8px breathing gap
 const EDGE_MARGIN = 16;
 const DEFAULT_POPOVER_WIDTH = 384;
-
-function copyViaLegacyExecCommand(text: string): boolean {
-  if (typeof document === 'undefined' || !document.body) return false;
-  if (typeof document.execCommand !== 'function') return false;
-
-  const activeEl = document.activeElement as HTMLElement | null;
-  const prevSelectionStart =
-    activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
-      ? activeEl.selectionStart
-      : null;
-  const prevSelectionEnd =
-    activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
-      ? activeEl.selectionEnd
-      : null;
-
-  const helper = document.createElement('textarea');
-  helper.value = text;
-  helper.setAttribute('readonly', '');
-  helper.style.position = 'fixed';
-  helper.style.top = '-9999px';
-  helper.style.left = '-9999px';
-  helper.style.opacity = '0';
-  helper.style.pointerEvents = 'none';
-  document.body.appendChild(helper);
-
-  let copied = false;
-  try {
-    helper.focus({ preventScroll: true });
-    helper.select();
-    helper.setSelectionRange(0, text.length);
-    copied = Boolean(document.execCommand('copy'));
-  } catch {
-    copied = false;
-  } finally {
-    if (helper.parentNode) {
-      helper.parentNode.removeChild(helper);
-    }
-    if (activeEl && activeEl.isConnected && typeof activeEl.focus === 'function') {
-      activeEl.focus({ preventScroll: true });
-      if (
-        (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) &&
-        prevSelectionStart !== null &&
-        prevSelectionEnd !== null
-      ) {
-        try {
-          activeEl.setSelectionRange(prevSelectionStart, prevSelectionEnd);
-        } catch {
-          // Ignore selection restore errors
-        }
-      }
-    }
-  }
-  return copied;
-}
-
-async function copyQuoteTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  const bridge = getDesktopBridge();
-  if (bridge.isElectron && typeof bridge.writeClipboardText === 'function') {
-    try {
-      const res = await bridge.writeClipboardText(text);
-      if (!res || res.ok !== false) {
-        return true;
-      }
-    } catch {
-      // Fall through to browser Clipboard API
-    }
-  }
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to legacy execCommand('copy') fallback
-    }
-  }
-  return copyViaLegacyExecCommand(text);
-}
 
 function isScrollbarMouseDown(e: MouseEvent): boolean {
   const target = e.target;
@@ -182,7 +105,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   const { t } = useI18n();
   const [commentText, setCommentText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [measuredHeight, setMeasuredHeight] = useState(0);
   const popoverRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -217,7 +140,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   useEffect(() => {
     setCommentText('');
     setAttachments([]);
-    setCopied(false);
+    setCopyState('idle');
     isComposingRef.current = false;
     clearCopyTimer();
 
@@ -306,21 +229,24 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
     onAddAnnotation(pending.anchor, commentText.trim(), attachments);
     setCommentText('');
     setAttachments([]);
-    setCopied(false);
+    setCopyState('idle');
     onDismiss();
   };
 
   const handleCopyQuote = async () => {
-    const ok = await copyQuoteTextToClipboard(quoteExact);
-    if (!ok || !mountedRef.current) return;
-    setCopied(true);
+    const ok = await copyTextToClipboard(quoteExact);
+    if (!mountedRef.current) return;
+    setCopyState(ok ? 'copied' : 'failed');
     clearCopyTimer();
-    copyTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) {
-        setCopied(false);
-      }
-      copyTimerRef.current = null;
-    }, 1400);
+    copyTimerRef.current = setTimeout(
+      () => {
+        if (mountedRef.current) {
+          setCopyState('idle');
+        }
+        copyTimerRef.current = null;
+      },
+      ok ? 1400 : 2400,
+    );
   };
 
   const handlePaste = async (e: React.ClipboardEvent) => {
@@ -402,6 +328,9 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
     }
   };
 
+  const copied = copyState === 'copied';
+  const copyFailed = copyState === 'failed';
+
   return (
     <div
       ref={popoverRef}
@@ -421,13 +350,21 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
           <button
             type="button"
             className={`btn btn-ghost btn-sm selection-popover-icon-btn ${
-              copied ? 'is-copied' : ''
+              copied ? 'is-copied' : copyFailed ? 'is-copy-failed' : ''
             }`}
             aria-label={
-              copied ? t('annotation.copiedTitle') : t('annotation.copyQuoteTitle')
+              copied
+                ? t('annotation.copiedTitle')
+                : copyFailed
+                  ? t('common.copyFailed')
+                  : t('annotation.copyQuoteTitle')
             }
             title={
-              copied ? t('annotation.copiedTitle') : t('annotation.copyQuoteTitle')
+              copied
+                ? t('annotation.copiedTitle')
+                : copyFailed
+                  ? t('annotation.copyFailed')
+                  : t('annotation.copyQuoteTitle')
             }
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
@@ -487,10 +424,16 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
 
       <div className="selection-popover-footer">
         <span
-          className={`selection-popover-hint ${copied ? 'is-copied' : ''}`}
+          className={`selection-popover-hint ${
+            copied ? 'is-copied' : copyFailed ? 'is-copy-failed' : ''
+          }`}
           aria-live="polite"
         >
-          {copied ? t('annotation.copiedTitle') : t('annotation.hint')}
+          {copied
+            ? t('annotation.copiedTitle')
+            : copyFailed
+              ? t('annotation.copyFailed')
+              : t('annotation.hint')}
         </span>
         <div className="selection-popover-actions">
           <button type="button" className="btn btn-sm" onClick={onDismiss}>

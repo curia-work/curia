@@ -93,8 +93,8 @@ pub fn read_clipboard_image(app: AppHandle) -> Result<Option<ClipboardImageResul
 }
 
 #[tauri::command]
-pub fn write_clipboard_text(app: AppHandle, text: String) -> Result<bool, String> {
-    app.clipboard().write_text(text).map(|_| true).map_err(|e| e.to_string())
+pub async fn write_clipboard_text(app: AppHandle, text: String) -> Result<bool, String> {
+    crate::clipboard::write_clipboard_text(app, text).await
 }
 
 #[tauri::command]

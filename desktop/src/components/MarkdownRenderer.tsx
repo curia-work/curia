@@ -4,6 +4,7 @@ import { Check, Copy } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getDesktopBridge } from '../api/bridge';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { useI18n } from '../i18n';
 import { formatMessageMarkdown } from '../utils/messageFormatting';
 import { isSafeExternalHttpUrl } from '../utils/url';
@@ -64,11 +65,14 @@ export function parseFencedCodeBlock(
 
 const HighlightedCodeBlockImpl: React.FC<CodeBlockProps> = ({ language, code }) => {
   const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const mountedRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
       }
@@ -87,15 +91,21 @@ const HighlightedCodeBlockImpl: React.FC<CodeBlockProps> = ({ language, code }) 
   }, [code, language]);
 
   const handleCopy = useCallback(async () => {
-    await getDesktopBridge().writeClipboardText(code);
-    setCopied(true);
+    const ok = await copyTextToClipboard(code);
+    if (!mountedRef.current) return;
+    setCopyState(ok ? 'copied' : 'failed');
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
     }
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1500);
+    copyTimerRef.current = setTimeout(
+      () => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopyState('idle');
+        }
+      },
+      ok ? 1500 : 2400,
+    );
   }, [code]);
 
   return (
@@ -108,8 +118,14 @@ const HighlightedCodeBlockImpl: React.FC<CodeBlockProps> = ({ language, code }) 
           onClick={() => void handleCopy()}
           aria-label={t('markdown.copyCodeAria')}
         >
-          {copied ? <Check size={13} /> : <Copy size={13} />}
-          <span>{copied ? t('common.copied') : t('common.copy')}</span>
+          {copyState === 'copied' ? <Check size={13} /> : <Copy size={13} />}
+          <span>
+            {copyState === 'copied'
+              ? t('common.copied')
+              : copyState === 'failed'
+                ? t('common.copyFailed')
+                : t('common.copy')}
+          </span>
         </button>
       </div>
       <pre>

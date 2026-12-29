@@ -17,6 +17,7 @@ import type {
   WorkbenchDesktopBridge,
 } from '../types/protocol';
 import { createTauriBridge, isTauriRuntime } from './tauriBridge';
+import { copyViaLegacyExecCommand } from '../utils/clipboard';
 
 const STORAGE_KEY = 'curia.desktop.servers.v1';
 const ACTIVE_SERVER_STORAGE_KEY = 'curia.desktop.active_server_id';
@@ -522,10 +523,18 @@ export function createBrowserBridge(
     },
 
     async writeClipboardText(text: string) {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
+      if (!text) {
+        return { ok: false };
       }
-      return { ok: true };
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return { ok: true };
+        } catch {
+          // Fall through to legacy execCommand('copy') fallback
+        }
+      }
+      return { ok: copyViaLegacyExecCommand(text) };
     },
 
     async pickFiles(): Promise<PickedFileAttachment[]> {
