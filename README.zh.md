@@ -127,10 +127,41 @@ curia notice add --from W "..."   # 登记待办事项
 curia queue list|add|move|doctor  # 管理决策队列
 curia memory search|doctor|brief  # BM25 记忆检索与项目简报
 curia history search|tail|reindex # 检索按月分片的归档历史
+curia sync [init|status|push|pull] # 通过私有 Git 仓库多设备同步个人手册、记忆与轻量状态
 curia plugin list|info|doctor     # 管理 ~/.curia/plugins/ 外部插件
 curia sim claude happy            # 启动零订阅纯 Go 模拟 worker
 curia watchdog [--repair]         # 检查或修复后台 watchdog
 ```
+
+## 多设备私有 Git 同步与个人工作手册
+
+通过你自己的**私有 Git 仓库**在多台设备间同步个人工作手册、长期记忆、教训、笔记与轻量队列，本地优先、零云端托管（完整指南见 [`docs/git-sync.md`](docs/git-sync.md)）。
+
+### 3 步快速上手
+
+```sh
+# 1. 在 GitHub / GitLab / 自建 Git 上新建一个空的私有仓库（例如 curia-memory）
+# 2. 在 $CURIA_HOME 初始化同步（自动写入严格白名单 .gitignore）
+curia sync init git@github.com:<you>/curia-memory.git
+# 3. 先预演检查将要同步的文件，确认无误后一键双向同步
+curia sync push --dry-run
+curia sync
+```
+
+在第二台设备上执行 `curia sync init <remote-url>` 后运行 `curia sync pull` 即可安全拉取（本地 `config.json` 与凭据完全不受影响），日常统一执行 `curia sync` 即可双向同步。其他子命令：`curia sync status`、`curia sync push [-m "msg"] [--dry-run] [--force]`、`curia sync pull [--rebase|--no-rebase]`。
+
+### 严格白名单与硬隔离边界
+
+`$CURIA_HOME/.gitignore` 首行即为 `*`（默认忽略一切），仅显式放行白名单，并在每次 `push` 前执行内置敏感信息静态防呆扫描（检测私钥头 `BEGIN ... PRIVATE KEY` 与常见 API token 如 `ghp_` / `gho_` / `sk-` / `AKIA` 等，命中即中止提交并指出文件名与行号；`--force` 仅用于跳过确认误报，**绝不绕过白名单隔离**）：
+
+| 同步白名单（仅同步这些文件） | 硬隔离目录/文件（绝不同步） |
+|---|---|
+| `handbook.md`、`memory/**/*.md`（含 `INDEX.md`）、`lessons.md`、`secretary-notes.md`、`queue.md`、`notices.md`、`history/INDEX.md`、`.gitignore` | `secrets/`、`*.env`、`*.token`、`*.key`、`*.pem`、`config.json`、`daemon.*`、`agy-quota.json`、`usage.json`、`workers/`、`work/`、`attachments/`、`backups/`、`logs/`、`reports/`、`reviews/`、`*.db`、`*.sqlite*` |
+
+### 个人工作手册（`~/.curia/handbook.md`）分层优先级
+
+- **生效优先级**：`$CURIA_HOME/handbook.md`（用户个人工作手册，私有同步） > 外部插件 prompt 注入 > 开源通用默认手册 `prompts/secretary.md`。
+- **自动加载、零侵入**：当 `~/.curia/handbook.md` 存在且非空时，秘书启动与上下文注入（Claude Code 与 `agy` 均支持）自动附加并标注为高于通用默认值，**无需修改 `GEMINI.md`**；文件不存在或为空时零影响、零报错。更新 `handbook.md` 后运行 `curia --restart` 即可立即重载生效。
 
 ## 外部插件
 

@@ -13,7 +13,7 @@ import (
 var Version = "1.0.0-go"
 
 const helpText = `usage: curia [-h] [-V]
-             {init,setup,install,doctor,config,start,daemon,ui,run,spawn,host,host-check,remote-agent,remote-mux,view,attach,status,statusline,health,uds-serve,budget,cost,log,interrupt,close,leftovers,peek,sessions,adopt,shelve,wake,redir,rename,remind,watchdog,watch,silent,show,stale,dnd,discuss,notice,queue,dashboard,sidebar,review,report,send,model,delegate,wait,lifecycle,archive,history,memory,insights,sim,lesson,resurrect-hook,hook,plugin}
+             {init,setup,install,doctor,config,sync,start,daemon,ui,run,spawn,host,host-check,remote-agent,remote-mux,view,attach,status,statusline,health,uds-serve,budget,cost,log,interrupt,close,leftovers,peek,sessions,adopt,shelve,wake,redir,rename,remind,watchdog,watch,silent,show,stale,dnd,discuss,notice,queue,dashboard,sidebar,review,report,send,model,delegate,wait,lifecycle,archive,history,memory,insights,sim,lesson,resurrect-hook,hook,plugin}
              ...
 
 curia — Attention is all you need. (Go single static binary)
@@ -23,6 +23,7 @@ Native Go commands (zero Python runtime):
   curia init|setup|install [--non-interactive] [--skip-trust] [--json]  initialize ~/.curia and workspace
   curia doctor [--json]             check state dir, config, tools, agents, plugins, and workspace trust
   curia config {show|path|get|set|unset|validate}  inspect or update config.json
+  curia sync [init|status|push|pull]  sync personal handbook, memory, notes & queues via private Git repo
   curia plugin {list|info|doctor|install|remove|grant|revoke|NAME ...}  manage external plugins (<home>/plugins/)
   curia daemon {start|stop|status|run|restart}  unified Go HTTP/WS/UDS daemon + embedded Workbench UI
   curia ui [--port P] [--no-open] [--app] [--daemon-url URL] [--dist-dir DIR]  launch Web/PWA Workbench UI
@@ -123,6 +124,8 @@ func Run(argv []string) int {
 		return runDoctor(rest)
 	case "config":
 		return runConfig(rest)
+	case "sync":
+		return runSync(rest)
 	case "plugin":
 		return runPlugin(rest)
 	case "start":
