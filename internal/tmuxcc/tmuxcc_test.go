@@ -788,3 +788,108 @@ func TestTmuxCCHasInteractiveClientGroupedSession(t *testing.T) {
 	}
 	t.Fatalf("expected HasInteractiveClient(%q)=false after grouped client detached", winID)
 }
+
+func TestTmuxCCSendRawBytesEscapeAndArrowKeys(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir, err := os.MkdirTemp("", "curia-cckeys-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	sockName := fmt.Sprintf("ck-%d", time.Now().UnixNano()%1000000)
+	sessName := "keys-test"
+	t.Cleanup(func() {
+		_ = KillIsolatedServer(tmpDir, sockName, sessName)
+		_ = os.RemoveAll(tmpDir)
+	})
+
+	client, err := StartLocal(LocalOptions{
+		Session:         sessName,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmpDir,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		_ = KillIsolatedServer(tmpDir, sockName, sessName)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	paneID, err := client.SendCommand(ctx, fmt.Sprintf("display-message -p -t %s %s", TmuxQuote(sessName), TmuxQuote("#{pane_id}")))
+	if err != nil {
+		t.Fatalf("resolve pane_id: %v", err)
+	}
+	paneID = strings.TrimSpace(paneID)
+
+	var mu sync.Mutex
+	var out bytes.Buffer
+	unsub, err := client.SubscribePaneOutput(ctx, paneID, func(_ string, data []byte) {
+		mu.Lock()
+		out.Write(data)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("SubscribePaneOutput: %v", err)
+	}
+	defer unsub()
+
+	// Run a zero-buffering raw TTY echo loop (`stty raw -echo; printf READY; exec cat`)
+	// so we synchronize deterministically on READY before sending Escape/Arrow sequences
+	// and assert exact byte-for-byte delivery across GNU, Alpine BusyBox, and macOS.
+	readerCmd := `stty raw -echo; printf READY; exec cat`
+	if _, err := client.SendCommand(ctx, fmt.Sprintf("respawn-pane -k -t %s %s", TmuxQuote(paneID), TmuxQuote(readerCmd))); err != nil {
+		t.Fatalf("respawn-pane raw echo: %v", err)
+	}
+
+	readyDeadline := time.Now().Add(4 * time.Second)
+	for {
+		mu.Lock()
+		ready := bytes.Contains(out.Bytes(), []byte("READY"))
+		mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(readyDeadline) {
+			mu.Lock()
+			t.Fatalf("timed out waiting for raw echo READY; got %q", out.Bytes())
+			mu.Unlock()
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Send: Escape (\x1b), ArrowUp (\x1b[A), App ArrowUp (\x1bOA), ArrowDown (\x1b[B), Shift+Tab (\x1b[Z), sentinel END
+	seqs := [][]byte{
+		{0x1b},
+		{0x1b, '[', 'A'},
+		{0x1b, 'O', 'A'},
+		{0x1b, '[', 'B'},
+		{0x1b, '[', 'Z'},
+		[]byte("END"),
+	}
+	for _, seq := range seqs {
+		if err := client.SendRawBytes(ctx, paneID, seq); err != nil {
+			t.Fatalf("SendRawBytes(%x): %v", seq, err)
+		}
+	}
+
+	wantSeq := []byte("\x1b\x1b[A\x1bOA\x1b[B\x1b[ZEND")
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		mu.Lock()
+		got := append([]byte(nil), out.Bytes()...)
+		mu.Unlock()
+		if bytes.Contains(got, wantSeq) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for raw Escape/Arrow bytes; got %x (%q), want substring %x", got, string(got), wantSeq)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}

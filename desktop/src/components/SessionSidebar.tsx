@@ -25,6 +25,11 @@ import {
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+import {
+  isEditableTarget,
+  isImeComposingEvent,
+  isTerminalTarget,
+} from '../utils/keyboard';
 import type { SessionStatus, SessionSummary } from '../types/protocol';
 
 export const STATUS_LABELS: Record<SessionStatus, string> = {
@@ -503,27 +508,52 @@ export const SessionSidebar: React.FC = React.memo(() => {
     );
   }, [orderedFlat.length]);
 
-  // j / k / Enter keyboard navigation when not typing in an input
+  // j / k / ArrowUp / ArrowDown / Enter keyboard navigation when not typing in an input or terminal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingEvent(e)) return;
+      if (isTerminalTarget(e.target)) return;
       const target = e.target as HTMLElement | null;
+      if (isEditableTarget(target)) {
+        return;
+      }
+      const st = useWorkbenchStore.getState();
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
+        st.commandPaletteOpen ||
+        st.settingsModalOpen ||
+        st.addServerModalOpen ||
+        st.memoryInsightsOpen ||
+        st.tidyMemoryDialogOpen ||
+        st.simModalOpen ||
+        st.modelPickerOpen
       ) {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === 'j') {
+      const inSidebar = Boolean(
+        target &&
+          typeof target.closest === 'function' &&
+          target.closest('.session-sidebar, .sidebar, [data-sidebar-nav="true"]'),
+      );
+
+      if (e.key === 'j' || (e.key === 'ArrowDown' && inSidebar)) {
         e.preventDefault();
         setFocusedIdx((prev) => Math.min(orderedFlat.length - 1, prev + 1));
-      } else if (e.key === 'k') {
+      } else if (e.key === 'k' || (e.key === 'ArrowUp' && inSidebar)) {
         e.preventDefault();
         setFocusedIdx((prev) => Math.max(0, prev - 1));
       } else if (e.key === 'Enter' && focusedIdx >= 0 && orderedFlat[focusedIdx]) {
+        if (
+          target &&
+          target !== document.body &&
+          target !== document.documentElement &&
+          !inSidebar &&
+          typeof target.closest === 'function' &&
+          target.closest('button, a, [role="button"], [role="tab"], [role="menuitem"]')
+        ) {
+          return;
+        }
         e.preventDefault();
         const item = orderedFlat[focusedIdx];
         void selectSession(item.serverId, item.session.name, { resetBreadcrumbs: true });
@@ -894,7 +924,11 @@ export const SessionSidebar: React.FC = React.memo(() => {
     !hasActiveSearch && !focusOnly && activeProjectGroups.length === 0;
 
   return (
-    <aside className="session-sidebar" aria-label={t('sidebar.ariaLabel')}>
+    <aside
+      className="session-sidebar"
+      data-sidebar-nav="true"
+      aria-label={t('sidebar.ariaLabel')}
+    >
       <div className="sidebar-header-top">
         <div className="sidebar-title-row">
           <div className="sidebar-title">

@@ -1818,11 +1818,15 @@ interface WorkbenchState {
     formatted_text?: string;
     full_markdown?: string;
   }>;
-  sendTuiAction: (keys: string[]) => Promise<void>;
+  sendTuiAction: (
+    keys: string[],
+    opts?: { toastMessage?: string; toastKind?: 'info' | 'success' | 'error'; clearPendingReply?: boolean },
+  ) => Promise<void>;
   sendTuiActionForSession: (
     serverId: string,
     sessionName: string,
     keys: string[],
+    opts?: { toastMessage?: string; toastKind?: 'info' | 'success' | 'error'; clearPendingReply?: boolean },
   ) => Promise<void>;
   answerDialog: (payload: SessionDialogAnswerRequest) => Promise<void>;
   answerDialogForSession: (
@@ -4321,18 +4325,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     return res;
   },
 
-  async sendTuiAction(keys) {
+  async sendTuiAction(keys, opts) {
     const { selectedServerId, activeSessionName } = get();
-    await get().sendTuiActionForSession(selectedServerId, activeSessionName, keys);
+    await get().sendTuiActionForSession(selectedServerId, activeSessionName, keys, opts);
   },
 
-  async sendTuiActionForSession(serverId, sessionName, keys) {
+  async sendTuiActionForSession(serverId, sessionName, keys, opts) {
     const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       const res = await client.sendTuiAction(sessionName, keys);
+      const key = sessionCacheKey(serverId, sessionName);
+      if (opts?.clearPendingReply) {
+        set((s) => ({
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        }));
+      }
       if (res?.tui_state) {
-        const key = sessionCacheKey(serverId, sessionName);
         const nextTui = res.tui_state;
         const effectiveDialog = nextTui.prompt_dialog ?? null;
         const curSess = get().servers[serverId]?.state?.sessions.find(
@@ -4406,8 +4415,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         });
       }
       get().showToast(
-        t('toast.tuiActionSent', { session: sessionName, keys: keys.join(' ') }),
-        'success',
+        opts?.toastMessage ??
+          t('toast.tuiActionSent', { session: sessionName, keys: keys.join(' ') }),
+        opts?.toastKind ?? 'success',
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

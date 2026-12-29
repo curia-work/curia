@@ -1330,3 +1330,90 @@ func TestWSShellImmediateExitReadyBeforeSingleExit(t *testing.T) {
 		t.Fatalf("received duplicate exit frame: %q", string(p))
 	}
 }
+
+func TestWSPTYForwardEscapeAndArrowKeysToTmuxPane(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmuxTmp, err := os.MkdirTemp("", "curia-wskeys-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	sockName := fmt.Sprintf("wk-%d", time.Now().UnixNano()%1000000)
+	sessName := fmt.Sprintf("wk-%d", time.Now().UnixNano()%100000)
+	t.Cleanup(func() {
+		_ = tmuxcc.KillIsolatedServer(tmuxTmp, sockName, sessName)
+		_ = os.RemoveAll(tmuxTmp)
+	})
+
+	client, err := tmuxcc.StartLocal(tmuxcc.LocalOptions{
+		Session:         sessName,
+		SocketName:      sockName,
+		TmuxTmpDir:      tmuxTmp,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("StartLocal: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		_ = tmuxcc.KillIsolatedServer(tmuxTmp, sockName, sessName)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	panes, err := client.ListPanes(ctx)
+	cancel()
+	if err != nil || len(panes) == 0 {
+		t.Fatalf("ListPanes: %v panes=%v", err, panes)
+	}
+	paneID := panes[0]
+
+	d := startTestDaemon(t, Options{TmuxBridge: client})
+	ws := dialTestWS(t, d.URL(), "/ws/pty/"+url.PathEscape(paneID)+"?token="+url.QueryEscape(d.Token)+"&cols=90&rows=28", nil)
+	defer ws.Close()
+
+	snap := ws.recvJSON(t, 4*time.Second)
+	if snap["type"] != "snapshot" {
+		t.Fatalf("expected initial snapshot, got %+v", snap)
+	}
+
+	// Respawn pane into raw echo mode and synchronize on READY before sending Escape/Arrow keys.
+	respawnCtx, respawnCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if _, err := client.SendCommand(respawnCtx, fmt.Sprintf("respawn-pane -k -t %s %s", tmuxcc.TmuxQuote(paneID), tmuxcc.TmuxQuote("stty raw -echo; printf READY; exec cat"))); err != nil {
+		respawnCancel()
+		t.Fatalf("respawn-pane raw echo: %v", err)
+	}
+	respawnCancel()
+
+	var raw strings.Builder
+	readyDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(readyDeadline) && !strings.Contains(raw.String(), "READY") {
+		msg := ws.recvJSON(t, 3*time.Second)
+		if msg["type"] == "output" {
+			raw.WriteString(fmt.Sprint(msg["data"]))
+		}
+	}
+	if !strings.Contains(raw.String(), "READY") {
+		t.Fatalf("timed out waiting for raw echo READY; got %q", raw.String())
+	}
+
+	inputs := []string{"\x1b", "\x1b[A", "\x1bOA", "\x1b[B", "\x1b[Z", "END"}
+	for _, seq := range inputs {
+		if err := ws.sendJSON(map[string]any{"type": "input", "data": seq}); err != nil {
+			t.Fatalf("sendJSON %q: %v", seq, err)
+		}
+	}
+
+	wantSeq := "\x1b\x1b[A\x1bOA\x1b[B\x1b[ZEND"
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(raw.String(), wantSeq) {
+			return
+		}
+		msg := ws.recvJSON(t, 3*time.Second)
+		if msg["type"] == "output" {
+			raw.WriteString(fmt.Sprint(msg["data"]))
+		}
+	}
+	t.Fatalf("timed out waiting for /ws/pty Escape/Arrow bytes; got %x (%q), want substring %x", []byte(raw.String()), raw.String(), []byte(wantSeq))
+}

@@ -131,6 +131,7 @@ interface ShellTabPaneProps {
   drawerVisible: boolean;
   drawerHeight: number;
   maximized: boolean;
+  focusNonce?: number;
 }
 
 const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
@@ -139,6 +140,7 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
   drawerVisible,
   drawerHeight,
   maximized,
+  focusNonce,
 }) => {
   const { t } = useI18n();
   const markShellTabExited = useWorkbenchStore((s) => s.markShellTabExited);
@@ -262,7 +264,11 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
                   .readText()
                   .then((text) => {
                     if (text && !cancelled) {
-                      stream.sendInput(text);
+                      if (typeof term.paste === 'function') {
+                        term.paste(text);
+                      } else {
+                        stream.sendInput(text);
+                      }
                     }
                   })
                   .catch(() => {});
@@ -413,7 +419,7 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
       }
       clearTimeout(timer);
     };
-  }, [drawerVisible, isActive, drawerHeight, maximized]);
+  }, [drawerVisible, isActive, drawerHeight, maximized, focusNonce]);
 
   return (
     <div
@@ -460,7 +466,21 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
       <div
         ref={mountRef}
         className="shell-mount"
-        onMouseDown={() => focusRef.current?.()}
+        data-terminal-surface="true"
+        onMouseDown={() => {
+          focusRef.current?.();
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              if (
+                mountRef.current &&
+                typeof document !== 'undefined' &&
+                !mountRef.current.contains(document.activeElement)
+              ) {
+                focusRef.current?.();
+              }
+            });
+          }
+        }}
       />
     </div>
   );
@@ -505,7 +525,12 @@ export const ShellDrawer: React.FC = () => {
   const [ptyConnState, setPtyConnState] = useState<PtyConnState>('connecting');
   const [ptyPaneSize, setPtyPaneSize] = useState<PtyPaneSizeInfo | null>(null);
   const [ptyReconnectNonce, setPtyReconnectNonce] = useState(0);
+  const [terminalFocusNonce, setTerminalFocusNonce] = useState(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const requestTerminalFocus = useCallback(() => {
+    setTerminalFocusNonce((n) => n + 1);
+  }, []);
 
   const handleWebglFallback = useCallback(() => {
     setPreferWebgl(false);
@@ -584,6 +609,15 @@ export const ShellDrawer: React.FC = () => {
   const isSessionTabActive = resolvedActiveShellId === null;
   const displaySessionName = activeSessionName || 'secretary';
 
+  const cycleTerminalTab = (delta: -1 | 1) => {
+    const tabIds: Array<string | null> = [null, ...shellTabs.map((t) => t.id)];
+    if (tabIds.length <= 1) return;
+    const curIdx = tabIds.indexOf(resolvedActiveShellId);
+    const nextIdx = (curIdx + delta + tabIds.length) % tabIds.length;
+    selectShellTab(tabIds[nextIdx]);
+    requestTerminalFocus();
+  };
+
   const sessionDotClass = !shellDrawerOpen || !isSessionTabActive
     ? 'idle'
     : ptyConnState === 'connected'
@@ -598,8 +632,28 @@ export const ShellDrawer: React.FC = () => {
         shellDrawerMaximized ? 'maximized' : 'bottom'
       } ${shellDrawerOpen ? '' : 'is-hidden'}`}
       data-testid="shell-drawer"
+      data-terminal-surface="true"
       aria-label={t('shell.ariaLabel')}
       aria-hidden={!shellDrawerOpen}
+      onKeyDown={(e) => {
+        if (
+          e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          shellTabs.length > 0
+        ) {
+          if (e.key === 'PageDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            cycleTerminalTab(1);
+          } else if (e.key === 'PageUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            cycleTerminalTab(-1);
+          }
+        }
+      }}
       style={
         shellDrawerOpen
           ? shellDrawerMaximized
@@ -633,11 +687,21 @@ export const ShellDrawer: React.FC = () => {
             className={`shell-tab session-tab ${isSessionTabActive ? 'active' : ''}`}
             data-testid="terminal-session-tab"
             title={t('terminal.sessionTabTitle', { session: displaySessionName })}
-            onClick={() => selectShellTab(null)}
+            onClick={() => {
+              selectShellTab(null);
+              requestTerminalFocus();
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 selectShellTab(null);
+                requestTerminalFocus();
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                cycleTerminalTab(1);
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                cycleTerminalTab(-1);
               }
             }}
           >
@@ -671,11 +735,21 @@ export const ShellDrawer: React.FC = () => {
                 }`}
                 data-testid={`shell-tab-${tab.id}`}
                 title={tabTooltip}
-                onClick={() => selectShellTab(tab.id)}
+                onClick={() => {
+                  selectShellTab(tab.id);
+                  requestTerminalFocus();
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     selectShellTab(tab.id);
+                    requestTerminalFocus();
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    cycleTerminalTab(1);
+                  } else if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    cycleTerminalTab(-1);
                   }
                 }}
               >
@@ -738,7 +812,10 @@ export const ShellDrawer: React.FC = () => {
                 type="button"
                 className="tag mono shell-renderer-btn"
                 title={t('terminal.rendererToggleTitle')}
-                onClick={() => setPreferWebgl((v) => !v)}
+                onClick={() => {
+                  setPreferWebgl((v) => !v);
+                  requestTerminalFocus();
+                }}
               >
                 {ptyRendererKind.toUpperCase()}
               </button>
@@ -765,7 +842,10 @@ export const ShellDrawer: React.FC = () => {
                   type="button"
                   className="btn btn-ghost btn-sm shell-action-btn"
                   title={t('terminal.reconnectTitle')}
-                  onClick={() => setPtyReconnectNonce((n) => n + 1)}
+                  onClick={() => {
+                    setPtyReconnectNonce((n) => n + 1);
+                    requestTerminalFocus();
+                  }}
                 >
                   <RefreshCw size={12} />
                   <span>{t('terminal.reconnect')}</span>
@@ -784,7 +864,10 @@ export const ShellDrawer: React.FC = () => {
             title={
               shellDrawerMaximized ? t('shell.restoreTitle') : t('shell.maximizeTitle')
             }
-            onClick={toggleShellDrawerMaximized}
+            onClick={() => {
+              toggleShellDrawerMaximized();
+              requestTerminalFocus();
+            }}
           >
             {shellDrawerMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
           </button>
@@ -815,6 +898,7 @@ export const ShellDrawer: React.FC = () => {
               preferWebgl={preferWebgl}
               reconnectNonce={ptyReconnectNonce}
               layoutKey={`${drawerHeight}:${shellDrawerMaximized ? 'max' : 'norm'}`}
+              focusNonce={terminalFocusNonce}
               onConnStateChange={setPtyConnState}
               onRendererKindChange={setPtyRendererKind}
               onWebglFallback={handleWebglFallback}
@@ -831,6 +915,7 @@ export const ShellDrawer: React.FC = () => {
             drawerVisible={shellDrawerOpen}
             drawerHeight={drawerHeight}
             maximized={shellDrawerMaximized}
+            focusNonce={terminalFocusNonce}
           />
         ))}
       </div>

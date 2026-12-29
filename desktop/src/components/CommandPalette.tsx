@@ -86,6 +86,20 @@ export const CommandPalette: React.FC = () => {
     }
   }, [commandPaletteOpen]);
 
+  useEffect(() => {
+    if (!commandPaletteOpen) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setCommandPaletteOpen(false);
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
+  }, [commandPaletteOpen, setCommandPaletteOpen]);
+
   const actions = useMemo<PaletteAction[]>(() => {
     const sessions = getAllVisibleSessions(servers, serverOrder, activeServerId).map(
       ({ serverId, serverName, session }): PaletteAction => {

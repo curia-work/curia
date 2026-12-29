@@ -60,6 +60,7 @@ export interface SessionPtyPaneProps {
   preferWebgl: boolean;
   reconnectNonce: number;
   layoutKey?: string | number;
+  focusNonce?: number;
   autoFocus?: boolean;
   onConnStateChange?: (state: PtyConnState) => void;
   onRendererKindChange?: (kind: PtyRendererKind) => void;
@@ -73,6 +74,7 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
   preferWebgl,
   reconnectNonce,
   layoutKey,
+  focusNonce,
   autoFocus = true,
   onConnStateChange,
   onRendererKindChange,
@@ -634,12 +636,41 @@ export const SessionPtyPane: React.FC<SessionPtyPaneProps> = React.memo(({
     return () => clearTimeout(timer);
   }, [layoutKey, triggerFit]);
 
+  // Explicitly return focus to xterm whenever parent tab/toolbar actions request it
+  useEffect(() => {
+    if (focusNonce === undefined || focusNonce === 0) return;
+    focusRef.current?.();
+    const rafId =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => focusRef.current?.())
+        : 0;
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [focusNonce]);
+
   return (
     <div
       ref={mountRef}
       className={`terminal-mount${paneLocked ? ' pane-locked' : ''}`}
       data-pane-locked={paneLocked ? 'true' : 'false'}
-      onMouseDown={() => focusRef.current?.()}
+      data-terminal-surface="true"
+      onMouseDown={() => {
+        focusRef.current?.();
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (
+              mountRef.current &&
+              typeof document !== 'undefined' &&
+              !mountRef.current.contains(document.activeElement)
+            ) {
+              focusRef.current?.();
+            }
+          });
+        }
+      }}
     />
   );
 });
@@ -667,6 +698,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
   const [paneSize, setPaneSize] = useState<PtyPaneSizeInfo | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [drawerHeight, setDrawerHeight] = useState<number>(readInitialDrawerHeight);
+  const [ptyFocusNonce, setPtyFocusNonce] = useState(0);
 
   const handleWebglFallback = useCallback(() => {
     setPreferWebgl(false);
@@ -733,6 +765,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
   return (
     <section
       className={`terminal-drawer ${mode === 'split' ? 'split' : 'bottom'}`}
+      data-terminal-surface="true"
       aria-label={t('terminal.ariaLabel')}
       style={mode === 'bottom' ? { height: `${drawerHeight}px` } : undefined}
     >
@@ -775,7 +808,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
               color: '#9aa5ba',
               cursor: 'pointer',
             }}
-            onClick={() => setPreferWebgl((v) => !v)}
+            onClick={() => {
+              setPreferWebgl((v) => !v);
+              setPtyFocusNonce((n) => n + 1);
+            }}
           >
             {rendererKind.toUpperCase()}
           </button>
@@ -842,6 +878,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
         preferWebgl={preferWebgl}
         reconnectNonce={reconnectNonce}
         layoutKey={`${mode}:${drawerHeight}`}
+        focusNonce={ptyFocusNonce}
         onConnStateChange={setConnState}
         onRendererKindChange={setRendererKind}
         onWebglFallback={handleWebglFallback}

@@ -40,6 +40,20 @@ export const AddServerModal: React.FC = () => {
       .catch(() => setSshHosts([]));
   }, [addServerModalOpen]);
 
+  useEffect(() => {
+    if (!addServerModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setAddServerModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [addServerModalOpen, setAddServerModalOpen]);
+
   if (!addServerModalOpen) return null;
 
   const applySshHost = (entry: SshHostEntry) => {
