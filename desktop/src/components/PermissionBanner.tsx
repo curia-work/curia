@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Loader2, ShieldAlert } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { TuiPromptDialog } from '../types/protocol';
+import { normalizeTuiKeys, type TuiKeyInput } from '../utils/tuiKeys';
 
 interface PermissionBannerProps {
   dialog: TuiPromptDialog;
@@ -19,8 +20,10 @@ export const PermissionBanner: React.FC<PermissionBannerProps> = ({
     setSubmittingIdx(null);
   }, [dialog.title, dialog.command_or_detail]);
 
-  const handleClick = async (idx: number, keys: string[]) => {
+  const handleClick = async (idx: number, rawKeys: TuiKeyInput) => {
     if (submittingIdx !== null) return;
+    const keys = normalizeTuiKeys(rawKeys);
+    if (keys.length === 0) return;
     setSubmittingIdx(idx);
     try {
       await onAction(keys);

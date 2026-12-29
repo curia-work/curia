@@ -46,6 +46,11 @@ import type {
   WsEventMessage,
 } from '../types/protocol';
 import { isAutoHandledWorkspaceTrustDialog } from '../utils/dialogNotifications';
+import {
+  normalizePromptDialog,
+  normalizeTuiKeys,
+  normalizeTuiState,
+} from '../utils/tuiKeys';
 
 export class DaemonHttpError extends Error {
   readonly status: number;
@@ -465,7 +470,14 @@ export function flattenSessionMetrics(session: SessionSummary): SessionSummary {
 }
 
 export function normalizeSessionStatus(rawSession: SessionSummary): SessionSummary {
-  const session = flattenSessionMetrics(rawSession);
+  const flattened = flattenSessionMetrics(rawSession);
+  const normalizedDialog = flattened.prompt_dialog
+    ? normalizePromptDialog(flattened.prompt_dialog)
+    : flattened.prompt_dialog;
+  const session =
+    normalizedDialog !== flattened.prompt_dialog
+      ? { ...flattened, prompt_dialog: normalizedDialog }
+      : flattened;
   const statusStr = String(session.status || '').trim().toLowerCase();
   const rawUpper = String(session.raw_state || '').trim().toUpperCase();
   const isAutoHandledDialog = Boolean(
@@ -748,10 +760,15 @@ export class HttpDaemonClient implements DaemonClient {
     if (opts?.after) qs.set('after', opts.after);
     if (opts?.limit) qs.set('limit', String(opts.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return this.request<SessionTurnsResponse>(
+    const res = await this.request<SessionTurnsResponse>(
       'GET',
       `/api/sessions/${encodeURIComponent(sessionName)}/turns${suffix}`,
     );
+    const nextTui = normalizeTuiState(res.tui_state);
+    if (nextTui && nextTui !== res.tui_state) {
+      return { ...res, tui_state: nextTui };
+    }
+    return res;
   }
 
   async getSessionInspector(sessionName: string): Promise<SessionInspector> {
@@ -839,22 +856,41 @@ export class HttpDaemonClient implements DaemonClient {
     sessionName: string,
     keys: string[],
   ): Promise<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }> {
-    return this.request<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }>(
+    const normalizedKeys = normalizeTuiKeys(keys);
+    const res = await this.request<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/tui-action`,
-      { keys },
+      { keys: normalizedKeys },
     );
+    return {
+      ...res,
+      ...(res.tui_state ? { tui_state: normalizeTuiState(res.tui_state) } : {}),
+      ...(res.prompt_dialog !== undefined
+        ? { prompt_dialog: normalizePromptDialog(res.prompt_dialog) }
+        : {}),
+    };
   }
 
   async answerSessionDialog(
     sessionName: string,
     payload: SessionDialogAnswerRequest,
   ): Promise<SessionDialogAnswerResponse> {
-    return this.request<SessionDialogAnswerResponse>(
+    const normalizedPayload: SessionDialogAnswerRequest =
+      payload.keys !== undefined
+        ? { ...payload, keys: normalizeTuiKeys(payload.keys) }
+        : payload;
+    const res = await this.request<SessionDialogAnswerResponse>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/dialog`,
-      payload,
+      normalizedPayload,
     );
+    return {
+      ...res,
+      ...(res.tui_state ? { tui_state: normalizeTuiState(res.tui_state) } : {}),
+      ...(res.prompt_dialog !== undefined
+        ? { prompt_dialog: normalizePromptDialog(res.prompt_dialog) }
+        : {}),
+    };
   }
 
   async controlSession(

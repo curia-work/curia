@@ -302,7 +302,7 @@ export interface Turn {
 
 export interface TuiDialogOption {
   label: string;
-  keys: string[];
+  keys: string[] | string;
   style?: 'primary' | 'secondary' | 'danger';
   index?: number;
   selected?: boolean;

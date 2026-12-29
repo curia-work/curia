@@ -1868,6 +1868,9 @@ func extractKeys(body map[string]any) []string {
 	if !ok {
 		raw = body["key"]
 	}
+	if s, ok := raw.(string); ok {
+		return strings.Fields(s)
+	}
 	return extractStringSlice(raw)
 }
 

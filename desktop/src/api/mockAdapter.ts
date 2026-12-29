@@ -43,6 +43,7 @@ import type {
   WsEventMessage,
 } from '../types/protocol';
 import { isActiveWorkerForTidy } from '../utils/memoryTidy';
+import { normalizeTuiKeys } from '../utils/tuiKeys';
 import {
   DaemonHttpError,
   type DaemonClient,
@@ -1521,12 +1522,13 @@ export class MockServerAdapter implements DaemonClient {
     sessionName: string,
     keys: string[],
   ): Promise<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }> {
+    const normalizedKeys = normalizeTuiKeys(keys);
     const target = this.data.turnsBySession[sessionName];
     if (target) {
       const dialogTitle = target.tui_state.prompt_dialog?.title ?? '交互确认';
       target.tui_state = {
         status: 'running' as 'thinking',
-        spinner_text: `已发送按键 [${keys.join(', ')}]，继续执行中...`,
+        spinner_text: `已发送按键 [${normalizedKeys.join(', ')}]，继续执行中...`,
         active_tool: 'pytest',
         stream_tokens: (target.tui_state.stream_tokens ?? 0) + 120,
         prompt_dialog: null,
@@ -1545,7 +1547,7 @@ export class MockServerAdapter implements DaemonClient {
           {
             block_index: 0,
             type: 'markdown',
-            raw_markdown: `已响应「${dialogTitle}」：发送 \`${keys.join(' + ')}\` —— \`pytest tests/test_tmux_cc_bridge.py\` 14 passed in 0.82s。`,
+            raw_markdown: `已响应「${dialogTitle}」：发送 \`${normalizedKeys.join(' + ')}\` —— \`pytest tests/test_tmux_cc_bridge.py\` 14 passed in 0.82s。`,
           },
         ],
       };
