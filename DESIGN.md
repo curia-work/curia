@@ -413,6 +413,7 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
 |---|---|---|---|
 | **经验** | 事实、偏好、别名（「用户说 perf 指性能那个 worker」） | Claude Code 自带 memory：纠错即写一条 feedback memory，下次会话自动加载 | 不需要 |
 | **工作手册** | `secretary.md` 的规则 | 秘书在 `~/.curia/lessons.md` 攒教训，不自己改工作手册；三天一次（hook 在满三天后用户第一次发消息时提示，或用户说「复盘」）跑 `curia review`，开一个当天的复盘 worker 归类、提 diff（同时提出删什么）；用户点头后落盘，下次启动生效。对谁都适用的约定进工作手册跟着 repo 走，机器/项目专属的留在 memory | 用户看 diff |
+| **个人手册** | `~/.curia/handbook.md` | 跑 `curia distill [--since 7d]` 从秘书主会话零噪声抽取「用户原话 + 秘书台面回复」（压缩 16x–20x），派独立 `distill-<YYYYMMDD>` worker 对照 `handbook.md`、`memory/INDEX.md` 与 `prompts/secretary.md` 去重，输出 `~/.curia/reports/distill-<YYYYMMDD>.md` 并以 `NEED_DECISION` 提出 `[新增]`/`[合并]`/`[删旧]` 提案，未经确认绝不改盘；个人大脑可配合 `curia sync` 私有 Git 跨设备同步 | 用户看提案 |
 | **铁律** | 2.5 节四条 | 永不自改 | — |
 
 为什么工作手册层要门槛和审批：
@@ -515,6 +516,7 @@ curia wait N                 委托人等 N 的最终汇报（后台 Bash）
 curia report NAME <<< 汇报       外部 agent worker 给秘书的汇报
 curia remind WHEN TARGET 内容 [--every 1d]   定时任务，到点叫醒秘书；--list [--all]、--cancel ID
 curia review [--print]       开当天的复盘 worker（三天一次）（整理秘书记忆、提提示词 diff）
+curia distill [--since 7d] [--dump-only] [--output PATH] [--dry-run]  抽取纯台面对话流并派发 distill-<YYYYMMDD> 蒸馏个人 handbook.md 提案
 curia send NAME <<< 原话         秘书给外部 agent worker 说话（粘贴进它的窗口）
 curia status | log NAME [-n N] | interrupt NAME
 curia close NAME [--kill-leftovers | --force]   有残留（见「残留」一节）就拒绝；--kill-leftovers 停掉确定的，--force 留着只关

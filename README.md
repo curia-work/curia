@@ -70,6 +70,7 @@ Written with defaults on the first run; omitted fields keep their defaults. Run 
 | `delegate_model` | `null` | Default model for `curia delegate` (`null` uses the chosen agent's default) |
 | `spawn_agent` / `spawn_model` | `null` / `null` | Default agent/model for `curia spawn` without `--agent` (`null` uses Claude Code on `worker_model`) |
 | `review_agent` / `review_model` | `null` / `null` | Agent/model used by `curia review` |
+| `distill_agent` / `distill_model` | `null` / `null` | Agent/model used by `curia distill` (falls back to `review_agent` / `review_model`, then default `spawn`) |
 | `claude` / `agy` / `codex` / `cursor` | `"auto"` | Per-engine availability toggle (`"auto"`, `true`, or `false`) |
 | `stale_days` | `7` | Days before open queue/to-do items are flagged in `curia stale` (`0`: off) |
 | `review_every_days` | `3` | Days between automatic `curia review` prompts (`0`: never) |
@@ -131,9 +132,30 @@ curia notice add --from W "..."   # register a user to-do item
 curia queue list|add|move|doctor  # manage the decision queue
 curia memory search|doctor|brief  # BM25 memory index & project brief
 curia history search|tail|reindex # search sharded worker history
+curia review [--print]            # 3-day generic manual review & memory hygiene
+curia distill [--since 7d] [--dump-only] [--dry-run]  # distill pure secretary dialogs into personal handbook.md proposals
 curia plugin list|info|doctor     # inspect external plugins in ~/.curia/plugins/
 curia sim claude happy            # launch a zero-subscription Go simulated worker
 curia watchdog [--repair]         # check or repair background watchdog/reminders
+```
+
+## Evolution & Personal Brain (`review` / `distill` / `sync`)
+
+Curia separates **universal secretary rules**, **your private working handbook**, and **multi-device sync** into a clean three-command loop:
+
+| Command | Scope | What it maintains |
+|---|---|---|
+| `curia review` | Universal rules (open-source repo) | Runs every `review_every_days` (default `3`): tidies `memory/` and proposes generic rule diffs to `prompts/secretary.md` via `NEED_DECISION`. |
+| `curia distill [--since 7d]` | Personal habits (`~/.curia/handbook.md`) | Strips tool calls, tool outputs, thinking, and system hooks from secretary main sessions (agy & Claude Code, ~16x–20x compression / ~95% denoising), then spawns `distill-<YYYYMMDD>` to output `~/.curia/reports/distill-<YYYYMMDD>.md` and approval-gated `[新增]`/`[合并]`/`[删旧]` handbook proposals. Never edits `handbook.md`, `prompts/secretary.md`, or `GEMINI.md` without approval. |
+| `curia sync` | Multi-device personal brain | Private Git synchronization for your local personal brain (`handbook.md`, `memory/`, notes) across machines. |
+
+Quick examples (see [`docs/distill.md`](docs/distill.md) for full details):
+
+```sh
+curia distill --since 7d --dump-only              # print zero-noise face-to-face dialog + compression stats
+curia distill --since 14d --dump-only -o out.md   # dump 14 days of pure dialog to a file
+curia distill --since 7d --dry-run                # preview stats and rendered worker brief without spawning
+curia distill --since 7d                          # write clean-dialog.md and spawn distill-<YYYYMMDD> worker
 ```
 
 ## External Plugins
