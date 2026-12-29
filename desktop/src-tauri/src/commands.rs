@@ -292,7 +292,26 @@ pub(crate) fn parse_local_path_input(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn has_dangerous_bundle_extension(path: &Path) -> bool {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+
+    matches!(
+        ext.as_str(),
+        "app" | "pkg" | "action" | "workflow" | "prefpane" | "osax"
+    )
+}
+
 fn has_dangerous_executable_extension(path: &Path) -> bool {
+    if has_dangerous_bundle_extension(path) {
+        return true;
+    }
+
     let Some(ext) = path
         .extension()
         .and_then(|e| e.to_str())
@@ -331,9 +350,10 @@ fn has_dangerous_executable_extension(path: &Path) -> bool {
             | "cpl"
             | "lnk"
             | "msc"
+            | "url"
+            | "reg"
+            | "chm"
             | "jar"
-            | "app"
-            | "pkg"
             | "bin"
             | "elf"
             | "out"
@@ -347,9 +367,19 @@ fn has_executable_binary_magic(path: &Path) -> bool {
         return false;
     };
     let mut magic = [0u8; 4];
-    let Ok(n) = file.read(&mut magic) else {
-        return false;
-    };
+    let mut n = 0;
+    while n < magic.len() {
+        match file.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    // Shebang script (`#!`, e.g. `#!/usr/bin/env python3`)
+    if n >= 2 && &magic[..2] == b"#!" {
+        return true;
+    }
     if n < 4 {
         return false;
     }
@@ -364,11 +394,14 @@ fn has_executable_binary_magic(path: &Path) -> bool {
 }
 
 pub(crate) fn is_dangerous_executable(path: &Path, meta: &fs::Metadata) -> bool {
+    let canonical = fs::canonicalize(path).ok();
     if meta.is_dir() {
-        return false;
+        return has_dangerous_bundle_extension(path)
+            || canonical
+                .as_deref()
+                .is_some_and(has_dangerous_bundle_extension);
     }
 
-    let canonical = fs::canonicalize(path).ok();
     if has_dangerous_executable_extension(path)
         || canonical
             .as_deref()
@@ -396,6 +429,12 @@ pub(crate) fn is_dangerous_executable(path: &Path, meta: &fs::Metadata) -> bool 
 
 pub(crate) fn plan_local_path_open(raw: &str, reveal: bool) -> Result<LocalOpenAction, String> {
     let path = parse_local_path_input(raw)?;
+    if !path.is_absolute() {
+        return Err(format!(
+            "Path is not an absolute path on this platform: {}",
+            path.display()
+        ));
+    }
     let meta = fs::metadata(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("Local path does not exist: {}", path.display()),
         std::io::ErrorKind::PermissionDenied => {
@@ -403,16 +442,6 @@ pub(crate) fn plan_local_path_open(raw: &str, reveal: bool) -> Result<LocalOpenA
         }
         _ => format!("Cannot access local path '{}': {}", path.display(), e),
     })?;
-
-    if meta.is_dir() {
-        if reveal {
-            return Ok(LocalOpenAction::RevealItem {
-                path,
-                downgraded: false,
-            });
-        }
-        return Ok(LocalOpenAction::OpenDir(path));
-    }
 
     if reveal {
         return Ok(LocalOpenAction::RevealItem {
@@ -426,6 +455,10 @@ pub(crate) fn plan_local_path_open(raw: &str, reveal: bool) -> Result<LocalOpenA
             path,
             downgraded: true,
         });
+    }
+
+    if meta.is_dir() {
+        return Ok(LocalOpenAction::OpenDir(path));
     }
 
     Ok(LocalOpenAction::OpenFile(path))
@@ -456,14 +489,31 @@ pub(crate) fn encode_file_uri_for_dbus(path: &Path) -> String {
 }
 
 fn spawn_detached(program: &str, args: &[&OsStr]) -> Result<(), String> {
-    Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to launch '{program}': {e}"))
+        .map_err(|e| format!("Failed to launch '{program}': {e}"))?;
+
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        // Reap the spawned launcher asynchronously so short-lived helpers (`xdg-open` / `open`)
+        // do not accumulate `<defunct>` zombie processes.
+        let _ = std::thread::Builder::new()
+            .name("curia-open-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+    }
+
+    Ok(())
 }
 
 fn dispatch_local_open_action(action: &LocalOpenAction) -> Result<(), String> {
@@ -771,6 +821,9 @@ mod tests {
             "build.bat",
             "script.cmd",
             "setup.msi",
+            "shortcut.url",
+            "policy.reg",
+            "manual.chm",
             "Curia.AppImage",
             "launch.desktop",
         ] {
@@ -783,6 +836,55 @@ mod tests {
                     downgraded: true,
                 },
                 "expected safety downgrade for {name}"
+            );
+        }
+
+        // Directory-based macOS bundles must downgrade to RevealItem(downgraded: true), never OpenDir
+        for bundle_name in [
+            "Evil.app",
+            "Installer.pkg",
+            "Quick.action",
+            "Auto.workflow",
+            "Settings.prefPane",
+            "Plugin.osax",
+        ] {
+            let bundle_dir = base.join(bundle_name);
+            fs::create_dir_all(&bundle_dir).expect("create bundle dir");
+            assert_eq!(
+                plan_local_path_open(&bundle_dir.to_string_lossy(), false).unwrap(),
+                LocalOpenAction::RevealItem {
+                    path: bundle_dir.clone(),
+                    downgraded: true,
+                },
+                "expected safety downgrade for directory bundle {bundle_name}"
+            );
+            assert_eq!(
+                plan_local_path_open(&bundle_dir.to_string_lossy(), true).unwrap(),
+                LocalOpenAction::RevealItem {
+                    path: bundle_dir,
+                    downgraded: false,
+                },
+                "explicit reveal on bundle dir should not set downgraded=true"
+            );
+        }
+
+        // Reject cross-platform non-absolute paths on the current host before fs::metadata
+        #[cfg(unix)]
+        for cross_host in ["file:///C:/Users/mr/report.pdf", "C:/Users/mr/report.pdf"] {
+            let err = plan_local_path_open(cross_host, false)
+                .expect_err("Windows drive path must be rejected on Unix");
+            assert!(
+                err.contains("not an absolute path"),
+                "unexpected cross-platform path error for {cross_host}: {err}"
+            );
+        }
+        #[cfg(windows)]
+        for cross_host in ["file:///tmp/report.pdf", "/tmp/report.pdf"] {
+            let err = plan_local_path_open(cross_host, false)
+                .expect_err("Unix root path must be rejected on Windows");
+            assert!(
+                err.contains("not an absolute path"),
+                "unexpected cross-platform path error for {cross_host}: {err}"
             );
         }
 
@@ -833,6 +935,43 @@ mod tests {
                 }
             );
 
+            // +x shebang script with extension (e.g. .py) -> safety downgrade
+            let py_shebang = base.join("runner.py");
+            fs::write(&py_shebang, b"#!/usr/bin/env python3\nprint('hi')\n")
+                .expect("write +x shebang script");
+            fs::set_permissions(&py_shebang, fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+            assert_eq!(
+                plan_local_path_open(&py_shebang.to_string_lossy(), false).unwrap(),
+                LocalOpenAction::RevealItem {
+                    path: py_shebang.clone(),
+                    downgraded: true,
+                }
+            );
+
+            // Non-executable (0644) shebang script with extension -> normal OpenFile
+            let py_readonly = base.join("readonly.py");
+            fs::write(&py_readonly, b"#!/usr/bin/env python3\nprint('hi')\n")
+                .expect("write 0644 shebang script");
+            fs::set_permissions(&py_readonly, fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            assert_eq!(
+                plan_local_path_open(&py_readonly.to_string_lossy(), false).unwrap(),
+                LocalOpenAction::OpenFile(py_readonly)
+            );
+
+            // Symlink with innocent extension pointing to +x shebang script -> safety downgrade
+            let link_to_shebang = base.join("notes-link.txt");
+            std::os::unix::fs::symlink(&py_shebang, &link_to_shebang)
+                .expect("create symlink to shebang");
+            assert_eq!(
+                plan_local_path_open(&link_to_shebang.to_string_lossy(), false).unwrap(),
+                LocalOpenAction::RevealItem {
+                    path: link_to_shebang,
+                    downgraded: true,
+                }
+            );
+
             // Symlink with innocent extension pointing to .sh -> safety downgrade
             let link_to_sh = base.join("innocent.txt");
             std::os::unix::fs::symlink(base.join("deploy.sh"), &link_to_sh)
@@ -841,6 +980,18 @@ mod tests {
                 plan_local_path_open(&link_to_sh.to_string_lossy(), false).unwrap(),
                 LocalOpenAction::RevealItem {
                     path: link_to_sh,
+                    downgraded: true,
+                }
+            );
+
+            // Symlink with innocent directory name pointing to .app bundle directory -> safety downgrade
+            let link_to_app = base.join("innocent-folder");
+            std::os::unix::fs::symlink(base.join("Evil.app"), &link_to_app)
+                .expect("create symlink to .app");
+            assert_eq!(
+                plan_local_path_open(&link_to_app.to_string_lossy(), false).unwrap(),
+                LocalOpenAction::RevealItem {
+                    path: link_to_app,
                     downgraded: true,
                 }
             );

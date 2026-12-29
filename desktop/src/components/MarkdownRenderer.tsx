@@ -173,6 +173,7 @@ function trimBareFileUrlCandidate(raw: string): string {
       ['(', ')'],
       ['[', ']'],
       ['{', '}'],
+      ['（', '）'],
     ];
     for (const [open, close] of pairs) {
       while (candidate.endsWith(close)) {

@@ -255,6 +255,34 @@ describe('MarkdownRenderer file:// link interactions', () => {
     expect(screen.getAllByRole('button', { name: '打开所在目录' })).toHaveLength(1);
   });
 
+  it('trims trailing Chinese full-width closing paren while preserving balanced inner parens', async () => {
+    const openLocalPath = vi.fn().mockResolvedValue({ ok: true, revealed: false });
+    window.desktopBridge = makeBridgeStub({ openLocalPath });
+
+    const md = [
+      '报告已生成（见 file:///tmp/report.pdf）。',
+      '',
+      '带括号文件名（见 file:///tmp/报告（终版）.pdf）',
+    ].join('\n');
+
+    render(<MarkdownRenderer markdown={md} />);
+
+    const plainLink = screen.getByRole('link', { name: 'file:///tmp/report.pdf' });
+    fireEvent.click(plainLink);
+    await waitFor(() => {
+      expect(openLocalPath).toHaveBeenCalledWith('/tmp/report.pdf', { reveal: false });
+    });
+
+    openLocalPath.mockClear();
+    const balancedLink = screen.getByRole('link', {
+      name: 'file:///tmp/报告（终版）.pdf',
+    });
+    fireEvent.click(balancedLink);
+    await waitFor(() => {
+      expect(openLocalPath).toHaveBeenCalledWith('/tmp/报告（终版）.pdf', { reveal: false });
+    });
+  });
+
   it('shows clear feedback on safety downgrade, open failure, and copies path in pure browser mode', async () => {
     // 1. Executable safety downgrade -> toast informs user folder was opened instead
     const openLocalPath = vi
