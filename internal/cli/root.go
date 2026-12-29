@@ -13,7 +13,7 @@ import (
 var Version = "1.0.0-go"
 
 const helpText = `usage: curia [-h] [-V]
-             {init,setup,install,doctor,config,sync,start,daemon,ui,run,spawn,host,host-check,remote-agent,remote-mux,view,attach,status,statusline,health,uds-serve,budget,cost,log,interrupt,close,leftovers,peek,sessions,adopt,shelve,wake,redir,rename,remind,watchdog,watch,silent,show,stale,dnd,discuss,notice,queue,dashboard,sidebar,review,report,send,model,delegate,wait,lifecycle,archive,history,memory,insights,sim,lesson,resurrect-hook,hook,plugin}
+             {init,setup,install,doctor,config,sync,start,daemon,ui,run,spawn,host,host-check,remote-agent,remote-mux,view,attach,status,statusline,health,uds-serve,budget,cost,log,interrupt,close,leftovers,peek,sessions,adopt,shelve,wake,redir,rename,remind,watchdog,watch,silent,show,stale,dnd,discuss,notice,queue,dashboard,sidebar,review,distill,report,send,model,delegate,wait,lifecycle,archive,history,memory,insights,sim,lesson,resurrect-hook,hook,plugin}
              ...
 
 curia — Attention is all you need. (Go single static binary)
@@ -36,6 +36,7 @@ Native Go commands (zero Python runtime):
   curia stale [--json]              find potentially out-of-date queue and to-do items
   curia dnd [on|off]                toggle do-not-disturb mode
   curia review [--print]            start daily review worker or print its brief
+  curia distill [--since 7d] [--dump-only] [--output PATH] [--dry-run]  distill pure secretary dialogs into personal handbook proposals
   curia status [--all|--shelved|--shelved-limit N|--active|--json]
   curia statusline                  render agy statusLine from stdin (also via argv[0]=curia-agy-statusline)
   curia queue {list|add|move|doctor|number|show} ...
@@ -150,6 +151,8 @@ func Run(argv []string) int {
 		return runDND(rest)
 	case "review":
 		return runReview(rest)
+	case "distill":
+		return runDistill(rest)
 	case "statusline":
 		return runStatusline(rest)
 	case "queue":

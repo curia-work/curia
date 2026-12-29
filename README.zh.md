@@ -69,6 +69,7 @@ mkdir -p ~/.curia && echo '{"language": "en"}' > ~/.curia/config.json
 | `delegate_model` | `null` | `curia delegate` 默认模型（`null` 用所选引擎默认） |
 | `spawn_agent` / `spawn_model` | `null` / `null` | `curia spawn` 未传 `--agent` 时的默认引擎与模型（`null` 为 Claude Code + `worker_model`） |
 | `review_agent` / `review_model` | `null` / `null` | `curia review` 使用的引擎与模型 |
+| `distill_agent` / `distill_model` | `null` / `null` | `curia distill` 使用的引擎与模型（未设时回退 `review_agent` / `review_model`，再回退默认 `spawn`） |
 | `claude` / `agy` / `codex` / `cursor` | `"auto"` | 各核心引擎开关（`"auto"` / `true` / `false`） |
 | `stale_days` | `7` | `curia stale` 标记过期决策/待办的天数阈值（`0` 关闭） |
 | `review_every_days` | `3` | 自动提示 `curia review` 复盘的间隔天数（`0` 不提示） |
@@ -127,10 +128,31 @@ curia notice add --from W "..."   # 登记待办事项
 curia queue list|add|move|doctor  # 管理决策队列
 curia memory search|doctor|brief  # BM25 记忆检索与项目简报
 curia history search|tail|reindex # 检索按月分片的归档历史
+curia review [--print]            # 3 天一次通用手册复盘与记忆整理
+curia distill [--since 7d] [--dump-only] [--dry-run]  # 蒸馏纯台面对话，提炼个人 handbook.md 增量提案
 curia sync [init|status|push|pull] # 通过私有 Git 仓库多设备同步个人手册、记忆与轻量状态
 curia plugin list|info|doctor     # 管理 ~/.curia/plugins/ 外部插件
 curia sim claude happy            # 启动零订阅纯 Go 模拟 worker
 curia watchdog [--repair]         # 检查或修复后台 watchdog
+```
+
+## 进化与个人大脑闭环（`review` / `distill` / `sync`）
+
+Curia 将**开源通用规则**、**私有个人工作手册**与**多设备同步**清晰分层，形成完整闭环：
+
+| 命令 | 负责层级 | 作用 |
+|---|---|---|
+| `curia review` | 通用秘书手册（开源仓库 `prompts/secretary.md`） | 默认每 3 天复盘一次：整理 `memory/`，把对所有用户都适用的教训提成 `prompts/secretary.md` diff（经 `NEED_DECISION` 确认）。 |
+| `curia distill [--since 7d]` | 个人工作手册（私有 `~/.curia/handbook.md`） | 纯 Go 零噪声抽取秘书主会话（支持 agy / Claude Code，彻底剥离 tool call/output、thinking、系统 hook，压缩比约 16x–20x / 去噪 95%），派独立 `distill-<YYYYMMDD>` worker 输出结构化报告 `~/.curia/reports/distill-<YYYYMMDD>.md` 并以 `NEED_DECISION` 提出 `[新增]`/`[合并]`/`[删旧]` 个人手册提案。**严禁未经确认擅自修改 `handbook.md`、`prompts/secretary.md` 或 `GEMINI.md`**。 |
+| `curia sync` | 多设备个人大脑同步 | 通过私有 Git 仓库在多台设备间同步个人 `handbook.md`、`memory/` 等私有大脑状态。 |
+
+常用示例（详见 [`docs/distill.md`](docs/distill.md)）：
+
+```sh
+curia distill --since 7d --dump-only              # 输出近 7 天零噪声纯台面对话流与压缩统计
+curia distill --since 14d --dump-only -o out.md   # 将近 14 天纯对话流导出到指定文件
+curia distill --since 7d --dry-run                # 预览抽取统计与 distill worker 任务书（不落盘、不派 worker）
+curia distill --since 7d                          # 落盘 clean-dialog.md 并派发 distill-<YYYYMMDD> worker
 ```
 
 ## 多设备私有 Git 同步与个人工作手册
@@ -162,7 +184,6 @@ curia sync
 
 - **生效优先级**：`$CURIA_HOME/handbook.md`（用户个人工作手册，私有同步） > 外部插件 prompt 注入 > 开源通用默认手册 `prompts/secretary.md`。
 - **自动加载、零侵入**：当 `~/.curia/handbook.md` 存在且非空时，秘书启动与上下文注入（Claude Code 与 `agy` 均支持）自动附加并标注为高于通用默认值，**无需修改 `GEMINI.md`**；文件不存在或为空时零影响、零报错。更新 `handbook.md` 后运行 `curia --restart` 即可立即重载生效。
-
 ## 外部插件
 
 可选外部集成与私有代理引擎已独立拆出（如 `curia-work/curia-plugins` 中的 `ttadk`、`telegram`、`calendar`、`rc`）。将可执行插件放到 `~/.curia/plugins/<name>`（或含 `plugin.json` 的 `~/.curia/plugins/<name>/run`），通过 `curia plugin list` / `doctor` / `grant` 管理。
