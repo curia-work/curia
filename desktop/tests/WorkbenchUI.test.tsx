@@ -17,9 +17,10 @@ describe('Curia Workbench UI', () => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Check right-hand Decision Queue and Cost/Quota display, while steps/sub-worker tree is removed on secretary
+    // Check right-hand Decision Queue is visible while duplicate Cost/Quota card and steps/sub-worker tree are absent on secretary
     expect(screen.getByText(/决策队列/)).toBeInTheDocument();
-    expect(screen.getByText(/今日花费 & agy 额度/)).toBeInTheDocument();
+    expect(screen.queryByText(/今日花费 & agy 额度/)).not.toBeInTheDocument();
+    expect(screen.getByTestId('statusbar-cost-glance')).toBeInTheDocument();
     expect(screen.queryByTestId('worker-subtasks-inspector')).not.toBeInTheDocument();
     expect(screen.queryByText('步骤与子 Worker 树')).not.toBeInTheDocument();
 

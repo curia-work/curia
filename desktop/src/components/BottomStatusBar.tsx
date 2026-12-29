@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   Activity,
@@ -23,11 +23,12 @@ import type { ServerRuntimeEntry } from '../types/protocol';
 import {
   buildQuotaTooltip,
   formatExactPct,
+  formatQuotaResetTime,
   formatTokenCount,
   getQuotaRemainingSeverity,
   resolveQuotaWindow,
 } from '../utils/metrics';
-import { formatQuotaResetTime } from './RightInspector';
+import { QuotaPopover } from './QuotaPopover';
 
 function getServerDotColor(entry?: ServerRuntimeEntry): string {
   if (!entry) return 'var(--text-muted)';
@@ -132,12 +133,116 @@ export const BottomStatusBar: React.FC = React.memo(() => {
   const connErrorTooltip = activeEntry?.error || undefined;
 
   const cost = activeEntry?.state?.cost ?? activeEntry?.state?.cost_today;
+  const safeTodayUsd =
+    cost && typeof cost.today_usd === 'number' && Number.isFinite(cost.today_usd)
+      ? cost.today_usd
+      : null;
+  const safeDailyBudget =
+    cost &&
+    typeof cost.daily_budget_usd === 'number' &&
+    Number.isFinite(cost.daily_budget_usd) &&
+    cost.daily_budget_usd > 0
+      ? cost.daily_budget_usd
+      : null;
+
+  const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
+  const [popoverLeft, setPopoverLeft] = useState<number | null>(null);
+  const footerRef = useRef<HTMLElement | null>(null);
+  const costTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const quotaPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const closeQuotaPopover = useCallback((restoreFocus = false) => {
+    setQuotaPopoverOpen(false);
+    if (restoreFocus) {
+      costTriggerRef.current?.focus();
+    }
+  }, []);
+
+  // Close popover if cost disappears or a full-screen modal/drawer opens
+  useEffect(() => {
+    if (!cost || settingsModalOpen || memoryInsightsOpen) {
+      setQuotaPopoverOpen(false);
+    }
+  }, [cost, settingsModalOpen, memoryInsightsOpen]);
+
+  // Dismiss on outside click or Escape key
+  useEffect(() => {
+    if (!quotaPopoverOpen) return;
+
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        quotaPopoverRef.current?.contains(target) ||
+        costTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setQuotaPopoverOpen(false);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      closeQuotaPopover(true);
+    };
+
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [quotaPopoverOpen, closeQuotaPopover]);
+
+  // Align popover centered above trigger while clamping inside viewport edges
+  const updatePopoverPosition = useCallback(() => {
+    const footerEl = footerRef.current;
+    const triggerEl = costTriggerRef.current;
+    const popEl = quotaPopoverRef.current;
+    if (!footerEl || !triggerEl) return;
+    const footerRect = footerEl.getBoundingClientRect();
+    const triggerRect = triggerEl.getBoundingClientRect();
+    if (footerRect.width <= 0 || triggerRect.width <= 0) return;
+
+    const edgePad = 8;
+    const popWidth =
+      popEl && popEl.getBoundingClientRect().width > 0
+        ? popEl.getBoundingClientRect().width
+        : Math.min(324, Math.max(200, footerRect.width - edgePad * 2));
+    const triggerCenter = triggerRect.left - footerRect.left + triggerRect.width / 2;
+    const maxLeft = Math.max(edgePad, footerRect.width - popWidth - edgePad);
+    const clampedLeft = Math.max(
+      edgePad,
+      Math.min(Math.round(triggerCenter - popWidth / 2), maxLeft),
+    );
+    setPopoverLeft(clampedLeft);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!quotaPopoverOpen) {
+      setPopoverLeft(null);
+      return;
+    }
+    updatePopoverPosition();
+    window.addEventListener('resize', updatePopoverPosition);
+    return () => {
+      window.removeEventListener('resize', updatePopoverPosition);
+    };
+  }, [quotaPopoverOpen, updatePopoverPosition]);
 
   const costSpendTooltip = useMemo(() => {
     if (!cost) return '';
     const parts: string[] = [
-      `$${cost.today_usd.toFixed(2)}${
-        cost.daily_budget_usd ? ` / $${cost.daily_budget_usd.toFixed(0)}` : ''
+      `${safeTodayUsd !== null ? `$${safeTodayUsd.toFixed(2)}` : '—'}${
+        safeDailyBudget !== null ? ` / $${safeDailyBudget.toFixed(0)}` : ''
       }`,
     ];
     if (
@@ -204,6 +309,7 @@ export const BottomStatusBar: React.FC = React.memo(() => {
 
   return (
     <footer
+      ref={footerRef}
       className="bottom-statusbar"
       aria-label={t('statusbar.ariaLabel')}
       data-testid="bottom-statusbar"
@@ -297,9 +403,18 @@ export const BottomStatusBar: React.FC = React.memo(() => {
         )}
 
         {cost && (
-          <span
-            className="statusbar-item mono statusbar-cost"
+          <button
+            ref={costTriggerRef}
+            type="button"
+            className={`statusbar-item mono statusbar-cost statusbar-cost-trigger${
+              quotaPopoverOpen ? ' active' : ''
+            }`}
             data-testid="statusbar-cost-glance"
+            aria-label={t('statusbar.quotaTriggerAria')}
+            aria-expanded={quotaPopoverOpen}
+            aria-haspopup="dialog"
+            aria-controls={quotaPopoverOpen ? 'statusbar-quota-popover' : undefined}
+            onClick={() => setQuotaPopoverOpen((open) => !open)}
           >
             <span
               className="statusbar-cost-spend"
@@ -308,8 +423,8 @@ export const BottomStatusBar: React.FC = React.memo(() => {
             >
               <DollarSign size={11} style={{ color: 'var(--green)' }} aria-hidden="true" />
               <span>
-                {cost.today_usd.toFixed(2)}
-                {cost.daily_budget_usd ? `/${cost.daily_budget_usd.toFixed(0)}` : ''}
+                {safeTodayUsd !== null ? safeTodayUsd.toFixed(2) : '—'}
+                {safeDailyBudget !== null ? `/${safeDailyBudget.toFixed(0)}` : ''}
               </span>
             </span>
             {quota5h && (
@@ -376,7 +491,7 @@ export const BottomStatusBar: React.FC = React.memo(() => {
                 </span>
               </span>
             )}
-          </span>
+          </button>
         )}
       </div>
 
@@ -464,6 +579,14 @@ export const BottomStatusBar: React.FC = React.memo(() => {
           <span className="statusbar-btn-label">{t('statusbar.settingsLabel')}</span>
         </button>
       </div>
+      {cost && quotaPopoverOpen && (
+        <QuotaPopover
+          cost={cost}
+          popoverRef={quotaPopoverRef}
+          style={popoverLeft != null ? { left: `${popoverLeft}px` } : undefined}
+          onClose={() => closeQuotaPopover(true)}
+        />
+      )}
     </footer>
   );
 });

@@ -64,6 +64,117 @@ export interface ResolvedQuotaWindow {
   stale?: boolean;
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** Compact relative duration formatter for `reset_in_seconds` fallbacks (`2h 15m`, `3d 4h`). */
+export function formatResetInSeconds(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return '';
+  }
+  const totalMins = Math.max(1, Math.round(seconds / 60));
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return `${mins}m`;
+}
+
+/** Format an ISO reset timestamp into local `MM-DD HH:mm` (or pass through relative durations like `2h 14m`). */
+export function formatQuotaResetTime(
+  rawReset?: string,
+  resetInSeconds?: number,
+): string {
+  const s = (rawReset || '').trim();
+  if (s) {
+    if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
+      const d = new Date(s);
+      if (!Number.isNaN(d.getTime())) {
+        const now = new Date();
+        const mmdd = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+        const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+        return d.getFullYear() !== now.getFullYear()
+          ? `${d.getFullYear()}-${mmdd} ${hhmm}`
+          : `${mmdd} ${hhmm}`;
+      }
+    }
+    return s;
+  }
+  return formatResetInSeconds(resetInSeconds);
+}
+
+export type QuotaBucketGroup = 'gemini' | '3p' | 'other';
+
+export interface ResolvedQuotaBucket {
+  id: string;
+  label: string;
+  group: QuotaBucketGroup;
+  window: '5h' | '7d' | 'other';
+  remainingPct: number;
+  usedPct: number;
+  roundedPct: number;
+  severity: QuotaRemainingSeverity;
+  resetAt?: string;
+  resetInSeconds?: number;
+  stale?: boolean;
+}
+
+function classifyQuotaBucketGroup(id: string): QuotaBucketGroup {
+  const low = id.trim().toLowerCase();
+  if (
+    low.startsWith('3p-') ||
+    low.startsWith('3p_') ||
+    low.includes('3p') ||
+    low.includes('claude') ||
+    low.includes('gpt') ||
+    low.includes('third')
+  ) {
+    return '3p';
+  }
+  if (
+    low.startsWith('gemini-') ||
+    low.startsWith('gemini_') ||
+    low.includes('gemini') ||
+    low.startsWith('agy-')
+  ) {
+    return 'gemini';
+  }
+  return 'other';
+}
+
+function classifyQuotaBucketWindow(id: string, label: string): '5h' | '7d' | 'other' {
+  const lbl = label.trim().toLowerCase();
+  const lowId = id.trim().toLowerCase();
+  if (lbl === '5h' || lowId.includes('5h')) return '5h';
+  if (lbl === '7d' || lowId.includes('weekly') || lowId.includes('7d')) return '7d';
+  return 'other';
+}
+
+function extractBucketRemainingPct(
+  bucket: QuotaBucket & { remaining?: number },
+): number | null {
+  if (typeof bucket.remaining_pct === 'number' && Number.isFinite(bucket.remaining_pct)) {
+    return Math.round(Math.max(0, Math.min(100, bucket.remaining_pct)) * 10) / 10;
+  }
+  if (
+    typeof bucket.remaining_fraction === 'number' &&
+    Number.isFinite(bucket.remaining_fraction)
+  ) {
+    return Math.round(Math.max(0, Math.min(1, bucket.remaining_fraction)) * 1000) / 10;
+  }
+  if (typeof bucket.remaining === 'number' && Number.isFinite(bucket.remaining)) {
+    const val = bucket.remaining <= 1 ? bucket.remaining * 100 : bucket.remaining;
+    return Math.round(Math.max(0, Math.min(100, val)) * 10) / 10;
+  }
+  return null;
+}
+
 function findQuotaBucket(
   cost: CostQuotaSummary | undefined,
   window: '5h' | '7d',
@@ -72,21 +183,132 @@ function findQuotaBucket(
     ...(cost?.quota?.buckets ?? []),
     ...(cost?.buckets ?? []),
   ];
+  let fallback: QuotaBucket | undefined;
   for (const b of candidates) {
     if (!b) continue;
-    const lbl = String(b.label || '').trim().toLowerCase();
-    const id = String(b.id || '').trim().toLowerCase();
-    if (window === '5h' && (lbl === '5h' || id.includes('5h'))) {
+    const w = classifyQuotaBucketWindow(String(b.id || ''), String(b.label || ''));
+    if (w !== window) continue;
+    if (classifyQuotaBucketGroup(String(b.id || '')) !== '3p') {
       return b;
     }
-    if (
-      window === '7d' &&
-      (lbl === '7d' || id.includes('weekly') || id.includes('7d'))
-    ) {
-      return b;
+    if (!fallback) fallback = b;
+  }
+  return fallback;
+}
+
+/**
+ * Resolve all available quota buckets (including `gemini-5h`, `gemini-weekly`, `3p-5h`,
+ * `3p-weekly`, and legacy flat `agy_5h_*` / `agy_7d_*` fallbacks) in a stable display order.
+ */
+export function resolveAllQuotaBuckets(
+  cost: CostQuotaSummary | undefined,
+): ResolvedQuotaBucket[] {
+  if (!cost) return [];
+  const stale = cost.quota?.stale;
+  const rawList: Array<QuotaBucket & { remaining?: number }> = [
+    ...(cost.quota?.buckets ?? []),
+    ...(cost.buckets ?? []),
+  ];
+
+  const seen = new Set<string>();
+  const resolved: ResolvedQuotaBucket[] = [];
+
+  for (const b of rawList) {
+    if (!b) continue;
+    const rawId = String(b.id || b.label || '').trim();
+    if (!rawId) continue;
+    const dedupKey = rawId.toLowerCase();
+    if (seen.has(dedupKey)) continue;
+
+    const remainingPct = extractBucketRemainingPct(b);
+    if (remainingPct === null) continue;
+
+    seen.add(dedupKey);
+    const label = String(b.label || '').trim() || rawId;
+    const window = classifyQuotaBucketWindow(rawId, label);
+    const group = classifyQuotaBucketGroup(rawId);
+    const usedPct = Math.round((100 - remainingPct) * 10) / 10;
+    const resetAt =
+      (b.reset_time || '').trim() ||
+      (window === '5h' && group !== '3p' ? (cost.agy_5h_reset_at || '').trim() : '') ||
+      (window === '7d' && group !== '3p' ? (cost.agy_7d_reset_at || '').trim() : '') ||
+      undefined;
+    const resetInSeconds =
+      typeof b.reset_in_seconds === 'number' &&
+      Number.isFinite(b.reset_in_seconds) &&
+      b.reset_in_seconds > 0
+        ? b.reset_in_seconds
+        : undefined;
+
+    resolved.push({
+      id: rawId,
+      label,
+      group,
+      window,
+      remainingPct,
+      usedPct,
+      roundedPct: Math.round(remainingPct),
+      severity: getQuotaRemainingSeverity(remainingPct),
+      resetAt,
+      resetInSeconds,
+      stale,
+    });
+  }
+
+  if (!resolved.some((b) => b.window === '5h')) {
+    const w5 = resolveQuotaWindow(cost, '5h');
+    if (w5) {
+      resolved.push({
+        id: 'agy-5h',
+        label: '5h',
+        group: 'gemini',
+        window: '5h',
+        remainingPct: w5.remainingPct,
+        usedPct: w5.usedPct,
+        roundedPct: Math.round(w5.remainingPct),
+        severity: getQuotaRemainingSeverity(w5.remainingPct),
+        resetAt: w5.resetAt,
+        stale: w5.stale,
+      });
     }
   }
-  return undefined;
+  if (!resolved.some((b) => b.window === '7d')) {
+    const w7 = resolveQuotaWindow(cost, '7d');
+    if (w7) {
+      resolved.push({
+        id: 'agy-7d',
+        label: '7d',
+        group: 'gemini',
+        window: '7d',
+        remainingPct: w7.remainingPct,
+        usedPct: w7.usedPct,
+        roundedPct: Math.round(w7.remainingPct),
+        severity: getQuotaRemainingSeverity(w7.remainingPct),
+        resetAt: w7.resetAt,
+        stale: w7.stale,
+      });
+    }
+  }
+
+  const groupOrder: Record<QuotaBucketGroup, number> = {
+    gemini: 0,
+    '3p': 1,
+    other: 2,
+  };
+  const windowOrder: Record<'5h' | '7d' | 'other', number> = {
+    '5h': 0,
+    '7d': 1,
+    other: 2,
+  };
+  resolved.sort((a, b) => {
+    const gd = groupOrder[a.group] - groupOrder[b.group];
+    if (gd !== 0) return gd;
+    const wd = windowOrder[a.window] - windowOrder[b.window];
+    if (wd !== 0) return wd;
+    return a.id.localeCompare(b.id);
+  });
+
+  return resolved;
 }
 
 /**

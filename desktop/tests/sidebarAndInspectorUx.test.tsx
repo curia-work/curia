@@ -389,17 +389,17 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
     expect(screen.queryByText('shelved-worker-1')).not.toBeInTheDocument();
   });
 
-  it('hides Decision Queue, Reminders, Todos, and Cost in RightInspector on non-secretary workers and collapses empty worker inspector cleanly', async () => {
+  it('hides Decision Queue, Reminders, and Todos in RightInspector on non-secretary workers, omits duplicate Cost card, and collapses empty worker inspector cleanly', async () => {
     render(<App />);
 
-    // On secretary window: all 4 global panels are visible, and steps/sub-worker tree is removed
+    // On secretary window: Decision Queue, Todos, and Reminders are visible; duplicate Cost card and steps/sub-worker tree are removed
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
     expect(screen.getByText('决策队列')).toBeInTheDocument();
     expect(screen.getByText('待办事项')).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '定时任务' })).toBeInTheDocument();
-    expect(screen.getByText(/今日花费 & agy 额度/)).toBeInTheDocument();
+    expect(screen.queryByText(/今日花费 & agy 额度/)).not.toBeInTheDocument();
     expect(screen.queryByTestId('worker-subtasks-inspector')).not.toBeInTheDocument();
     expect(screen.queryByText('步骤与子 Worker 树')).not.toBeInTheDocument();
 
@@ -450,15 +450,15 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
       expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
     });
 
-    // Return to pinned secretary -> all 4 global panels immediately reappear, while worker tree stays hidden
+    // Return to pinned secretary -> global panels immediately reappear, while duplicate cost card and worker tree stay hidden
     const pinned = screen.getByTestId('pinned-secretary-section');
     fireEvent.click(within(pinned).getAllByRole('button', { name: /secretary/ })[0]);
     await waitFor(() => {
       expect(screen.getByText('决策队列')).toBeInTheDocument();
       expect(screen.getByRole('region', { name: '定时任务' })).toBeInTheDocument();
       expect(screen.getByText('待办事项')).toBeInTheDocument();
-      expect(screen.getByText(/今日花费 & agy 额度/)).toBeInTheDocument();
     });
+    expect(screen.queryByText(/今日花费 & agy 额度/)).not.toBeInTheDocument();
     expect(screen.queryByTestId('worker-subtasks-inspector')).not.toBeInTheDocument();
     expect(screen.queryByText('步骤与子 Worker 树')).not.toBeInTheDocument();
   });

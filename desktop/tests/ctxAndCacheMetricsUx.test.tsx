@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { normalizeDaemonState } from '../src/api/client';
@@ -259,12 +259,19 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(screen.getByTestId('statusbar-quota-7d-fill')).toHaveStyle({ width: '98.6%' });
     expect(q7d.getAttribute('title')).toBe('7d 额度剩余 98.6%（已用 1.4%，重置倒计时 6d 12h）');
 
-    const inspectorTodayCache = screen.getByTestId('inspector-today-cache');
-    expect(inspectorTodayCache).toHaveTextContent('今日缓存命中率');
-    expect(inspectorTodayCache).toHaveTextContent('89%');
-    expect(inspectorTodayCache).toHaveTextContent('2.6M tok');
+    // RightInspector no longer duplicates today's cost/cache/quota card
+    expect(screen.queryByTestId('inspector-today-cache')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-quota-5h')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-quota-7d')).not.toBeInTheDocument();
 
-    // Verify all 4 locales (en / fr / ru) for topbar badge, $ tooltip, and quota tooltips
+    // Clicking bottom statusbar cost/quota trigger opens the detail popover with today's cache hit & tokens
+    fireEvent.click(screen.getByTestId('statusbar-cost-glance'));
+    const popoverTodayCache = await screen.findByTestId('quota-popover-today-cache');
+    expect(popoverTodayCache).toHaveTextContent('今日缓存命中率');
+    expect(popoverTodayCache).toHaveTextContent('89%');
+    expect(popoverTodayCache).toHaveTextContent('2.6M tok');
+
+    // Verify all 4 locales (en / fr / ru) for topbar badge, $ tooltip, quota tooltips, and popover
     useI18nStore.getState().setLocale('en');
     await waitFor(() => {
       expect(screen.getByTestId('topbar-cache-badge')).toHaveTextContent('Cache 92%');
@@ -275,7 +282,7 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(screen.getByTestId('statusbar-quota-5h').getAttribute('title')).toBe(
       '5h quota remaining 97.4% (used 2.6%, resets in 3h 19m)',
     );
-    expect(screen.getByTestId('inspector-today-cache')).toHaveTextContent("Today's cache hit");
+    expect(screen.getByTestId('quota-popover-today-cache')).toHaveTextContent("Today's cache hit");
 
     useI18nStore.getState().setLocale('fr');
     await waitFor(() => {
@@ -422,6 +429,9 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(screen.queryByTestId('inspector-today-cache')).not.toBeInTheDocument();
     // Cost glance itself still shows USD & 5h/7d quotas
     expect(screen.getByTestId('statusbar-cost-glance')).toHaveTextContent('6.42/20');
+    fireEvent.click(screen.getByTestId('statusbar-cost-glance'));
+    expect(await screen.findByTestId('statusbar-quota-popover')).toBeInTheDocument();
+    expect(screen.queryByTestId('quota-popover-today-cache')).not.toBeInTheDocument();
   });
 
   it('handles NaN and Infinity metric values safely without rendering broken badges or bars', async () => {
@@ -446,13 +456,16 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(screen.queryByTestId('statusbar-today-cache')).not.toBeInTheDocument();
     expect(screen.queryByTestId('statusbar-quota-5h')).not.toBeInTheDocument();
     expect(screen.queryByTestId('statusbar-quota-7d')).not.toBeInTheDocument();
-    // Inspector shows today's tokens only (without NaN% cache badge or leading separator)
-    const insp = screen.getByTestId('inspector-today-cache');
-    expect(insp).toHaveTextContent('今日 Token');
-    expect(insp).toHaveTextContent('150K tok');
-    expect(insp.textContent).not.toContain('NaN');
-    expect(insp.textContent).not.toContain('·');
-    expect(screen.queryByTestId('inspector-today-cache-pct')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-today-cache')).not.toBeInTheDocument();
+    // Popover shows today's tokens only (without NaN% cache badge or leading separator) and graceful empty quota state
+    fireEvent.click(screen.getByTestId('statusbar-cost-glance'));
+    const popCache = await screen.findByTestId('quota-popover-today-cache');
+    expect(popCache).toHaveTextContent('今日 Token');
+    expect(popCache).toHaveTextContent('150K tok');
+    expect(popCache.textContent).not.toContain('NaN');
+    expect(screen.getByTestId('quota-popover-today-cache-val').textContent).toBe('150K tok');
+    expect(screen.queryByTestId('quota-popover-today-cache-pct')).not.toBeInTheDocument();
+    expect(screen.getByTestId('quota-popover-empty')).toHaveTextContent('暂未拉取到 agy 额度数据');
   });
 
   it('flattens nested daemon session.metrics in normalizeDaemonState and merges newer turnsResp.live_metrics in topbar', async () => {
