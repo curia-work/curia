@@ -652,8 +652,12 @@ export const ShellDrawer: React.FC = () => {
 
           {shellTabs.map((tab) => {
             const isActive = !isSessionTabActive && tab.id === resolvedActiveShellId;
+            const hostLabel =
+              tab.hostAlias && tab.host && tab.hostAlias !== tab.host
+                ? `${tab.hostAlias} (${tab.host})`
+                : tab.hostAlias || tab.host;
             const tabTooltip = tab.remote
-              ? `${tab.host}${tab.cwd ? ` · ${tab.cwd}` : ''}`
+              ? `${hostLabel}${tab.cwd ? ` · ${tab.cwd}` : ''}`
               : tab.cwd || tab.title;
             return (
               <div

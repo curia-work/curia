@@ -1199,20 +1199,46 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			title = strVal(body, "name")
 		}
 		host := strings.TrimSpace(strVal(body, "host"))
+		hostAlias := strings.TrimSpace(strVal(body, "host_alias"))
 		cwd := strings.TrimSpace(strVal(body, "cwd"))
-		if host == "" {
+		cols := intVal(body, "cols", ptyhost.DefaultCols)
+		rows := intVal(body, "rows", ptyhost.DefaultRows)
+
+		var createOpts ptyhost.CreateShellOptions
+		if host != "" || hostAlias != "" {
+			cfg := config.Load(d.Home)
+			rt, err := resolveRemoteShellTarget(host, hostAlias, cfg)
+			if err != nil {
+				d.writeDomainError(w, r, err)
+				return
+			}
+			sshCmd, err := buildRemoteShellCommand(rt, cwd, d.opts.SSHConfigPath)
+			if err != nil {
+				d.writeDomainError(w, r, err)
+				return
+			}
+			createOpts = ptyhost.CreateShellOptions{
+				CWD:       cwd,
+				Host:      rt.Target,
+				HostAlias: rt.Alias,
+				Remote:    true,
+				Title:     title,
+				Cols:      cols,
+				Rows:      rows,
+				Cmd:       sshCmd,
+			}
+		} else {
 			if cwd == "" || sameResolvedPath(cwd, d.Home) {
 				cwd = ptyhost.ResolveLocalHome()
 			}
+			createOpts = ptyhost.CreateShellOptions{
+				CWD:   cwd,
+				Title: title,
+				Cols:  cols,
+				Rows:  rows,
+			}
 		}
-		sh, err := d.Shells.Create(ptyhost.CreateShellOptions{
-			CWD:       cwd,
-			Host:      host,
-			HostAlias: strVal(body, "host_alias"),
-			Title:     title,
-			Cols:      intVal(body, "cols", ptyhost.DefaultCols),
-			Rows:      intVal(body, "rows", ptyhost.DefaultRows),
-		})
+		sh, err := d.Shells.Create(createOpts)
 		if err != nil {
 			d.writeDomainError(w, r, err)
 			return

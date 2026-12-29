@@ -2503,14 +2503,21 @@ export class MockServerAdapter implements DaemonClient {
     const id = `sh-demo-${this.shellCounter}`;
     const host = String(req.host || '').trim();
     const hostAlias = String(req.host_alias || '').trim();
-    const cwd = String(req.cwd || this.data.state.server.home || '~').trim();
-    const shellName = host ? 'ssh' : 'zsh';
-    const leaf = cwd.replace(/\/+$/, '').split('/').pop() || '~';
+    const isRemote = Boolean(host || hostAlias);
+    const cwd = String(
+      req.cwd || (isRemote ? '' : this.data.state.server.home || '~'),
+    ).trim();
+    const shellName = isRemote ? 'ssh' : 'zsh';
+    const cleanCwd = cwd.replace(/\/+$/, '');
+    const leaf = cleanCwd ? cleanCwd.split('/').pop() || '' : cwd === '/' ? '/' : '';
+    const hostLabel = hostAlias || host;
     const computedTitle = req.title?.trim()
       ? req.title.trim()
-      : host
-        ? `${shellName} · ${hostAlias || host}:${leaf}`
-        : `${shellName} · ${leaf}`;
+      : isRemote
+        ? leaf
+          ? `${shellName} · ${hostLabel}:${leaf}`
+          : `${shellName} · ${hostLabel}`
+        : `${shellName} · ${leaf || '~'}`;
 
     const shell: InteractiveShellSession = {
       id,
@@ -2519,7 +2526,7 @@ export class MockServerAdapter implements DaemonClient {
       cwd,
       host,
       host_alias: hostAlias,
-      remote: Boolean(host),
+      remote: isRemote,
       pid: 40000 + this.shellCounter,
       cols: req.cols || 120,
       rows: req.rows || 36,
