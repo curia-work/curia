@@ -204,6 +204,29 @@ func readClaudeSettingsWindow(settingsPath, model string) (int64, bool) {
 	return 0, false
 }
 
+var agy512kModelPrefixes = []string{
+	"gemini-4",
+	"gemini-3",
+	"gemini-2.5",
+	"gemini-2",
+	"gemini-pro-orchestrator",
+	"gemini neon",
+	"gemini carbon",
+	"gemini hydrogen",
+	"gemini helium",
+	"gemini argon",
+	"orchestrator",
+}
+
+func isAgy512kGeminiModel(baseModel string) bool {
+	for _, p := range agy512kModelPrefixes {
+		if baseModel == p || strings.HasPrefix(baseModel, p) || strings.Contains(baseModel, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveContextWindow resolves the context window size (tokens) for a model/engine,
 // returning nil when genuinely unknown.
 func ResolveContextWindow(model, engine string, reportedWindow *int64, claudeSettingsPath string, observedContextTokens int64) *int64 {
@@ -260,7 +283,12 @@ func ResolveContextWindow(model, engine string, reportedWindow *int64, claudeSet
 			}
 		}
 		if bestLen >= 0 {
-			if bestWin == 200_000 && observedContextTokens > 200_000 && strings.Contains(baseModel, "claude") {
+			if eng == "agy" && bestWin == 1_000_000 && isAgy512kGeminiModel(baseModel) {
+				bestWin = 512_000
+				if observedContextTokens > 512_000 {
+					bestWin = 1_000_000
+				}
+			} else if bestWin == 200_000 && observedContextTokens > 200_000 && strings.Contains(baseModel, "claude") {
 				bestWin = 1_000_000
 			}
 			return &bestWin
@@ -270,7 +298,10 @@ func ResolveContextWindow(model, engine string, reportedWindow *int64, claudeSet
 	// 4. Engine defaults when model is empty / "default"
 	switch eng {
 	case "agy":
-		v := int64(1_000_000)
+		v := int64(512_000)
+		if observedContextTokens > 512_000 {
+			v = 1_000_000
+		}
 		return &v
 	case "claude":
 		v := int64(200_000)

@@ -109,6 +109,23 @@ export function saveShelvedCollapsed(collapsed: boolean): void {
   }
 }
 
+export function getStatusDotTooltip(
+  status: string,
+  translate: (key: string) => string,
+): string {
+  const normalized = (status || 'idle') as SessionStatus;
+  if (normalized in STATUS_LABELS) {
+    const tipKey = `status.tooltip.${normalized}`;
+    const tip = translate(tipKey);
+    if (tip && tip !== tipKey) return tip;
+    const labelKey = `status.${normalized}`;
+    const label = translate(labelKey);
+    if (label && label !== labelKey) return label;
+    return STATUS_LABELS[normalized];
+  }
+  return translate('status.tooltip.idle') || STATUS_LABELS.idle;
+}
+
 export function statusPriorityIndex(status: string): number {
   const idx = STATUS_ORDER.indexOf(status as SessionStatus);
   return idx === -1 ? STATUS_ORDER.length : idx;
@@ -633,7 +650,12 @@ export const SessionSidebar: React.FC = React.memo(() => {
       >
         <div className="secretary-hero-top">
           <span className="session-name">
-            <span className={`status-dot ${dotClass}`} />
+            <span
+              className={`status-dot ${dotClass}`}
+              title={getStatusDotTooltip(dotClass, t)}
+              data-status={dotClass}
+              aria-hidden="true"
+            />
             <span className="session-name-text" title={item.session.name}>
               {item.session.name}
             </span>
@@ -767,7 +789,12 @@ export const SessionSidebar: React.FC = React.memo(() => {
                   aria-hidden="true"
                 />
               )}
-              <span className={`status-dot ${effectiveStatus}`} />
+              <span
+                className={`status-dot ${effectiveStatus}`}
+                title={getStatusDotTooltip(effectiveStatus, t)}
+                data-status={effectiveStatus}
+                aria-hidden="true"
+              />
               <span className="session-name-text" title={item.session.name}>
                 {item.session.name}
               </span>
@@ -892,11 +919,17 @@ export const SessionSidebar: React.FC = React.memo(() => {
             {group.attentionCount > 0 ? (
               <span
                 className="project-state-dot attention"
+                title={t('sidebar.projectDotAttentionTitle', {
+                  count: group.attentionCount,
+                })}
                 aria-hidden="true"
               />
             ) : group.activeCount > 0 ? (
               <span
                 className="project-state-dot running"
+                title={t('sidebar.projectDotRunningTitle', {
+                  count: group.activeCount,
+                })}
                 aria-hidden="true"
               />
             ) : null}
@@ -1105,7 +1138,12 @@ export const SessionSidebar: React.FC = React.memo(() => {
                 ) : (
                   <ChevronDown size={12} className="group-chevron" aria-hidden="true" />
                 )}
-                <span className="status-dot shelved" aria-hidden="true" />
+                <span
+                  className="status-dot shelved"
+                  title={getStatusDotTooltip('shelved', t)}
+                  data-status="shelved"
+                  aria-hidden="true"
+                />
                 <span className="group-heading-label">{t('status.shelved')}</span>
                 {hasActiveSearch && shelvedPrefCollapsed && (
                   <span className="group-search-hint">{t('sidebar.searchHit')}</span>

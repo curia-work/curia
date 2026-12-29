@@ -298,6 +298,7 @@ export interface Turn {
   timestamp: string;
   author?: string;
   blocks: TurnBlock[];
+  silent?: boolean;
 }
 
 export interface TuiDialogOption {

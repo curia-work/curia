@@ -104,6 +104,14 @@ const STANDALONE_UPLOADED_IMG_RE =
   /^\s*(?:[-*]\s+)?`?((?:\/|~\/)[^`\n]*\/(?:\.user_uploaded|attachments)\/[^`\n]+\.(?:png|jpe?g|webp|gif))`?\s*$/i;
 const INTERNAL_BG_SYSTEM_RE =
   /^\s*(?:\[后台事件\]|\[(?:curia|agentsec)(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)/i;
+const CURIA_SILENT_CMD_RE =
+  /(?:^|[\s/"'&;|(])curia['"]?\s+silent(?:\s|$|['"&;|)])/i;
+const SHELL_TOOL_NAMES = new Set([
+  'run_command',
+  'bash',
+  'shell',
+  'exec_command',
+]);
 
 /**
  * Filter out internal background wakeup system cards (`[后台事件]`, `[curia 通知]`,
@@ -119,6 +127,33 @@ export function isInternalBackgroundSystemTurn(turn: Turn): boolean {
     .trim();
   if (!joined) return true;
   return INTERNAL_BG_SYSTEM_RE.test(joined);
+}
+
+/**
+ * Returns true when an assistant turn was explicitly marked silent (`turn.silent === true`)
+ * or invoked `curia silent` during a non-user background round so it does not pop up as
+ * an intrusive green assistant bubble in the Workbench dialogue stream.
+ * Never suppresses normal assistant replies directly answering a user message.
+ */
+export function isSilentAssistantTurn(
+  turn: Turn,
+  prevTurn?: Turn | null,
+): boolean {
+  if (turn.role !== 'assistant') return false;
+  if (turn.silent === true) return true;
+  if (prevTurn && prevTurn.role === 'user') return false;
+  for (const block of turn.blocks ?? []) {
+    if (block.type !== 'tool_group') continue;
+    for (const tc of block.tool_calls ?? []) {
+      const name = String(tc.name || '').trim().toLowerCase();
+      if (!SHELL_TOOL_NAMES.has(name)) continue;
+      const summary = String(tc.summary || '');
+      if (CURIA_SILENT_CMD_RE.test(summary)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function pad2(n: number): string {
@@ -1017,15 +1052,16 @@ const TurnRow: React.FC<TurnRowProps> = React.memo(
       [turn, annotatedBlockIndices],
     );
 
+    const isAssistant = turn.role === 'assistant';
     const replyTarget = useMemo(
       () =>
-        !isSystem && !isToolOnly
+        isAssistant && !isToolOnly
           ? buildReplyTargetFromTurn(turn, {
               parsedBatch: parsedBatchReview,
               parsedReply: parsedReplyQuote,
             })
           : null,
-      [turn, isSystem, isToolOnly, parsedBatchReview, parsedReplyQuote],
+      [turn, isAssistant, isToolOnly, parsedBatchReview, parsedReplyQuote],
     );
 
     const handleClickReply = useCallback(() => {
@@ -1709,10 +1745,17 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const quickChoiceLockRef = useRef(false);
   const quickChoiceReqIdRef = useRef(0);
 
-  const visibleTurns = useMemo(
-    () => turns.filter((turn) => !isInternalBackgroundSystemTurn(turn)),
-    [turns],
-  );
+  const visibleTurns = useMemo(() => {
+    const out: Turn[] = [];
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i];
+      if (isInternalBackgroundSystemTurn(turn)) continue;
+      const prevRaw = i > 0 ? turns[i - 1] : null;
+      if (isSilentAssistantTurn(turn, prevRaw)) continue;
+      out.push(turn);
+    }
+    return out;
+  }, [turns]);
 
   const isWindowed =
     !showAllTurns &&

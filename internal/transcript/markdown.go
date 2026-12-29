@@ -43,6 +43,7 @@ type Turn struct {
 	Role      string  `json:"role"`
 	Timestamp string  `json:"timestamp"`
 	Blocks    []Block `json:"blocks"`
+	Silent    bool    `json:"silent,omitempty"`
 }
 
 var (
@@ -534,6 +535,7 @@ func cloneTurn(t *Turn) Turn {
 		Role:      t.Role,
 		Timestamp: t.Timestamp,
 		Blocks:    blocks,
+		Silent:    t.Silent,
 	}
 }
 

@@ -199,12 +199,14 @@ describe('Message-level reply quote parser, formatter, and UI UX', () => {
       </>,
     );
 
-    // Only the 2 text-bearing user/assistant turns have reply buttons (not system or tool-only)
+    // Only assistant text turns have reply buttons (not user, system, or tool-only turns)
     const replyButtons = screen.getAllByTestId('turn-reply-btn');
-    expect(replyButtons).toHaveLength(2);
+    expect(replyButtons).toHaveLength(1);
     expect(replyButtons[0]).toHaveAttribute('aria-label');
     expect(replyButtons[0]).toHaveAttribute('title');
 
+    const userRow = document.querySelector('[data-turn-id="u-103"]');
+    expect(userRow?.querySelector('[data-testid="turn-reply-btn"]')).toBeNull();
     const toolOnlyRow = document.querySelector('[data-turn-id="agy-step-101"]');
     expect(toolOnlyRow?.querySelector('[data-testid="turn-reply-btn"]')).toBeNull();
     const sysRow = document.querySelector('[data-turn-id="sys-1"]');

@@ -455,7 +455,7 @@ func (s *Streamer) PeekAgyLiveStreamContext(pathOrID string) (lastUserText, last
 	foundTailDialogue := false
 	for i := len(state.turns) - 1; i >= 0; i-- {
 		t := state.turns[i]
-		if t == nil || t.Role == "system" {
+		if t == nil || t.Role == "system" || t.Silent {
 			continue
 		}
 		if !foundTailDialogue {

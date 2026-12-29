@@ -60,8 +60,8 @@ func TestPricingAndContextWindows(t *testing.T) {
 		t.Fatalf("expected 1M upgrade for >200k observed claude tokens, got %v", w2)
 	}
 	w3 := ResolveContextWindow("gemini-4-neon-high", "agy", nil, "", 50_000)
-	if w3 == nil || *w3 != 1_000_000 {
-		t.Fatalf("expected 1M for gemini-4-neon-high, got %v", w3)
+	if w3 == nil || *w3 != 512_000 {
+		t.Fatalf("expected 512k for gemini-4-neon-high on agy, got %v", w3)
 	}
 	w4 := ResolveContextWindow("", "codex", nil, "", 10_000)
 	if w4 == nil || *w4 != 272_000 {
@@ -72,6 +72,58 @@ func TestPricingAndContextWindows(t *testing.T) {
 	}
 	if hit := CalcCacheHitPct(0, 0, 0); hit != nil {
 		t.Fatalf("expected nil cache hit for 0 tokens, got %v", *hit)
+	}
+}
+
+func TestAgyContextWindow512kAndOverflowUpgrade(t *testing.T) {
+	// 1. 511,300 observed tokens under agy + gemini-4-neon-high -> 512k window & ~99.9%
+	obs := int64(511_300)
+	win := ResolveContextWindow("gemini-4-neon-high", "agy", nil, "", obs)
+	if win == nil || *win != 512_000 {
+		t.Fatalf("expected 512_000 window for agy gemini-4-neon-high at 511_300 tokens, got %v", win)
+	}
+	pct := CalcContextPct(&obs, win)
+	if pct == nil || math.Abs(*pct-99.9) > 1e-9 {
+		t.Fatalf("expected ctx pct 99.9%% for 511_300/512_000, got %v", pct)
+	}
+
+	// 2. All agy Gemini / Orchestrator display names & empty/default fallbacks resolve to 512_000
+	for _, model := range []string{
+		"gemini-4-neon-high",
+		"gemini-4-carbon-medium",
+		"gemini-4-hydrogen-high",
+		"gemini-4-helium-high",
+		"gemini-4-argon-low",
+		"Gemini Neon (High)",
+		"Gemini Carbon (Medium)",
+		"Gemini Hydrogen (High)",
+		"Gemini Helium (High)",
+		"Gemini Argon (Low)",
+		"Orchestrator (Neon)",
+		"gemini-pro-orchestrator",
+		"",
+		"default",
+	} {
+		w := ResolveContextWindow(model, "agy", nil, "", 200_000)
+		if w == nil || *w != 512_000 {
+			t.Errorf("model=%q on agy: expected 512_000, got %v", model, w)
+		}
+	}
+
+	// 3. Observed context > 512_000 upgrades upwards to 1_000_000 (overflow guard)
+	for _, model := range []string{"gemini-4-neon-high", "Gemini Neon (High)", ""} {
+		w := ResolveContextWindow(model, "agy", nil, "", 600_000)
+		if w == nil || *w != 1_000_000 {
+			t.Errorf("model=%q on agy with 600k observed: expected 1_000_000 upgrade, got %v", model, w)
+		}
+	}
+
+	// 4. Explicit annotation `[1m]` and non-agy Gemini remain 1_000_000
+	if w := ResolveContextWindow("gemini-4-neon[1m]", "agy", nil, "", 100_000); w == nil || *w != 1_000_000 {
+		t.Fatalf("expected explicit [1m] to stay 1_000_000, got %v", w)
+	}
+	if w := ResolveContextWindow("gemini-4-neon-high", "", nil, "", 100_000); w == nil || *w != 1_000_000 {
+		t.Fatalf("expected non-agy gemini-4-neon-high to stay 1_000_000, got %v", w)
 	}
 }
 

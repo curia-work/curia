@@ -82,8 +82,11 @@ type Options struct {
 	DisableAgyQuotaRefresh     bool
 	AgyQuotaRefreshInterval    time.Duration
 	AgyQuotaFetchFn            func(ctx context.Context) ([]byte, error)
-	LiveStreamInterval         time.Duration
-	LiveStreamCaptureFn        func(ctx context.Context, session string) string
+	LiveStreamInterval             time.Duration
+	LiveStreamCaptureFn            func(ctx context.Context, session string) string
+	DisableRemoteViewAutoRestore   bool
+	RemoteViewRestoreThrottle      time.Duration
+	CuriaBin                       string
 }
 
 // Daemon is the single authoritative Go Curia Daemon process:
@@ -114,12 +117,19 @@ type Daemon struct {
 	Workbench     *workbench.Service
 	PluginManager *plugins.Manager
 
-	opts              Options
-	controlSock       string
-	remoteReconcileMu sync.Mutex
-	remoteReconcileCh chan struct{}
-	tmuxVersionOnce   sync.Once
-	tmuxVersionVal  string
+	opts                     Options
+	controlSock              string
+	remoteReconcileMu        sync.Mutex
+	remoteReconcileCh        chan struct{}
+	remoteViewRestoreMu      sync.Mutex
+	remoteViewRestoreAt      map[string]time.Time
+	remoteViewPendingMu      sync.Mutex
+	remoteViewPendingHosts   map[string]bool
+	remoteViewRestoreAll     bool
+	remoteViewRestoreCh      chan struct{}
+	remoteViewRestoreRunning atomic.Bool
+	tmuxVersionOnce          sync.Once
+	tmuxVersionVal           string
 
 	tmuxMu       sync.RWMutex
 	tmuxBridge   *tmuxcc.Client
@@ -267,9 +277,12 @@ func New(opts Options) (*Daemon, error) {
 		Attachments: NewAttachmentStore(home),
 		Reviews:           NewReviewStore(home),
 		Locales:           NewLocaleStore(home),
-		RemoteMux:         remote.NewManager(),
-		remoteReconcileCh: make(chan struct{}, 1),
-		secLivenessCh:     make(chan struct{}, 1),
+		RemoteMux:              remote.NewManager(),
+		remoteReconcileCh:      make(chan struct{}, 1),
+		remoteViewRestoreCh:    make(chan struct{}, 1),
+		remoteViewRestoreAt:    map[string]time.Time{},
+		remoteViewPendingHosts: map[string]bool{},
+		secLivenessCh:          make(chan struct{}, 1),
 		opts:              opts,
 		tmuxBridge:    opts.TmuxBridge,
 		voiceState:    map[string]map[string]any{},
@@ -590,6 +603,29 @@ func (d *Daemon) checkWorkersWindowLivenessBatch(ctx context.Context, workers ma
 				cache[key] = res
 			}
 			results[name] = lifecycle.ParseTmuxWindowCheckOutput(res.out, res.err, win, host)
+		}
+		// If any remote worker was confirmed alive over a connected HostMux during
+		// periodic liveness sync, asynchronously check & restore any missing local
+		// tmux mirror tabs (idempotent, throttled, non-focus-stealing).
+		var aliveRemoteHosts map[string]bool
+		for _, name := range remoteWorkers {
+			if results[name].Status != lifecycle.WindowStatusAlive {
+				continue
+			}
+			w := workers[name]
+			st := strings.ToUpper(strings.TrimSpace(w.String("status")))
+			if st == "SHELVED" || st == "CLOSED" {
+				continue
+			}
+			if mux := d.lookupHostMuxForWorker(w, cfg); mux != nil && mux.Connected() {
+				if aliveRemoteHosts == nil {
+					aliveRemoteHosts = map[string]bool{}
+				}
+				aliveRemoteHosts[mux.HostKey()] = true
+			}
+		}
+		for hk := range aliveRemoteHosts {
+			d.triggerRemoteViewRestore(hk)
 		}
 	}
 
@@ -1119,6 +1155,9 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 			go d.remoteReconcileLoop()
 			d.triggerRemoteReconcile()
 		}
+	}
+	if !d.opts.DisableRemoteMux && !d.opts.DisableRemoteViewAutoRestore {
+		d.startRemoteViewRestoreLoop()
 	}
 
 	// 3. Subscribe to UMB 0ms in-memory Pub/Sub -> /ws/events.

@@ -90,19 +90,42 @@ func (m *Manager) OpenRemoteViewTab(name string, w registry.Worker, cfg *config.
 		return ""
 	}
 
-	alive := m.Tmux.AliveWindows(sock, sess)
-	if existing := strings.TrimSpace(w.String("local_window")); existing != "" && alive[existing] {
+	inspect := m.Tmux.InspectSessionWindows(sock, sess)
+	tabName := RemoteViewTabName(name, w.String("host_alias"), w.String("host"))
+	if existing := strings.TrimSpace(w.String("local_window")); existing != "" && !inspect.SecretaryWindows[existing] {
+		if inspect.LiveWindows[existing] {
+			m.arrangeLocalWorkerSidebar(cfg)
+			if selectTab {
+				_ = m.Tmux.SelectWindow(sock, existing)
+				if pane := m.Tmux.ResolveWorkerPane(sock, existing); pane != "" {
+					_ = m.Tmux.SelectPane(sock, pane)
+				}
+			}
+			return existing
+		}
+		if inspect.DeadWindows[existing] {
+			_ = m.Tmux.KillWindow(sock, sess, existing)
+		}
+	}
+	// Idempotency guard: reuse an existing live mirror window with the exact tab name
+	// (never touching secretary windows) instead of spawning duplicate `<name>@<host>` tabs.
+	if byName := inspect.LiveNameToWindow[tabName]; byName != "" && !inspect.SecretaryWindows[byName] {
+		_ = m.Registry.Update(func(reg *registry.Registry) error {
+			if rw := reg.Workers[name]; rw != nil {
+				rw["local_window"] = byName
+			}
+			return nil
+		})
 		m.arrangeLocalWorkerSidebar(cfg)
 		if selectTab {
-			_ = m.Tmux.SelectWindow(sock, existing)
-			if pane := m.Tmux.ResolveWorkerPane(sock, existing); pane != "" {
+			_ = m.Tmux.SelectWindow(sock, byName)
+			if pane := m.Tmux.ResolveWorkerPane(sock, byName); pane != "" {
 				_ = m.Tmux.SelectPane(sock, pane)
 			}
 		}
-		return existing
+		return byName
 	}
 
-	tabName := RemoteViewTabName(name, w.String("host_alias"), w.String("host"))
 	viewCmd := fmt.Sprintf("CURIA_HOME=%s %s remote-view %s",
 		agents.ShellQuote(m.Home),
 		agents.ShellQuote(m.CuriaBin),
