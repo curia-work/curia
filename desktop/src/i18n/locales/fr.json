@@ -11,6 +11,7 @@
   "common.back": "Retour",
   "common.copy": "Copier",
   "common.copied": "Copié",
+  "common.copyFailed": "Échec de la copie",
   "common.switch": "Changer",
   "common.expand": "Déplier",
   "common.collapse": "Replier",
@@ -527,6 +528,7 @@
   "annotation.placeholder": "Saisissez votre commentaire (Entrée pour ajouter, Maj+Entrée retour à la ligne)...",
   "annotation.copyQuoteTitle": "Copier le texte sélectionné (Ctrl/Cmd+C)",
   "annotation.copiedTitle": "Copié",
+  "annotation.copyFailed": "Échec de la copie. Vérifiez les permissions du presse-papiers.",
   "annotation.hint": "Entrée ajouter · Maj+Entrée ligne · Échap annuler",
   "annotation.addToTray": "Ajouter au brouillon",
 
@@ -888,6 +890,7 @@
   "toast.simFailed": "Échec du lancement de la simulation : {error}",
   "toast.reviewSubmitted": "{count} annotation(s) envoyée(s) vers {target}",
   "toast.copiedAttachCmd": "Commande copiée : {cmd}",
+  "toast.copyFailed": "Échec de la copie dans le presse-papiers",
   "toast.noServerConnected": "Aucun serveur disponible connecté",
   "toast.memoryTidyDispatchedRotate": "Instruction envoyée au secrétaire : rangement mémoire puis renouvellement de session",
   "toast.memoryTidyDispatchedKeepWithWorkers": "{count} tâche(s) en cours : instruction de rangement envoyée (session conservée)",

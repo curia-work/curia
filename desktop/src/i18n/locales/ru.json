@@ -11,6 +11,7 @@
   "common.back": "Назад",
   "common.copy": "Копировать",
   "common.copied": "Скопировано",
+  "common.copyFailed": "Ошибка копирования",
   "common.switch": "Выбрать",
   "common.expand": "Развернуть",
   "common.collapse": "Свернуть",
@@ -527,6 +528,7 @@
   "annotation.placeholder": "Введите замечание (Enter — добавить, Shift+Enter — новая строка, Ctrl/Cmd+V — скриншот)...",
   "annotation.copyQuoteTitle": "Копировать выделенный текст (Ctrl/Cmd+C)",
   "annotation.copiedTitle": "Скопировано",
+  "annotation.copyFailed": "Не удалось скопировать. Проверьте доступ к буферу обмена.",
   "annotation.hint": "Enter — добавить · Shift+Enter — строка · Esc — отмена",
   "annotation.addToTray": "В черновик",
 
@@ -888,6 +890,7 @@
   "toast.simFailed": "Не удалось запустить симуляцию: {error}",
   "toast.reviewSubmitted": "Отправлено замечаний ({count}) в {target}",
   "toast.copiedAttachCmd": "Команда скопирована: {cmd}",
+  "toast.copyFailed": "Не удалось скопировать в буфер обмена",
   "toast.noServerConnected": "Нет активного подключения к серверу",
   "toast.memoryTidyDispatchedRotate": "Команда отправлена секретарю: после уборки памяти сессия обновится автоматически",
   "toast.memoryTidyDispatchedKeepWithWorkers": "Обнаружено активных задач: {count}. Команда уборки памяти отправлена (без смены сессии)",

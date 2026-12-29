@@ -20,8 +20,8 @@ import {
   Square,
   Terminal,
 } from 'lucide-react';
-import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   formatShortServerName,
   isRemoteServerProfile,
@@ -150,8 +150,12 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
   }, [moreOpen]);
 
   const handleCopyAttach = async () => {
-    await getDesktopBridge().writeClipboardText(sshAttachCmd);
-    showToast(t('toast.copiedAttachCmd', { cmd: sshAttachCmd }), 'success');
+    const ok = await copyTextToClipboard(sshAttachCmd);
+    if (ok) {
+      showToast(t('toast.copiedAttachCmd', { cmd: sshAttachCmd }), 'success');
+    } else {
+      showToast(t('toast.copyFailed'), 'error');
+    }
   };
 
   const runMenuAction = (fn: () => void) => {

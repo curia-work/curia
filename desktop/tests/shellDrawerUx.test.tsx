@@ -669,6 +669,36 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
     expect(copyRes).toBe(false);
     expect(writeText).toHaveBeenCalledWith('selected terminal text');
 
+    // In Tauri desktop runtime without navigator.clipboard, Ctrl+Shift+C routes through native bridge
+    const origDesktopBridge = window.desktopBridge;
+    const origClipboard = navigator.clipboard;
+    const nativeWrite = vi.fn().mockResolvedValue({ ok: true });
+    try {
+      window.desktopBridge = {
+        isTauri: true,
+        isElectron: true,
+        writeClipboardText: nativeWrite,
+      } as unknown as typeof window.desktopBridge;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      terminalRecords[0].selection = 'tauri wayland shell selection';
+      const tauriCopyRes = terminalRecords[0].customKeyHandler?.(
+        new KeyboardEvent('keydown', { key: 'C', ctrlKey: true, shiftKey: true }),
+      );
+      expect(tauriCopyRes).toBe(false);
+      await waitFor(() => {
+        expect(nativeWrite).toHaveBeenCalledWith('tauri wayland shell selection');
+      });
+    } finally {
+      window.desktopBridge = origDesktopBridge;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: origClipboard,
+      });
+    }
+
     const pasteRes = terminalRecords[0].customKeyHandler?.(
       new KeyboardEvent('keydown', { key: 'V', ctrlKey: true, shiftKey: true }),
     );

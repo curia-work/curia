@@ -14,6 +14,7 @@ import {
 import { getDesktopBridge } from '../api/bridge';
 import type { PtyPaneSizeInfo } from '../api/client';
 import { useI18n } from '../i18n';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import {
   getDaemonClient,
@@ -249,9 +250,9 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
             if (k === 'c') {
               const sel =
                 typeof term.getSelection === 'function' ? term.getSelection() : '';
-              if (sel && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(sel).catch(() => {});
+              if (sel) {
                 ev.preventDefault();
+                void copyTextToClipboard(sel);
                 return false;
               }
             } else if (k === 'v') {
