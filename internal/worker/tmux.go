@@ -82,6 +82,7 @@ type SessionWindowInspect struct {
 	LiveWindows      map[string]bool
 	DeadWindows      map[string]bool
 	LiveNameToWindow map[string]string
+	DeadNameToWindow map[string]string
 	SecretaryWindows map[string]bool
 }
 
@@ -91,6 +92,7 @@ func (t *TmuxRunner) InspectSessionWindows(sock, session string) SessionWindowIn
 		LiveWindows:      map[string]bool{},
 		DeadWindows:      map[string]bool{},
 		LiveNameToWindow: map[string]string{},
+		DeadNameToWindow: map[string]string{},
 		SecretaryWindows: map[string]bool{},
 	}
 	if session == "" && t != nil {
@@ -109,6 +111,7 @@ func (t *TmuxRunner) InspectSessionWindows(sock, session string) SessionWindowIn
 	winNames := map[string]string{}
 	hasLiveWorkerPane := map[string]bool{}
 	hasDeadWorkerPane := map[string]bool{}
+	hasSidebarPane := map[string]bool{}
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -138,10 +141,17 @@ func (t *TmuxRunner) InspectSessionWindows(sock, session string) SessionWindowIn
 		if role == "" {
 			role = role2
 		}
-		if pid == "%0" || role == "secretary" || wname == "secretary" {
+		if pid == "%0" || role == "secretary" || wname == "secretary" ||
+			role == "notices" || role == "queue" || role == "status" ||
+			role == "reminders" || role == "dashboard" {
 			res.SecretaryWindows[wid] = true
 		}
-		if role == "sidebar" || role == "dashboard" {
+		if role == "worker-sidebar" || role == "sidebar" || strings.Contains(role, "sidebar") {
+			hasSidebarPane[wid] = true
+			continue
+		}
+		if role == "notices" || role == "queue" || role == "status" ||
+			role == "reminders" || role == "dashboard" {
 			continue
 		}
 		if dead {
@@ -160,8 +170,13 @@ func (t *TmuxRunner) InspectSessionWindows(sock, session string) SessionWindowIn
 					}
 				}
 			}
-		} else if hasDeadWorkerPane[wid] && !res.SecretaryWindows[wid] {
+		} else if !res.SecretaryWindows[wid] && (hasDeadWorkerPane[wid] || hasSidebarPane[wid]) {
 			res.DeadWindows[wid] = true
+			if wn := winNames[wid]; wn != "" {
+				if _, exists := res.DeadNameToWindow[wn]; !exists {
+					res.DeadNameToWindow[wn] = wid
+				}
+			}
 		}
 	}
 	return res
@@ -441,7 +456,8 @@ func (t *TmuxRunner) ResolveWorkerPane(sock, windowID string) string {
 		if first == "" {
 			first = pid
 		}
-		if role != "sidebar" {
+		rl := strings.ToLower(strings.TrimSpace(role))
+		if rl != "sidebar" && rl != "worker-sidebar" && !strings.Contains(rl, "sidebar") {
 			return pid
 		}
 	}

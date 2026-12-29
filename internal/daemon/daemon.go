@@ -128,6 +128,7 @@ type Daemon struct {
 	remoteViewRestoreAll     bool
 	remoteViewRestoreCh      chan struct{}
 	remoteViewRestoreRunning atomic.Bool
+	testBeforeRemoteViewOpen func(name string) // optional test hook before registry re-check/open
 	tmuxVersionOnce          sync.Once
 	tmuxVersionVal           string
 

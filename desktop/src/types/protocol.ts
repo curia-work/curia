@@ -270,7 +270,9 @@ export interface DaemonState {
 export interface ToolCallItem {
   id?: string;
   name: string;
-  summary: string;
+  summary?: string;
+  detail?: string;
+  args?: Record<string, unknown>;
   status: 'running' | 'done' | 'error';
   duration_ms?: number;
   input_preview?: string;

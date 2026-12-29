@@ -320,9 +320,172 @@ Host syd-host
 		t.Fatalf("dead-pane replacement stole focus: got %q, want %q", got, focusWin)
 	}
 
+	// [P1-1a] Dead main pane (`remain-on-exit`, pane_dead=1) WITH a live `@curia-role=worker-sidebar` pane
+	// MUST still be treated as dead and cleanly replaced (not mistaken for a live window)!
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "kill-window", "-t", saved2.String("local_window"))
+	deadWithSidebarWin := runIsolatedTmuxCmd(t, tmuxTmp, localSock,
+		"new-window", "-d", "-t", "="+localSess+":", "-n", wantTab, "-P", "-F", "#{window_id}", "sh", "-c", "sleep 0.2; exit 1")
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "set-window-option", "-t", deadWithSidebarWin, "remain-on-exit", "on")
+	mainPaneDeadSb := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-panes", "-t", deadWithSidebarWin, "-F", "#{pane_id}")
+	sbPane := runIsolatedTmuxCmd(t, tmuxTmp, localSock,
+		"split-window", "-d", "-h", "-t", mainPaneDeadSb, "-P", "-F", "#{pane_id}", "sleep", "60")
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "set-option", "-p", "-t", sbPane, "@curia-role", "worker-sidebar")
+	deadSbDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadSbDeadline) {
+		pd := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "display-message", "-p", "-t", mainPaneDeadSb, "#{pane_dead}")
+		if pd == "1" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Also verify secretary dashboard pane role (`@curia-role=notices`) in a renamed window is guarded as SecretaryWindows!
+	dashWin := runIsolatedTmuxCmd(t, tmuxTmp, localSock,
+		"new-window", "-d", "-t", "="+localSess+":", "-n", "custom-dash", "-P", "-F", "#{window_id}", "sleep", "60")
+	dashPane := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-panes", "-t", dashWin, "-F", "#{pane_id}")
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "set-option", "-p", "-t", dashPane, "@curia-role", "notices")
+
+	mgrInspect := d.workerManager()
+	insp1 := mgrInspect.Tmux.InspectSessionWindows(localSock, localSess)
+	mgrInspect.Shutdown()
+	if !insp1.SecretaryWindows[dashWin] || insp1.DeadWindows[dashWin] {
+		t.Fatalf("expected dashboard role window %q in SecretaryWindows and not DeadWindows: %+v", dashWin, insp1)
+	}
+	if insp1.LiveWindows[deadWithSidebarWin] || !insp1.DeadWindows[deadWithSidebarWin] {
+		t.Fatalf("expected dead-main + live worker-sidebar window %q in DeadWindows (not LiveWindows): %+v", deadWithSidebarWin, insp1)
+	}
+
+	_ = d.Registry.Update(func(reg *registry.Registry) error {
+		reg.Workers["scholarpedia"]["local_window"] = deadWithSidebarWin
+		return nil
+	})
+	time.Sleep(250 * time.Millisecond)
+	if n := d.restoreRemoteViewTabs(context.Background(), ""); n != 1 {
+		t.Fatalf("expected dead-main+worker-sidebar tab to be replaced (restored=1), got %d", n)
+	}
+	saved3, _ := d.Registry.Lookup("scholarpedia", false)
+	if saved3 == nil || saved3.String("local_window") == "" || saved3.String("local_window") == deadWithSidebarWin {
+		t.Fatalf("expected fresh local_window replacing deadWithSidebarWin %q, got %#v", deadWithSidebarWin, saved3)
+	}
+	winsAfterDeadSb := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-windows", "-t", "="+localSess, "-F", "#{window_id}|#{window_name}")
+	if strings.Contains(winsAfterDeadSb, deadWithSidebarWin+"|") {
+		t.Fatalf("expected old deadWithSidebarWin %q to be killed:\n%s", deadWithSidebarWin, winsAfterDeadSb)
+	}
+
+	// [P1-1b] Orphan `@curia-role=worker-sidebar` window (ONLY a live worker-sidebar pane left,
+	// main pane already exited) MUST be marked DeadWindows and cleaned up on restore!
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "kill-window", "-t", saved3.String("local_window"))
+	orphanSbWin := runIsolatedTmuxCmd(t, tmuxTmp, localSock,
+		"new-window", "-d", "-t", "="+localSess+":", "-n", wantTab, "-P", "-F", "#{window_id}", "sleep", "60")
+	orphanSbPane := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-panes", "-t", orphanSbWin, "-F", "#{pane_id}")
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "set-option", "-p", "-t", orphanSbPane, "@curia-role", "worker-sidebar")
+
+	mgrInspect2 := d.workerManager()
+	insp2 := mgrInspect2.Tmux.InspectSessionWindows(localSock, localSess)
+	mgrInspect2.Shutdown()
+	if insp2.LiveWindows[orphanSbWin] || !insp2.DeadWindows[orphanSbWin] {
+		t.Fatalf("expected orphan worker-sidebar window %q in DeadWindows (not LiveWindows): %+v", orphanSbWin, insp2)
+	}
+
+	_ = d.Registry.Update(func(reg *registry.Registry) error {
+		reg.Workers["scholarpedia"]["local_window"] = orphanSbWin
+		return nil
+	})
+	time.Sleep(250 * time.Millisecond)
+	if n := d.restoreRemoteViewTabs(context.Background(), ""); n != 1 {
+		t.Fatalf("expected orphan worker-sidebar tab to be replaced (restored=1), got %d", n)
+	}
+	saved4, _ := d.Registry.Lookup("scholarpedia", false)
+	if saved4 == nil || saved4.String("local_window") == "" || saved4.String("local_window") == orphanSbWin {
+		t.Fatalf("expected fresh local_window replacing orphanSbWin %q, got %#v", orphanSbWin, saved4)
+	}
+	winsAfterOrphan := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-windows", "-t", "="+localSess, "-F", "#{window_id}|#{window_name}")
+	if strings.Contains(winsAfterOrphan, orphanSbWin+"|") {
+		t.Fatalf("expected orphan sidebar window %q to be killed:\n%s", orphanSbWin, winsAfterOrphan)
+	}
+	if got := activeWinOf(); got != focusWin {
+		t.Fatalf("worker-sidebar replacement stole focus: got %q, want %q", got, focusWin)
+	}
+
+	// [P2-1] Registry re-check right before OpenRemoteViewTab: if worker becomes SHELVED, CLOSED,
+	// or deleted between initial snapshot/remote check and OpenRemoteViewTab, skip without creating orphan tab!
+	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "kill-window", "-t", saved4.String("local_window"))
+	for _, tc := range []struct {
+		name   string
+		mutate func(reg *registry.Registry)
+	}{
+		{
+			name: "shelved-mid-restore",
+			mutate: func(reg *registry.Registry) {
+				reg.Workers["scholarpedia"]["status"] = "SHELVED"
+			},
+		},
+		{
+			name: "closed-mid-restore",
+			mutate: func(reg *registry.Registry) {
+				reg.Workers["scholarpedia"]["status"] = "CLOSED"
+			},
+		},
+		{
+			name: "deleted-mid-restore",
+			mutate: func(reg *registry.Registry) {
+				delete(reg.Workers, "scholarpedia")
+			},
+		},
+	} {
+		_ = d.Registry.Update(func(reg *registry.Registry) error {
+			reg.Workers["scholarpedia"] = registry.Worker{
+				"name":             "scholarpedia",
+				"agent":            "claude",
+				"host":             "syd-host",
+				"host_alias":       "syd",
+				"remote_session":   remoteSess,
+				"remote_curia_bin": "/usr/local/bin/curia",
+				"window":           remWin,
+				"local_window":     "@9999",
+				"status":           "PROGRESS",
+			}
+			return nil
+		})
+		hookCalled := false
+		d.testBeforeRemoteViewOpen = func(wn string) {
+			if wn == "scholarpedia" {
+				hookCalled = true
+				_ = d.Registry.Update(func(reg *registry.Registry) error {
+					tc.mutate(reg)
+					return nil
+				})
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+		n := d.restoreRemoteViewTabs(context.Background(), "")
+		d.testBeforeRemoteViewOpen = nil
+		if !hookCalled {
+			t.Fatalf("[%s] expected testBeforeRemoteViewOpen hook to fire", tc.name)
+		}
+		if n != 0 {
+			t.Fatalf("[%s] expected 0 restored tabs when worker became inactive mid-restore, got %d", tc.name, n)
+		}
+		winsNow := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-windows", "-t", "="+localSess, "-F", "#{window_id}|#{window_name}")
+		if strings.Contains(winsNow, "|"+wantTab) {
+			t.Fatalf("[%s] orphan mirror tab %q was created despite mid-restore state change:\n%s", tc.name, wantTab, winsNow)
+		}
+	}
+
 	// Verify config toggle `auto_restore_remote_view: false` safely skips restoration.
-	newWin := saved2.String("local_window")
-	runIsolatedTmuxCmd(t, tmuxTmp, localSock, "kill-window", "-t", newWin)
+	_ = d.Registry.Update(func(reg *registry.Registry) error {
+		reg.Workers["scholarpedia"] = registry.Worker{
+			"name":             "scholarpedia",
+			"agent":            "claude",
+			"host":             "syd-host",
+			"host_alias":       "syd",
+			"remote_session":   remoteSess,
+			"remote_curia_bin": "/usr/local/bin/curia",
+			"window":           remWin,
+			"local_window":     "@9999",
+			"status":           "PROGRESS",
+		}
+		return nil
+	})
 	writeCfg(false)
 	time.Sleep(250 * time.Millisecond)
 	if n := d.restoreRemoteViewTabs(context.Background(), ""); n != 0 {

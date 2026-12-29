@@ -481,8 +481,22 @@ func (d *Daemon) restoreRemoteViewTabs(ctx context.Context, targetHostKey string
 		if check.Status != lifecycle.WindowStatusAlive {
 			continue
 		}
+		if d.testBeforeRemoteViewOpen != nil {
+			d.testBeforeRemoteViewOpen(c.name)
+		}
+		freshW, _ := d.Registry.Lookup(c.name, false)
+		if freshW == nil {
+			continue
+		}
+		freshSt := strings.ToUpper(strings.TrimSpace(freshW.String("status")))
+		if freshSt == "SHELVED" || freshSt == "CLOSED" {
+			continue
+		}
+		if strings.TrimSpace(freshW.String("host")) == "" || strings.TrimSpace(freshW.String("window")) == "" {
+			continue
+		}
 		d.remoteViewRestoreAt[c.name] = time.Now()
-		if lw := mgr.OpenRemoteViewTab(c.name, c.w, cfg, false); lw != "" {
+		if lw := mgr.OpenRemoteViewTab(c.name, freshW, cfg, false); lw != "" {
 			restored++
 		}
 	}

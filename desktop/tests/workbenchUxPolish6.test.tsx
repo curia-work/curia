@@ -403,6 +403,68 @@ describe('Workbench UX Polish 6-item regressions', () => {
         },
       ],
     });
+    // Real Go daemon JSON shape: NO `summary`, only `detail` + `args.CommandLine` (or `args.command`)
+    const daemonJsonSilentTurn = makeTurn({
+      turn_id: 'a-silent-daemon-json',
+      role: 'assistant',
+      blocks: [
+        { block_index: 0, type: 'markdown', raw_markdown: '（Go daemon JSON 静默结束）' },
+        {
+          block_index: 1,
+          type: 'tool_group',
+          raw_markdown: '',
+          tool_calls: [
+            {
+              id: 'tc-daemon-1',
+              name: 'run_command',
+              detail: 'Run curia silent',
+              args: { CommandLine: '/home/dev/.curia-remote/bin/curia silent' },
+              status: 'done',
+            },
+          ],
+        },
+      ],
+    });
+    const daemonDetailOnlySilentTurn = makeTurn({
+      turn_id: 'a-silent-daemon-detail',
+      role: 'assistant',
+      blocks: [
+        { block_index: 0, type: 'markdown', raw_markdown: '（仅 detail 静默）' },
+        {
+          block_index: 1,
+          type: 'tool_group',
+          raw_markdown: '',
+          tool_calls: [
+            {
+              id: 'tc-daemon-2',
+              name: 'run_command',
+              detail: '/usr/local/bin/curia silent',
+              status: 'done',
+            },
+          ],
+        },
+      ],
+    });
+    const daemonArgsLowerCmdSilentTurn = makeTurn({
+      turn_id: 'a-silent-daemon-cmd',
+      role: 'assistant',
+      blocks: [
+        { block_index: 0, type: 'markdown', raw_markdown: '（bash command 静默）' },
+        {
+          block_index: 1,
+          type: 'tool_group',
+          raw_markdown: '',
+          tool_calls: [
+            {
+              id: 'tc-daemon-3',
+              name: 'bash',
+              args: { command: 'curia silent' },
+              status: 'done',
+            },
+          ],
+        },
+      ],
+    });
     const directUserReplyWithSilentWord = makeTurn({
       turn_id: 'u-2',
       role: 'user',
@@ -425,7 +487,8 @@ describe('Workbench UX Polish 6-item regressions', () => {
             {
               id: 'tc-direct',
               name: 'run_command',
-              summary: 'curia silent',
+              detail: 'Run curia silent',
+              args: { CommandLine: '/home/dev/.curia-remote/bin/curia silent' },
               status: 'done',
             },
           ],
@@ -433,9 +496,12 @@ describe('Workbench UX Polish 6-item regressions', () => {
       ],
     });
 
-    // Unit-check helper directly
+    // Unit-check helper directly (both mock `summary` and real Go daemon `detail` / `args` JSON)
     expect(isSilentAssistantTurn(explicitSilentTurn, userTurn)).toBe(true);
     expect(isSilentAssistantTurn(toolSilentTurn, bgSysWake)).toBe(true);
+    expect(isSilentAssistantTurn(daemonJsonSilentTurn, bgSysWake)).toBe(true);
+    expect(isSilentAssistantTurn(daemonDetailOnlySilentTurn, bgSysWake)).toBe(true);
+    expect(isSilentAssistantTurn(daemonArgsLowerCmdSilentTurn, bgSysWake)).toBe(true);
     expect(isSilentAssistantTurn(directAsstAnswer, directUserReplyWithSilentWord)).toBe(false);
     expect(isSilentAssistantTurn(normalReply, userTurn)).toBe(false);
 
@@ -449,15 +515,21 @@ describe('Workbench UX Polish 6-item regressions', () => {
           explicitSilentTurn,
           bgSysWake,
           toolSilentTurn,
+          daemonJsonSilentTurn,
+          daemonDetailOnlySilentTurn,
+          daemonArgsLowerCmdSilentTurn,
           directUserReplyWithSilentWord,
           directAsstAnswer,
         ]}
       />,
     );
 
-    // Issue 4: both silent background bubbles are hidden; normal replies & direct user Q&A remain visible
+    // Issue 4: all silent background bubbles (including real Go daemon JSON shapes) are hidden; normal replies & direct user Q&A remain visible
     expect(screen.queryByText('（已静默处理后台派单）')).not.toBeInTheDocument();
     expect(screen.queryByText('（静默收尾）')).not.toBeInTheDocument();
+    expect(screen.queryByText('（Go daemon JSON 静默结束）')).not.toBeInTheDocument();
+    expect(screen.queryByText('（仅 detail 静默）')).not.toBeInTheDocument();
+    expect(screen.queryByText('（bash command 静默）')).not.toBeInTheDocument();
     expect(screen.getByText('CI 已经全绿通过了。')).toBeInTheDocument();
     expect(screen.getByText(/即可静默结束后台轮次/)).toBeInTheDocument();
 

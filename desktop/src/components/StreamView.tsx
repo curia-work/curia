@@ -147,9 +147,20 @@ export function isSilentAssistantTurn(
     for (const tc of block.tool_calls ?? []) {
       const name = String(tc.name || '').trim().toLowerCase();
       if (!SHELL_TOOL_NAMES.has(name)) continue;
-      const summary = String(tc.summary || '');
-      if (CURIA_SILENT_CMD_RE.test(summary)) {
-        return true;
+      const candidates = [
+        tc.summary,
+        tc.detail,
+        tc.args?.CommandLine,
+        tc.args?.command,
+      ];
+      for (const cand of candidates) {
+        if (
+          typeof cand === 'string' &&
+          cand.trim() !== '' &&
+          CURIA_SILENT_CMD_RE.test(cand)
+        ) {
+          return true;
+        }
       }
     }
   }

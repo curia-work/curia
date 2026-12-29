@@ -92,6 +92,7 @@ func (m *Manager) OpenRemoteViewTab(name string, w registry.Worker, cfg *config.
 
 	inspect := m.Tmux.InspectSessionWindows(sock, sess)
 	tabName := RemoteViewTabName(name, w.String("host_alias"), w.String("host"))
+	killedWin := ""
 	if existing := strings.TrimSpace(w.String("local_window")); existing != "" && !inspect.SecretaryWindows[existing] {
 		if inspect.LiveWindows[existing] {
 			m.arrangeLocalWorkerSidebar(cfg)
@@ -105,6 +106,7 @@ func (m *Manager) OpenRemoteViewTab(name string, w registry.Worker, cfg *config.
 		}
 		if inspect.DeadWindows[existing] {
 			_ = m.Tmux.KillWindow(sock, sess, existing)
+			killedWin = existing
 		}
 	}
 	// Idempotency guard: reuse an existing live mirror window with the exact tab name
@@ -124,6 +126,9 @@ func (m *Manager) OpenRemoteViewTab(name string, w registry.Worker, cfg *config.
 			}
 		}
 		return byName
+	}
+	if deadByName := inspect.DeadNameToWindow[tabName]; deadByName != "" && deadByName != killedWin && !inspect.SecretaryWindows[deadByName] {
+		_ = m.Tmux.KillWindow(sock, sess, deadByName)
 	}
 
 	viewCmd := fmt.Sprintf("CURIA_HOME=%s %s remote-view %s",

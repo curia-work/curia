@@ -325,6 +325,193 @@ func TestAgySilentBackgroundTurnsHiddenWhileUserRepliesPreserved(t *testing.T) {
 	}
 }
 
+func TestAgySyncWatchNewUMBEventResetsSilentAndNarrowsHookContinuation(t *testing.T) {
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "transcript.jsonl")
+	st := NewStreamer(StreamerOptions{StateDir: dir, AgyDir: dir})
+
+	var sb strings.Builder
+	// 1. Background PROGRESS event silenced via `curia silent`.
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 1,
+		"type":       "SYSTEM_MESSAGE",
+		"created_at": "2026-12-29T12:00:00Z",
+		"content":    "<SYSTEM_MESSAGE>worker 的汇报「w-sync」\nTYPE: PROGRESS\nDID: building</SYSTEM_MESSAGE>",
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 2,
+		"type":       "PLANNER_RESPONSE",
+		"created_at": "2026-12-29T12:00:01Z",
+		"content":    "（后台进度静默）",
+		"tool_calls": []any{
+			map[string]any{
+				"id":   "tc-silent-sync",
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "/home/dev/.curia-remote/bin/curia silent"},
+			},
+			map[string]any{
+				"id":   "tc-watch-dup",
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "/home/dev/.curia-remote/bin/curia watch"},
+			},
+		},
+	}))
+	// 2. Duplicate watch output MUST NOT reset agyBgSilent.
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index":   3,
+		"type":         "GENERIC",
+		"status":       "DONE",
+		"tool_call_id": "tc-watch-dup",
+		"created_at":   "2026-12-29T12:00:02Z",
+		"content":      "Command exited with code 0.\n\nCommand output:\nanother watch is already running\n",
+	}))
+	// 3. PostInvocation hook continuation keeps agyBgSilent armed while re-arming `curia watch`.
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 4,
+		"type":       "SYSTEM_MESSAGE",
+		"created_at": "2026-12-29T12:00:03Z",
+		"content":    "<SYSTEM_MESSAGE>The following system message was injected by a PostInvocation hook:\nArm curia watch before ending.</SYSTEM_MESSAGE>",
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 5,
+		"type":       "PLANNER_RESPONSE",
+		"created_at": "2026-12-29T12:00:04Z",
+		"content":    "（hook 补挂静默）",
+		"tool_calls": []any{
+			map[string]any{
+				"id":   "tc-watch-done",
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "/home/dev/.curia-remote/bin/curia watch"},
+			},
+		},
+	}))
+	// 4. Synchronous `curia watch` returns a NEW worker DONE report (no SYSTEM_MESSAGE!).
+	//    MUST reset state.agyBgSilent so the secretary's user-facing report is NOT swallowed!
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index":   6,
+		"type":         "GENERIC",
+		"status":       "DONE",
+		"tool_call_id": "tc-watch-done",
+		"created_at":   "2026-12-29T12:00:05Z",
+		"content": "Command exited with code 0.\n\nCommand output:\n" +
+			"[curia 通知] （通知）worker 的汇报「w-sync」：\nTYPE: DONE\nRESULT: PR #30 fixed and CI green\n",
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 7,
+		"type":       "PLANNER_RESPONSE",
+		"created_at": "2026-12-29T12:00:06Z",
+		"content":    "worker w-sync 已完成 PR #30 修复，CI 全部通过。",
+	}))
+
+	// 5. Another silent round followed by background-handoff GENERIC result (`Tool is running as a background task`)
+	//    that contains a desktop prefix in task text MUST NOT double-extract or reset silent;
+	//    then a non-PostInvocation hook (`SessionStart hook:`) MUST reset agyBgSilent!
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 8,
+		"type":       "SYSTEM_MESSAGE",
+		"created_at": "2026-12-29T12:01:00Z",
+		"content":    "<SYSTEM_MESSAGE>worker 的汇报「w-bg」\nTYPE: PROGRESS\nDID: testing</SYSTEM_MESSAGE>",
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 9,
+		"type":       "PLANNER_RESPONSE",
+		"created_at": "2026-12-29T12:01:01Z",
+		"content":    "（静默2）",
+		"tool_calls": []any{
+			map[string]any{
+				"id":   "tc-silent-2",
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "curia silent"},
+			},
+			map[string]any{
+				"id":   "tc-watch-bg",
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "curia watch"},
+			},
+		},
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index":   10,
+		"type":         "GENERIC",
+		"status":       "RUNNING",
+		"tool_call_id": "tc-watch-bg",
+		"created_at":   "2026-12-29T12:01:02Z",
+		"content":      "Tool is running as a background task with task id: conv/task-99\nTask logs are available at: file:///tmp/task-99.log",
+	}))
+	// Non-PostInvocation hook (SessionStart hook) MUST NOT keep agyBgSilent armed!
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 11,
+		"type":       "SYSTEM_MESSAGE",
+		"created_at": "2026-12-29T12:02:00Z",
+		"content":    "<SYSTEM_MESSAGE>The following system message was injected by a SessionStart hook:\nSession restarted.</SYSTEM_MESSAGE>",
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index": 12,
+		"type":       "PLANNER_RESPONSE",
+		"created_at": "2026-12-29T12:02:01Z",
+		"content":    "会话已重启，继续汇报当前进展。",
+		"tool_calls": []any{
+			map[string]any{
+				"id":   "tc-watch-fwd",
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "curia watch"},
+			},
+		},
+	}))
+	// 6. Sync `curia watch` returning a forwarded message MUST create a system turn (`[秘书转达] ...`).
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"step_index":   13,
+		"type":         "GENERIC",
+		"status":       "DONE",
+		"tool_call_id": "tc-watch-fwd",
+		"created_at":   "2026-12-29T12:02:02Z",
+		"content":      "Command exited with code 0.\n\nCommand output:\n[curia] 秘书转来的消息：请优先合并热修复\n",
+	}))
+
+	appendFile(t, tp, sb.String())
+
+	res, err := st.ReadTurns("agy", tp, ReadTurnsOptions{})
+	if err != nil {
+		t.Fatalf("ReadTurns: %v", err)
+	}
+
+	var visibleAssts []string
+	var sysTexts []string
+	for _, turn := range res.Turns {
+		switch turn.Role {
+		case "assistant":
+			if !turn.Silent {
+				visibleAssts = append(visibleAssts, joinTurnMarkdown(turn))
+			}
+		case "system":
+			sysTexts = append(sysTexts, joinTurnMarkdown(turn))
+		}
+	}
+	if len(visibleAssts) != 2 {
+		t.Fatalf("expected 2 visible assistant turns (post-sync-watch DONE report + post-SessionStart report), got %d: %#v", len(visibleAssts), visibleAssts)
+	}
+	if !strings.Contains(visibleAssts[0], "worker w-sync 已完成 PR #30 修复") {
+		t.Fatalf("expected sync-watch DONE report to be visible, got %q", visibleAssts[0])
+	}
+	if !strings.Contains(visibleAssts[1], "会话已重启，继续汇报当前进展") {
+		t.Fatalf("expected post-SessionStart hook turn to be visible, got %q", visibleAssts[1])
+	}
+	for _, txt := range visibleAssts {
+		if strings.Contains(txt, "静默") {
+			t.Fatalf("silenced text leaked into visible assistant turns: %q", txt)
+		}
+	}
+	foundForwarded := false
+	for _, stxt := range sysTexts {
+		if strings.Contains(stxt, "[秘书转达] 请优先合并热修复") {
+			foundForwarded = true
+		}
+	}
+	if !foundForwarded {
+		t.Fatalf("expected sync-watch forwarded message to create a system turn, got system turns: %#v", sysTexts)
+	}
+}
+
 func joinTurnMarkdown(turn Turn) string {
 	var parts []string
 	for _, b := range turn.Blocks {
