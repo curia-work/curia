@@ -1,3 +1,4 @@
+mod clipboard;
 mod commands;
 mod daemon;
 mod quit;

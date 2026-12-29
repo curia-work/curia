@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/queue"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/umb"
@@ -57,8 +58,28 @@ func (e *Engine) secretaryPromptPath() string {
 	if strings.EqualFold(e.cfg().SecretaryAgent, "agy") {
 		body += e.agySecretaryAddendum()
 	}
+	if hb := config.FormatPersonalHandbookSection(e.Home, e.cfg()); hb != "" {
+		body = strings.TrimRight(body, "\n") + "\n\n" + hb
+	}
 	_ = atomicWriteFile(p, []byte(body), 0o644)
 	return p
+}
+
+// loadSecretaryPromptRules reads secretary-prompt.md and guarantees $CURIA_HOME/handbook.md
+// is attached if present on disk and not already embedded in the rendered prompt file.
+func (e *Engine) loadSecretaryPromptRules() string {
+	rulesBytes, _ := os.ReadFile(e.secretaryPromptPath())
+	rules := string(rulesBytes)
+	if hb := config.FormatPersonalHandbookSection(e.Home, e.cfg()); hb != "" {
+		if !strings.Contains(rules, config.PersonalHandbookPath(e.Home)) {
+			if rules == "" {
+				rules = hb
+			} else {
+				rules = strings.TrimRight(rules, "\n") + "\n\n" + hb
+			}
+		}
+	}
+	return rules
 }
 
 func (e *Engine) loadBaseSecretaryPrompt() string {
@@ -183,11 +204,19 @@ func (e *Engine) compactStatusSummary(shelvedLimit int) string {
 
 func (e *Engine) secretaryStartupBriefing(watchdogNote string) string {
 	cfg := e.cfg()
+	manualLine := cfg.Tr(
+		fmt.Sprintf("[curia] 状态目录 %s；你的工作手册文件 prompts/secretary.md", e.Home),
+		fmt.Sprintf("[curia] State directory %s; your work manual prompts/secretary.md", e.Home),
+	)
+	if _, ok := config.ReadPersonalHandbook(e.Home); ok {
+		hbPath := config.PersonalHandbookPath(e.Home)
+		manualLine += cfg.Tr(
+			fmt.Sprintf("；已自动加载用户个人工作手册 %s（优先级高于通用默认值）", hbPath),
+			fmt.Sprintf("; personal handbook loaded from %s (overrides generic defaults)", hbPath),
+		)
+	}
 	out := []string{
-		cfg.Tr(
-			fmt.Sprintf("[curia] 状态目录 %s；你的工作手册文件 prompts/secretary.md", e.Home),
-			fmt.Sprintf("[curia] State directory %s; your work manual prompts/secretary.md", e.Home),
-		),
+		manualLine,
 		cfg.Tr(secretaryStartupReportZh, secretaryStartupReportEn),
 	}
 	if watchdogNote != "" {
@@ -1281,8 +1310,7 @@ func (e *Engine) hookAgySecretarySessionStart(data map[string]any) Result {
 		"briefing_injected_run": runPID,
 		"checkpoint_step":       cpVal,
 	})
-	rulesBytes, _ := os.ReadFile(e.secretaryPromptPath())
-	rules := string(rulesBytes)
+	rules := e.loadSecretaryPromptRules()
 	brief := e.secretaryStartupBriefing(watchdogNote)
 	var parts []string
 	if rules != "" {
@@ -1335,14 +1363,14 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 	today := e.now().Format("2006-01-02")
 
 	if newCheckpoint {
-		rulesBytes, _ := os.ReadFile(e.secretaryPromptPath())
+		rules := e.loadSecretaryPromptRules()
 		brief := e.secretaryStartupBriefing(e.ensureReminderChecker())
 		contextParts = append(contextParts, cfg.Tr(
 			"[curia] 检测到会话刚触发 CHECKPOINT 上下文压缩，已重新注入完整秘书规则与当前状态简报（磁盘上的 registry / queue / notices / secretary-notes.md 为准）。",
 			"[curia] Detected a new CHECKPOINT context compaction; re-injecting the full secretary rules and current status briefing (disk state in registry / queue / notices / secretary-notes.md is authoritative).",
 		))
-		if len(rulesBytes) > 0 {
-			contextParts = append(contextParts, string(rulesBytes))
+		if rules != "" {
+			contextParts = append(contextParts, rules)
 		}
 		if brief != "" {
 			contextParts = append(contextParts, "---\n\n"+brief)
@@ -1360,10 +1388,10 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 		stateUpdates["briefing_injected_run"] = runPID
 		stateUpdates["checkpoint_step"] = cpStep
 	} else if runPID > 0 && !sidInjected {
-		rulesBytes, _ := os.ReadFile(e.secretaryPromptPath())
+		rules := e.loadSecretaryPromptRules()
 		brief := e.secretaryStartupBriefing(e.ensureReminderChecker())
-		if len(rulesBytes) > 0 {
-			contextParts = append(contextParts, string(rulesBytes))
+		if rules != "" {
+			contextParts = append(contextParts, rules)
 		}
 		if brief != "" {
 			contextParts = append(contextParts, "---\n\n"+brief)

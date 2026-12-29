@@ -134,6 +134,7 @@ curia memory search|doctor|brief  # BM25 memory index & project brief
 curia history search|tail|reindex # search sharded worker history
 curia review [--print]            # 3-day generic manual review & memory hygiene
 curia distill [--since 7d] [--dump-only] [--dry-run]  # distill pure secretary dialogs into personal handbook.md proposals
+curia sync [init|status|push|pull] # sync personal handbook, memory, lessons, notes & queues via private Git repo
 curia plugin list|info|doctor     # inspect external plugins in ~/.curia/plugins/
 curia sim claude happy            # launch a zero-subscription Go simulated worker
 curia watchdog [--repair]         # check or repair background watchdog/reminders
@@ -158,6 +159,35 @@ curia distill --since 7d --dry-run                # preview stats and rendered w
 curia distill --since 7d                          # write clean-dialog.md and spawn distill-<YYYYMMDD> worker
 ```
 
+## Multi-Device Private Git Sync & Personal Handbook
+
+Sync your personal handbook, long-term memory, lessons, notes, and lightweight queues across machines using your own **private Git repository** — local-first, zero cloud hosting (full guide: [`docs/git-sync.md`](docs/git-sync.md)).
+
+### 3-Step Quick Start
+
+```sh
+# 1. Create an empty *private* repository (e.g. git@github.com:<you>/curia-memory.git)
+# 2. Initialize sync in $CURIA_HOME (writes strict whitelist .gitignore)
+curia sync init git@github.com:<you>/curia-memory.git
+# 3. Preview what will be synced, then run bidirectional sync
+curia sync push --dry-run
+curia sync
+```
+
+On a second device, run `curia sync init <remote-url>` followed by `curia sync pull` (then `curia sync` going forward). Additional subcommands: `curia sync status`, `curia sync push [-m "msg"] [--dry-run] [--force]`, and `curia sync pull [--rebase|--no-rebase]`.
+
+### Strict Whitelist vs. Hard-Isolated Files
+
+`$CURIA_HOME/.gitignore` starts with `*` on line 1 (default-deny everything) and enforces a strict allowlist plus a pre-push static secret scanner (`BEGIN ... PRIVATE KEY`, `ghp_`/`gho_`/`sk-`/`AKIA`…, aborting with `file:line` on match; `--force` overrides false positives only, never the whitelist):
+
+| Synced (Strict Whitelist) | Never Synced (Hard-Isolated) |
+|---|---|
+| `handbook.md`, `memory/**/*.md` (incl. `INDEX.md`), `lessons.md`, `secretary-notes.md`, `queue.md`, `notices.md`, `history/INDEX.md`, `.gitignore` | `secrets/`, `*.env`, `*.token`, `*.key`, `*.pem`, `config.json`, `daemon.*`, `agy-quota.json`, `usage.json`, `workers/`, `work/`, `attachments/`, `backups/`, `logs/`, `reports/`, `reviews/`, `*.db`, `*.sqlite*` |
+
+### Personal Handbook (`~/.curia/handbook.md`) Layering
+
+- **Priority**: `$CURIA_HOME/handbook.md` (personal override layer) > plugin prompt hooks > open-source generic `prompts/secretary.md`.
+- **Automatic & zero-config**: When `~/.curia/handbook.md` exists and is non-empty, Curia automatically appends it to the secretary prompt (for both Claude Code and `agy` secretaries) without touching `GEMINI.md`; when absent, zero impact and zero errors. Run `curia --restart` after updating `handbook.md` to reload immediately.
 ## External Plugins
 
 Optional integrations and third-party/private agent adapters live outside this repository (for example,
