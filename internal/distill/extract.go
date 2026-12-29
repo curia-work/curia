@@ -372,11 +372,17 @@ func extractClaudeSession(cand SessionCandidate, since, now time.Time) *SessionD
 	}
 	defer f.Close()
 
+	type claudeTurnItem struct {
+		msgID string
+		turn  DialogTurn
+	}
+
 	r := bufio.NewReaderSize(f, 64*1024)
-	var turns []DialogTurn
+	var items []claudeTurnItem
 	var rawBytes int64
 	lastTS := time.Time{}
 	seenTextByMsgID := make(map[string]map[string]bool)
+	silentMsgIDs := make(map[string]bool)
 
 	for {
 		rawLine, err := r.ReadBytes('\n')
@@ -454,12 +460,14 @@ func extractClaudeSession(cand SessionCandidate, since, now time.Time) *SessionD
 			if !keep {
 				break
 			}
-			turns = append(turns, DialogTurn{
-				Role:        "user",
-				Timestamp:   ts,
-				RawTS:       tsStr,
-				Text:        clean,
-				Attachments: totalAtt,
+			items = append(items, claudeTurnItem{
+				turn: DialogTurn{
+					Role:        "user",
+					Timestamp:   ts,
+					RawTS:       tsStr,
+					Text:        clean,
+					Attachments: totalAtt,
+				},
 			})
 
 		case "assistant":
@@ -468,6 +476,24 @@ func extractClaudeSession(cand SessionCandidate, since, now time.Time) *SessionD
 				msgID = strings.TrimSpace(anyStr(msg["id"]))
 			}
 			textParts, calledSilent := extractClaudeAssistantContent(rawContent)
+			if calledSilent {
+				if msgID != "" {
+					silentMsgIDs[msgID] = true
+					// Retract any earlier streamed text segments belonging to the same silent msgID.
+					kept := items[:0]
+					for _, it := range items {
+						if it.turn.Role == "assistant" && it.msgID == msgID {
+							continue
+						}
+						kept = append(kept, it)
+					}
+					items = kept
+				}
+				break
+			}
+			if msgID != "" && silentMsgIDs[msgID] {
+				break
+			}
 			if len(textParts) == 0 {
 				break
 			}
@@ -491,19 +517,28 @@ func extractClaudeSession(cand SessionCandidate, since, now time.Time) *SessionD
 			if !keep {
 				break
 			}
-			if calledSilent {
-				break
-			}
-			appendOrMergeTurn(&turns, DialogTurn{
-				Role:      "assistant",
-				Timestamp: ts,
-				RawTS:     tsStr,
-				Text:      clean,
+			items = append(items, claudeTurnItem{
+				msgID: msgID,
+				turn: DialogTurn{
+					Role:      "assistant",
+					Timestamp: ts,
+					RawTS:     tsStr,
+					Text:      clean,
+				},
 			})
 		}
 
 		if err != nil {
 			break
+		}
+	}
+
+	var turns []DialogTurn
+	for _, it := range items {
+		if it.turn.Role == "assistant" {
+			appendOrMergeTurn(&turns, it.turn)
+		} else {
+			turns = append(turns, it.turn)
 		}
 	}
 
@@ -598,8 +633,11 @@ func extractClaudeAssistantContent(raw any) (textParts []string, calledSilent bo
 					continue
 				case "tool_use", "server_tool_use", "mcp_tool_use", "function_call", "functioncall":
 					if inp, ok := p["input"].(map[string]any); ok {
-						if cmd, ok := inp["command"].(string); ok && IsSilentCommand(cmd) {
-							calledSilent = true
+						for _, k := range []string{"command", "CommandLine", "cmd"} {
+							if cmd, ok := inp[k].(string); ok && IsSilentCommand(cmd) {
+								calledSilent = true
+								break
+							}
 						}
 					}
 					continue

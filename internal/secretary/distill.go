@@ -200,8 +200,7 @@ func (c *Controller) RunDistill(opts DistillOptions) (*DistillResult, error) {
 	spawnArgs := []string{"spawn", workerName, "--dir", workDir}
 	cfg := c.cfg()
 	if cfg.Raw != nil {
-		agent := firstConfigString(cfg.Raw, "distill_agent", "review_agent")
-		model := firstConfigString(cfg.Raw, "distill_model", "review_model")
+		agent, model := resolveDistillSpawnTarget(cfg.Raw)
 		if agent != "" {
 			spawnArgs = append(spawnArgs, "--agent", agent)
 		}
@@ -220,6 +219,26 @@ func (c *Controller) RunDistill(opts DistillOptions) (*DistillResult, error) {
 	}
 	res.Spawned = true
 	return res, nil
+}
+
+// resolveDistillSpawnTarget resolves distill worker agent & model from config.
+// It only falls back from distill_model to review_model when distill_agent is unset
+// or matches review_agent, preventing incompatible cross-agent model combinations.
+func resolveDistillSpawnTarget(raw map[string]any) (agent, model string) {
+	distillAgent := firstConfigString(raw, "distill_agent")
+	reviewAgent := firstConfigString(raw, "review_agent")
+	distillModel := firstConfigString(raw, "distill_model")
+	reviewModel := firstConfigString(raw, "review_model")
+
+	agent = distillAgent
+	if agent == "" {
+		agent = reviewAgent
+	}
+	model = distillModel
+	if model == "" && (distillAgent == "" || strings.EqualFold(distillAgent, reviewAgent)) {
+		model = reviewModel
+	}
+	return agent, model
 }
 
 func firstConfigString(raw map[string]any, keys ...string) string {

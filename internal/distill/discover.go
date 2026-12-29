@@ -44,31 +44,26 @@ var (
 
 	workerPromptMarkers = []string{
 		"# 你是 Curia worker",
-		"你是 Curia worker",
 		"You are a Curia worker",
-		"秘书派给你的任务",
-		"curia report ",
-		"/initial.md",
-		"prompts/review.md",
-		"prompts/distill.md",
-		"复盘（",
-		"蒸馏（",
 	}
 
 	secretaryPromptMarkers = []string{
 		"# 你是 Curia 秘书",
-		"你是 Curia 秘书",
 		"You are the Curia secretary",
 		"[curia] 秘书启动",
 		"[curia] 秘书会话启动",
 		"[curia] Secretary started",
-		"secretary-prompt.md",
-		"secretary-notes.md",
-		"agy-secretary-sessions.json",
-		"curia watch",
-		"curia status",
 	}
 )
+
+func hasAnyMarker(s string, markers []string) bool {
+	for _, m := range markers {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
 
 func claudeProjectDir(claudeDir, cwd string) string {
 	return filepath.Join(claudeDir, "projects", claudeProjectSanitizeRe.ReplaceAllString(cwd, "-"))
@@ -78,7 +73,7 @@ func isSafeSID(sid string) bool {
 	return sid != "" && sid != "." && sid != ".." && !strings.Contains(sid, "..") && safeSIDRe.MatchString(sid)
 }
 
-func isRegularNoEscape(path, root string) (string, os.FileInfo, bool) {
+func resolveNoEscape(path, root string) (string, os.FileInfo, bool) {
 	if path == "" || root == "" {
 		return "", nil, false
 	}
@@ -99,10 +94,26 @@ func isRegularNoEscape(path, root string) (string, os.FileInfo, bool) {
 		return "", nil, false
 	}
 	st, err := os.Stat(realPath)
-	if err != nil || !st.Mode().IsRegular() {
+	if err != nil {
 		return "", nil, false
 	}
 	return filepath.Clean(realPath), st, true
+}
+
+func isRegularNoEscape(path, root string) (string, os.FileInfo, bool) {
+	p, st, ok := resolveNoEscape(path, root)
+	if !ok || !st.Mode().IsRegular() {
+		return "", nil, false
+	}
+	return p, st, true
+}
+
+func isDirNoEscape(path, root string) (string, bool) {
+	p, st, ok := resolveNoEscape(path, root)
+	if !ok || !st.IsDir() {
+		return "", false
+	}
+	return p, true
 }
 
 type workerIndex struct {
@@ -218,20 +229,23 @@ func buildWorkerIndex(home, agyDir, claudeDir, secretaryName string, since time.
 		}
 	}
 
-	// 2. history/ archived workers
+	// 2. history/ archived workers (must not escape $CURIA_HOME)
 	histRoot := filepath.Join(home, "history")
 	histCutoff := time.Time{}
 	if !since.IsZero() {
 		sl := since.In(time.Local)
 		histCutoff = time.Date(sl.Year(), sl.Month(), sl.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -1)
 	}
-	if realHist, err := filepath.EvalSymlinks(histRoot); err == nil {
+	if realHist, ok := isDirNoEscape(histRoot, home); ok {
 		if dirs, err := os.ReadDir(realHist); err == nil {
 			for _, d := range dirs {
 				if !d.IsDir() {
 					continue
 				}
-				subDir := filepath.Join(realHist, d.Name())
+				subDir, ok := isDirNoEscape(filepath.Join(realHist, d.Name()), realHist)
+				if !ok {
+					continue
+				}
 				files, err := os.ReadDir(subDir)
 				if err != nil {
 					continue
@@ -561,25 +575,58 @@ func readFileSample(path string, headLimit int64) []byte {
 }
 
 func looksLikeWorkerTranscript(path string) bool {
-	sample := string(readFileSample(path, 64*1024))
-	if sample == "" {
+	f, err := os.Open(path)
+	if err != nil {
 		return false
 	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 64*1024)
 	hasWorker := false
-	for _, m := range workerPromptMarkers {
-		if strings.Contains(sample, m) {
-			hasWorker = true
+	hasSecretary := false
+	parsedJSON := false
+
+	for lines := 0; lines < 40; lines++ {
+		line, err := r.ReadBytes('\n')
+		if len(line) == 0 && err != nil {
+			break
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var rec map[string]any
+			if json.Unmarshal(trimmed, &rec) == nil {
+				parsedJSON = true
+				recType := strings.ToUpper(strings.TrimSpace(anyStr(rec["type"])))
+				// Stop once the first assistant/planner turn starts so later discussions
+				// quoting worker headers do not misclassify an active secretary session.
+				if recType == "PLANNER_RESPONSE" || recType == "ASSISTANT" {
+					break
+				}
+				probe := string(trimmed)
+				if len(probe) > 65536 {
+					probe = probe[:65536]
+				}
+				if hasAnyMarker(probe, secretaryPromptMarkers) {
+					hasSecretary = true
+				}
+				if hasAnyMarker(probe, workerPromptMarkers) {
+					hasWorker = true
+				}
+			}
+		}
+		if err != nil {
 			break
 		}
 	}
-	if !hasWorker {
-		return false
+
+	if !parsedJSON {
+		sample := string(readFileSample(path, 64*1024))
+		if sample == "" {
+			return false
+		}
+		return hasAnyMarker(sample, workerPromptMarkers) && !hasAnyMarker(sample, secretaryPromptMarkers)
 	}
-	// If it has explicit secretary header, do not misclassify (e.g., secretary reading/quoting a worker prompt).
-	if strings.Contains(sample, "# 你是 Curia 秘书") || strings.Contains(sample, "You are the Curia secretary") {
-		return false
-	}
-	return true
+	return hasWorker && !hasSecretary
 }
 
 func classifyAgySecretaryFile(path string) bool {
@@ -590,14 +637,53 @@ func classifyAgySecretaryFile(path string) bool {
 	if looksLikeWorkerTranscript(path) {
 		return false
 	}
-	// Reject subagent transcripts that carry rootConversationId != conversationId.
-	if strings.Contains(sample, `"rootConversationId"`) && !strings.Contains(sample, "# 你是 Curia 秘书") {
+	// Reject subagent transcripts that carry rootConversationId unless strong secretary header is present.
+	if strings.Contains(sample, `"rootConversationId"`) &&
+		!strings.Contains(sample, "# 你是 Curia 秘书") &&
+		!strings.Contains(sample, "You are the Curia secretary") {
 		return false
 	}
-	for _, m := range secretaryPromptMarkers {
-		if strings.Contains(sample, m) {
-			return true
+
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 64*1024)
+	parsedJSON := false
+	bytesRead := 0
+	for lines := 0; lines < 60 && bytesRead < 96*1024; lines++ {
+		line, err := r.ReadBytes('\n')
+		if len(line) == 0 && err != nil {
+			break
 		}
+		bytesRead += len(line)
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var rec map[string]any
+			if json.Unmarshal(trimmed, &rec) == nil {
+				parsedJSON = true
+				recType := strings.ToUpper(strings.TrimSpace(anyStr(rec["type"])))
+				// Only trust strong secretary identity anchors in prompt/system entries,
+				// never in tool outputs (GENERIC) or model text that merely reads prompts/secretary.md.
+				if recType == "USER_INPUT" || recType == "SYSTEM_MESSAGE" || recType == "" {
+					probe := string(trimmed)
+					if len(probe) > 65536 {
+						probe = probe[:65536]
+					}
+					if hasAnyMarker(probe, secretaryPromptMarkers) {
+						return true
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !parsedJSON {
+		return hasAnyMarker(sample, secretaryPromptMarkers)
 	}
 	return false
 }
@@ -612,9 +698,11 @@ func classifyClaudeSecretaryFile(path, secretaryName string, workerNames map[str
 	r := bufio.NewReaderSize(f, 64*1024)
 	hasConversation := false
 	hasSecretaryMarker := false
-	hasWorkerMarker := false
+	firstMsgHasWorkerHeader := false
+	hasAnyWorkerHeader := false
 	explicitTitle := ""
 	firstSidechainChecked := false
+	seenFirstAssistant := false
 	linesChecked := 0
 
 	for linesChecked < 200 {
@@ -635,27 +723,27 @@ func classifyClaudeSecretaryFile(path, secretaryName string, workerNames map[str
 					hasConversation = true
 					firstSidechainChecked = true
 				}
+				if recType == "assistant" {
+					seenFirstAssistant = true
+				}
 				if an := strings.TrimSpace(anyStr(rec["agentName"])); an != "" {
 					explicitTitle = an
 				}
 				if ct := strings.TrimSpace(anyStr(rec["customTitle"])); ct != "" {
 					explicitTitle = ct
 				}
-				// Inspect early content for worker vs secretary markers (cap to avoid huge lines).
+				// Inspect early content for strong worker vs secretary identity anchors (cap per line).
 				probe := string(trimmed)
 				if len(probe) > 16384 {
 					probe = probe[:16384]
 				}
-				for _, m := range secretaryPromptMarkers {
-					if strings.Contains(probe, m) {
-						hasSecretaryMarker = true
-						break
-					}
+				if hasAnyMarker(probe, secretaryPromptMarkers) {
+					hasSecretaryMarker = true
 				}
-				for _, m := range workerPromptMarkers {
-					if strings.Contains(probe, m) {
-						hasWorkerMarker = true
-						break
+				if hasAnyMarker(probe, workerPromptMarkers) {
+					hasAnyWorkerHeader = true
+					if !seenFirstAssistant {
+						firstMsgHasWorkerHeader = true
 					}
 				}
 			}
@@ -675,14 +763,16 @@ func classifyClaudeSecretaryFile(path, secretaryName string, workerNames map[str
 	if explicitTitle != "" && workerNames[strings.ToLower(explicitTitle)] {
 		return false
 	}
-	if hasWorkerMarker && !hasSecretaryMarker && !strings.EqualFold(explicitTitle, secretaryName) {
+	// Exclude if the opening prompt(s) carry a strong worker identity header without a secretary anchor.
+	if firstMsgHasWorkerHeader && !hasSecretaryMarker {
 		return false
 	}
+	// Prefer explicit recording (secretary.session) and explicit secretary naming (agentName/customTitle).
 	if isRecorded || strings.EqualFold(explicitTitle, secretaryName) || namedInClaudeTranscript(path, secretaryName) {
 		return true
 	}
-	// Top-level session in $CURIA_HOME's Claude project dir without worker/sidechain markers.
-	return !hasWorkerMarker
+	// Unrecorded/unnamed top-level session in $CURIA_HOME's Claude project dir without strong worker headers.
+	return !(hasAnyWorkerHeader && !hasSecretaryMarker)
 }
 
 func namedInClaudeTranscript(path, name string) bool {
@@ -733,10 +823,10 @@ func namedInClaudeTranscript(path, name string) bool {
 func DiscoverOfflineInbox(home string, since time.Time) []InboxMessage {
 	var msgs []InboxMessage
 
-	// 1. Read-only UMB SQLite query (only if umb.db already exists).
+	// 1. Read-only UMB SQLite query (only if umb.db already exists and does not escape home).
 	dbPath := filepath.Join(home, "umb.db")
-	if st, err := os.Stat(dbPath); err == nil && st.Mode().IsRegular() {
-		uri := "file:" + strings.ReplaceAll(dbPath, "?", "%3F") + "?mode=ro&_busy_timeout=500"
+	if realDB, _, ok := isRegularNoEscape(dbPath, home); ok {
+		uri := "file:" + strings.ReplaceAll(realDB, "?", "%3F") + "?mode=ro&_busy_timeout=500"
 		if db, err := sql.Open("sqlite", uri); err == nil {
 			defer db.Close()
 			rows, err := db.Query(`SELECT at, text, sender, subtype FROM events WHERE recipient = 'secretary' ORDER BY id ASC`)
@@ -769,49 +859,50 @@ func DiscoverOfflineInbox(home string, since time.Time) []InboxMessage {
 		}
 	}
 
-	// 2. Legacy events/*.json (only user-originated messages).
-	eventsDir := filepath.Join(home, "events")
-	if entries, err := os.ReadDir(eventsDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
+	// 2. Legacy events/*.json (only user-originated messages, guarded against symlink escapes).
+	if eventsDir, ok := isDirNoEscape(filepath.Join(home, "events"), home); ok {
+		if entries, err := os.ReadDir(eventsDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+					continue
+				}
+				fp, st, ok := isRegularNoEscape(filepath.Join(eventsDir, e.Name()), home)
+				if !ok || (!since.IsZero() && st.ModTime().Before(since)) {
+					continue
+				}
+				b, err := os.ReadFile(fp)
+				if err != nil {
+					continue
+				}
+				var ev map[string]any
+				if json.Unmarshal(b, &ev) != nil {
+					continue
+				}
+				text := anyStr(ev["text"])
+				sender := anyStr(ev["from"])
+				subtype := anyStr(ev["subtype"])
+				if !isUserInboxEvent(sender, subtype, text) {
+					continue
+				}
+				atStr := anyStr(ev["at"])
+				ts, hasTS := ParseTimestamp(atStr)
+				if !hasTS {
+					ts = st.ModTime()
+				}
+				if !since.IsZero() && ts.Before(since) {
+					continue
+				}
+				clean, _, keep := PurifyUserText(text, 0)
+				if !keep {
+					continue
+				}
+				msgs = append(msgs, InboxMessage{
+					Timestamp: ts,
+					RawTS:     atStr,
+					Text:      clean,
+					Source:    "events",
+				})
 			}
-			fp, st, ok := isRegularNoEscape(filepath.Join(eventsDir, e.Name()), home)
-			if !ok || (!since.IsZero() && st.ModTime().Before(since)) {
-				continue
-			}
-			b, err := os.ReadFile(fp)
-			if err != nil {
-				continue
-			}
-			var ev map[string]any
-			if json.Unmarshal(b, &ev) != nil {
-				continue
-			}
-			text := anyStr(ev["text"])
-			sender := anyStr(ev["from"])
-			subtype := anyStr(ev["subtype"])
-			if !isUserInboxEvent(sender, subtype, text) {
-				continue
-			}
-			atStr := anyStr(ev["at"])
-			ts, hasTS := ParseTimestamp(atStr)
-			if !hasTS {
-				ts = st.ModTime()
-			}
-			if !since.IsZero() && ts.Before(since) {
-				continue
-			}
-			clean, _, keep := PurifyUserText(text, 0)
-			if !keep {
-				continue
-			}
-			msgs = append(msgs, InboxMessage{
-				Timestamp: ts,
-				RawTS:     atStr,
-				Text:      clean,
-				Source:    "events",
-			})
 		}
 	}
 

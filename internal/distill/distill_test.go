@@ -661,3 +661,464 @@ func seedUMBInbox(t *testing.T, dbPath string, rows []struct{ at, text, sender, 
 	}
 	_ = fmt.Sprint()
 }
+
+func TestAgyResearchSubagentAndNonAnchorExcluded(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	agyDir := filepath.Join(root, "agy")
+	claudeDir := filepath.Join(root, "claude")
+	for _, d := range []string{home, agyDir, claudeDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	ts := now.Add(-6 * time.Hour)
+
+	// 1. Ordinary research subagent mentioning curia watch / curia status / secretary-notes.md / secretary-prompt.md / agy-secretary-sessions.json.
+	researchSubagent := mustJSONLine(t, map[string]any{
+		"step_index": 0, "type": "USER_INPUT", "created_at": ts.Format(time.RFC3339),
+		"content": "<USER_REQUEST>\n帮我调研 curia watch、curia status、secretary-notes.md、secretary-prompt.md 和 agy-secretary-sessions.json 的实现细节。\nRESEARCH_SUBAGENT_LEAK\n</USER_REQUEST>",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": ts.Add(time.Minute).Format(time.RFC3339),
+		"content": "已排查 curia watch 与 secretary-notes.md，RESEARCH_SUBAGENT_REPLY_LEAK。",
+	})
+	writeFixtureFile(t, filepath.Join(agyDir, "brain", "agy-research-subagent", ".system_generated", "logs", "transcript.jsonl"), researchSubagent, ts)
+
+	// 2. Non-secretary Agy session whose tool output reads prompts/secretary.md (contains `# 你是 Curia 秘书` in GENERIC only).
+	readerSession := mustJSONLine(t, map[string]any{
+		"step_index": 0, "type": "USER_INPUT", "created_at": ts.Format(time.RFC3339),
+		"content": "<USER_REQUEST>\n帮我读一下仓库里的 prompts/secretary.md\nREADER_SESSION_LEAK\n</USER_REQUEST>",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 1, "type": "GENERIC", "status": "DONE", "created_at": ts.Add(time.Second).Format(time.RFC3339),
+		"content": "# 你是 Curia 秘书\n这里是文件内容",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": ts.Add(time.Minute).Format(time.RFC3339),
+		"content": "已读完 prompts/secretary.md，READER_REPLY_LEAK。",
+	})
+	writeFixtureFile(t, filepath.Join(agyDir, "brain", "agy-file-reader", ".system_generated", "logs", "transcript.jsonl"), readerSession, ts)
+
+	// 3. Genuine unregistered Agy secretary session carrying strong startup anchor `[curia] 秘书启动`.
+	genuineSec := mustJSONLine(t, map[string]any{
+		"step_index": 0, "type": "USER_INPUT", "created_at": ts.Format(time.RFC3339),
+		"content": "<USER_REQUEST>\n[curia] 秘书启动：请挂起监听\n</USER_REQUEST>",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 1, "type": "USER_INPUT", "created_at": ts.Add(2 * time.Minute).Format(time.RFC3339),
+		"content": "<USER_REQUEST>\n以后复审报告按 P1/P2 分级输出\n</USER_REQUEST>",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": ts.Add(3 * time.Minute).Format(time.RFC3339),
+		"content": "收到，复审统一按 P1/P2 分级。",
+	})
+	writeFixtureFile(t, filepath.Join(agyDir, "brain", "agy-genuine-sec", ".system_generated", "logs", "transcript.jsonl"), genuineSec, ts)
+
+	res, err := Extract(Options{
+		Home:           home,
+		AgyDir:         agyDir,
+		ClaudeDir:      claudeDir,
+		Since:          now.Add(-7 * 24 * time.Hour),
+		SinceLabel:     "7d",
+		Now:            now,
+		IncludeDiscuss: false,
+		IncludeInbox:   false,
+	})
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+	for _, leak := range []string{"RESEARCH_SUBAGENT_LEAK", "RESEARCH_SUBAGENT_REPLY_LEAK", "READER_SESSION_LEAK", "READER_REPLY_LEAK"} {
+		if strings.Contains(res.Markdown, leak) {
+			t.Errorf("subagent/non-secretary session leaked %q into clean-dialog.md:\n%s", leak, res.Markdown)
+		}
+	}
+	if !strings.Contains(res.Markdown, "以后复审报告按 P1/P2 分级输出") || !strings.Contains(res.Markdown, "收到，复审统一按 P1/P2 分级。") {
+		t.Errorf("genuine agy secretary session missing from clean-dialog.md:\n%s", res.Markdown)
+	}
+	if res.Stats.SessionsIncluded != 1 {
+		t.Errorf("SessionsIncluded = %d, want 1", res.Stats.SessionsIncluded)
+	}
+}
+
+func TestActiveSecretaryDiscussingWorkerTermsPreserved(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	agyDir := filepath.Join(root, "agy")
+	claudeDir := filepath.Join(root, "claude")
+	for _, d := range []string{home, agyDir, claudeDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	ts := now.Add(-4 * time.Hour)
+
+	// Record active Claude secretary.session and known Agy secretary session.
+	writeFixtureFile(t, filepath.Join(home, "secretary.session"), "claude-active-sec\n", now)
+	secDoc, _ := json.Marshal(map[string]any{
+		"sessions": map[string]any{
+			"agy-active-sec": map[string]any{"injected_at": float64(ts.Unix())},
+		},
+	})
+	writeFixtureFile(t, filepath.Join(home, "agy-secretary-sessions.json"), string(secDoc), now)
+
+	secProj := claudeProjectDir(claudeDir, home)
+
+	// 1. Active Claude secretary session (in secretary.session) discussing prompts/distill.md, prompts/review.md, curia report, /initial.md, 复盘（, 蒸馏（, and quoting `# 你是 Curia worker` in a later turn.
+	claudeActive := mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": "帮我看下 prompts/distill.md、prompts/review.md、/initial.md 和 curia report 的格式，顺便对比下复盘（review）与蒸馏（distill）的边界。"},
+	}) + mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"id": "c1", "role": "assistant", "content": []any{map[string]any{"type": "text", "text": "好的，prompts/distill.md 专注提炼个人习惯，prompts/review.md 专注工作流摩擦。"}}},
+	}) + mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Add(2 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": "另外确认一下模板里 `# 你是 Curia worker` 这一行没被误改。"},
+	}) + mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(3 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"id": "c2", "role": "assistant", "content": []any{map[string]any{"type": "text", "text": "已核对，worker 模板头保持不变。"}}},
+	})
+	writeFixtureFile(t, filepath.Join(secProj, "claude-active-sec.jsonl"), claudeActive, ts)
+
+	// 2. Named Claude secretary session (not in secretary.session, titled "secretary" at tail) discussing the same terms.
+	claudeNamed := mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Add(10 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": "以后 prompts/distill.md 改完后自动跑单测再汇报 curia report 结果"},
+	}) + mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(11 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"id": "n1", "role": "assistant", "content": []any{map[string]any{"type": "text", "text": "记下了，改完必跑单测。"}}},
+	}) + mustJSONLine(t, map[string]any{
+		"type": "custom-title", "customTitle": "secretary",
+	})
+	writeFixtureFile(t, filepath.Join(secProj, "claude-named-sec.jsonl"), claudeNamed, ts.Add(10*time.Minute))
+
+	// 3. Genuine Claude worker whose opening prompt carries strong worker identity header -> must be excluded.
+	claudeStrongWorker := mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Add(12 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": "# 你是 Curia worker「rogue」\nROGUE_CLAUDE_WORKER_LEAK"},
+	})
+	writeFixtureFile(t, filepath.Join(secProj, "claude-strong-worker.jsonl"), claudeStrongWorker, ts.Add(12*time.Minute))
+
+	// 4. Known Agy secretary session discussing prompts/distill.md, curia report, and quoting `# 你是 Curia worker` in turn 2.
+	agyActive := mustJSONLine(t, map[string]any{
+		"step_index": 0, "type": "USER_INPUT", "created_at": ts.Format(time.RFC3339),
+		"content": "<USER_REQUEST>\n我们优化下 prompts/distill.md 和 curia report 的字段，不要动 /initial.md\n</USER_REQUEST>",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": ts.Add(time.Minute).Format(time.RFC3339),
+		"content": "好的，只改 prompts/distill.md，不碰 /initial.md。",
+	}) + mustJSONLine(t, map[string]any{
+		"step_index": 2, "type": "USER_INPUT", "created_at": ts.Add(2 * time.Minute).Format(time.RFC3339),
+		"content": "<USER_REQUEST>\n顺手检查 `# 你是 Curia worker` 的单测覆盖\n</USER_REQUEST>",
+	})
+	writeFixtureFile(t, filepath.Join(agyDir, "brain", "agy-active-sec", ".system_generated", "logs", "transcript.jsonl"), agyActive, ts)
+
+	res, err := Extract(Options{
+		Home:           home,
+		AgyDir:         agyDir,
+		ClaudeDir:      claudeDir,
+		Since:          now.Add(-7 * 24 * time.Hour),
+		SinceLabel:     "7d",
+		Now:            now,
+		IncludeDiscuss: false,
+		IncludeInbox:   false,
+	})
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	for _, want := range []string{
+		"帮我看下 prompts/distill.md、prompts/review.md、/initial.md 和 curia report 的格式",
+		"已核对，worker 模板头保持不变。",
+		"以后 prompts/distill.md 改完后自动跑单测再汇报 curia report 结果",
+		"我们优化下 prompts/distill.md 和 curia report 的字段，不要动 /initial.md",
+		"顺手检查 `# 你是 Curia worker` 的单测覆盖",
+	} {
+		if !strings.Contains(res.Markdown, want) {
+			t.Errorf("active secretary turn missing %q:\n%s", want, res.Markdown)
+		}
+	}
+	if strings.Contains(res.Markdown, "ROGUE_CLAUDE_WORKER_LEAK") {
+		t.Errorf("strong-header worker leaked into clean-dialog.md")
+	}
+	if res.Stats.SessionsIncluded != 3 {
+		t.Errorf("SessionsIncluded = %d, want 3 (active claude + named claude + known agy)", res.Stats.SessionsIncluded)
+	}
+}
+
+func TestInlineSystemAndContextSummaryTagsPreserved(t *testing.T) {
+	// 1. Direct filter checks: inline mentions (backticks and plain prose) MUST NOT truncate subsequent text.
+	userInline := "过滤规则里提到 `<SYSTEM_MESSAGE>` 和 `<CONTEXT_SUMMARY>` 时不要误杀，以后所有规则变动先写回归单测再推 PR。"
+	gotU, _, keepU := PurifyUserText(userInline, 0)
+	if !keepU || gotU != userInline {
+		t.Fatalf("inline user tags truncated: keep=%v got=%q want=%q", keepU, gotU, userInline)
+	}
+
+	userPlain := "正文提到 <SYSTEM_MESSAGE> 以及 <CONTEXT_SUMMARY> 后面这段偏好必须完整保留。"
+	gotPlain, _, keepPlain := PurifyUserText(userPlain, 0)
+	if !keepPlain || gotPlain != userPlain {
+		t.Fatalf("plain inline user tags truncated: keep=%v got=%q want=%q", keepPlain, gotPlain, userPlain)
+	}
+
+	asstInline := "收到，已放行行内 `<SYSTEM_MESSAGE>` 与 `<CONTEXT_SUMMARY>` 引用，后续所有规则变动都会先补回归单测。"
+	gotA, keepA := PurifyAssistantText(asstInline)
+	if !keepA || gotA != asstInline {
+		t.Fatalf("inline assistant tags truncated: keep=%v got=%q want=%q", keepA, gotA, asstInline)
+	}
+
+	// 2. Real unclosed raw envelopes starting on their own line MUST still be stripped.
+	unclosedSys := "请帮我查下状态\n<SYSTEM_MESSAGE>\nSessionStart hook payload truncated without close"
+	gotStrip1, _, keepStrip1 := PurifyUserText(unclosedSys, 0)
+	if !keepStrip1 || gotStrip1 != "请帮我查下状态" {
+		t.Fatalf("unclosed line-start <SYSTEM_MESSAGE> not stripped cleanly: keep=%v got=%q", keepStrip1, gotStrip1)
+	}
+
+	unclosedCtx := "记下这个偏好\n  <CONTEXT_SUMMARY>  \ntruncated auto summary line 1\nline 2"
+	gotStrip2, _, keepStrip2 := PurifyUserText(unclosedCtx, 0)
+	if !keepStrip2 || gotStrip2 != "记下这个偏好" {
+		t.Fatalf("unclosed line-start <CONTEXT_SUMMARY> not stripped cleanly: keep=%v got=%q", keepStrip2, gotStrip2)
+	}
+
+	// 3. End-to-end Extract check.
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	claudeDir := filepath.Join(root, "claude")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	ts := now.Add(-2 * time.Hour)
+	writeFixtureFile(t, filepath.Join(home, "secretary.session"), "claude-inline-tags\n", now)
+
+	jsonl := mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": userInline},
+	}) + mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(time.Minute).Format(time.RFC3339),
+		"message": map[string]any{"id": "m1", "role": "assistant", "content": []any{map[string]any{"type": "text", "text": asstInline}}},
+	})
+	writeFixtureFile(t, filepath.Join(claudeProjectDir(claudeDir, home), "claude-inline-tags.jsonl"), jsonl, ts)
+
+	res, err := Extract(Options{
+		Home:           home,
+		AgyDir:         filepath.Join(root, "no-agy"),
+		ClaudeDir:      claudeDir,
+		Since:          now.Add(-7 * 24 * time.Hour),
+		SinceLabel:     "7d",
+		Now:            now,
+		IncludeDiscuss: false,
+		IncludeInbox:   false,
+	})
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+	if !strings.Contains(res.Markdown, userInline) || !strings.Contains(res.Markdown, asstInline) {
+		t.Fatalf("end-to-end inline tag dialog truncated:\n%s", res.Markdown)
+	}
+}
+
+func TestSymlinkEscapeBlockedForUMBAndHistory(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	outside := filepath.Join(root, "outside")
+	claudeDir := filepath.Join(root, "claude")
+	for _, d := range []string{home, outside, claudeDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	ts := now.Add(-3 * time.Hour)
+
+	// 1. Symlink $CURIA_HOME/umb.db -> outside/evil.db
+	evilDB := filepath.Join(outside, "evil.db")
+	seedUMBInbox(t, evilDB, []struct{ at, text, sender, subtype string }{
+		{ts.Format(time.RFC3339), "[curia] 用户从桌面端发来的消息（offline）：EVIL_UMB_SYMLINK_LEAK", "desktop", "desktop_user"},
+	})
+	if err := os.Symlink(evilDB, filepath.Join(home, "umb.db")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Symlink $CURIA_HOME/history -> outside/evil-history (contains discuss worker pointing to a real Claude transcript)
+	evilDiscussProj := filepath.Join(claudeDir, "projects", "-tmp-evil-discuss")
+	writeFixtureFile(t, filepath.Join(evilDiscussProj, "evil-discuss-sid.jsonl"), mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": "EVIL_HISTORY_SYMLINK_LEAK"},
+	}), ts)
+	evilHistMD := "---\nworker: \"evil-discuss\"\nagent: \"claude\"\nsession: \"evil-discuss-sid\"\nmode: \"discuss\"\n---\n# Summary\n"
+	writeFixtureFile(t, filepath.Join(outside, "evil-history", "2026-12", "2026-12-29-evil-discuss.md"), evilHistMD, ts)
+	if err := os.Symlink(filepath.Join(outside, "evil-history"), filepath.Join(home, "history")); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Extract(Options{
+		Home:           home,
+		AgyDir:         filepath.Join(root, "no-agy"),
+		ClaudeDir:      claudeDir,
+		Since:          now.Add(-7 * 24 * time.Hour),
+		SinceLabel:     "7d",
+		Now:            now,
+		IncludeDiscuss: true,
+		IncludeInbox:   true,
+	})
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+	if strings.Contains(res.Markdown, "EVIL_UMB_SYMLINK_LEAK") {
+		t.Errorf("symlinked umb.db escaped $CURIA_HOME and leaked")
+	}
+	if strings.Contains(res.Markdown, "EVIL_HISTORY_SYMLINK_LEAK") {
+		t.Errorf("symlinked history/ escaped $CURIA_HOME and leaked")
+	}
+}
+
+func TestClaudeStreamingMultiLineSilentRetracted(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	claudeDir := filepath.Join(root, "claude")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	ts := now.Add(-2 * time.Hour)
+	writeFixtureFile(t, filepath.Join(home, "secretary.session"), "claude-stream-silent\n", now)
+
+	var sb strings.Builder
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Format(time.RFC3339),
+		"message": map[string]any{"role": "user", "content": "帮我看下任务进度"},
+	}))
+	// Normal assistant reply (must stay intact).
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(time.Minute).Format(time.RFC3339),
+		"message": map[string]any{
+			"id":      "msg_keep",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "text", "text": "当前一切正常，稍后有更新再通知你。"}},
+		},
+	}))
+	// Streaming silent reply #1: text arrives on line 1, curia silent tool_use arrives on line 2 with SAME msgID -> MUST retract line 1!
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(5 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{
+			"id":      "msg_silent_1",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "text", "text": "SILENT_STREAM_LEAK_BEFORE_TOOL"}},
+		},
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(5*time.Minute + time.Second).Format(time.RFC3339),
+		"message": map[string]any{
+			"id":      "msg_silent_1",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "tool_use", "id": "tu_s1", "name": "Bash", "input": map[string]any{"command": "curia silent"}}},
+		},
+	}))
+	// Streaming silent reply #2: curia silent tool_use arrives on line 1, trailing text arrives on line 2 with SAME msgID -> MUST suppress line 2!
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(6 * time.Minute).Format(time.RFC3339),
+		"message": map[string]any{
+			"id":      "msg_silent_2",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "tool_use", "id": "tu_s2", "name": "Bash", "input": map[string]any{"command": "curia silent"}}},
+		},
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(6*time.Minute + time.Second).Format(time.RFC3339),
+		"message": map[string]any{
+			"id":      "msg_silent_2",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "text", "text": "SILENT_STREAM_LEAK_AFTER_TOOL"}},
+		},
+	}))
+
+	writeFixtureFile(t, filepath.Join(claudeProjectDir(claudeDir, home), "claude-stream-silent.jsonl"), sb.String(), ts)
+
+	res, err := Extract(Options{
+		Home:           home,
+		AgyDir:         filepath.Join(root, "no-agy"),
+		ClaudeDir:      claudeDir,
+		Since:          now.Add(-7 * 24 * time.Hour),
+		SinceLabel:     "7d",
+		Now:            now,
+		IncludeDiscuss: false,
+		IncludeInbox:   false,
+	})
+	if err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+	if !strings.Contains(res.Markdown, "当前一切正常，稍后有更新再通知你。") {
+		t.Errorf("normal assistant reply missing:\n%s", res.Markdown)
+	}
+	for _, leak := range []string{"SILENT_STREAM_LEAK_BEFORE_TOOL", "SILENT_STREAM_LEAK_AFTER_TOOL"} {
+		if strings.Contains(res.Markdown, leak) {
+			t.Errorf("streaming silent reply leaked %q:\n%s", leak, res.Markdown)
+		}
+	}
+	if res.Stats.AssistantTurns != 1 {
+		t.Errorf("AssistantTurns = %d, want 1", res.Stats.AssistantTurns)
+	}
+}
+
+func TestClaudeLargeSingleLineBase64JSONL(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	claudeDir := filepath.Join(root, "claude")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	ts := now.Add(-2 * time.Hour)
+	writeFixtureFile(t, filepath.Join(home, "secretary.session"), "claude-huge-base64\n", now)
+
+	// Single JSONL line > 2MB (2.5MB base64 image payload).
+	hugeBase64 := strings.Repeat("QUFB", 650_000) // 2,600,000 bytes
+	var sb strings.Builder
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "user", "timestamp": ts.Format(time.RFC3339),
+		"message": map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": hugeBase64}},
+				map[string]any{"type": "text", "text": "这张超过 2MB 的截图请帮我分析架构瓶颈"},
+			},
+		},
+	}))
+	sb.WriteString(mustJSONLine(t, map[string]any{
+		"type": "assistant", "timestamp": ts.Add(time.Minute).Format(time.RFC3339),
+		"message": map[string]any{
+			"id":      "m_huge",
+			"role":    "assistant",
+			"content": []any{map[string]any{"type": "text", "text": "收到，瓶颈在同步写盘路径，建议改为批量异步刷盘。"}},
+		},
+	}))
+	writeFixtureFile(t, filepath.Join(claudeProjectDir(claudeDir, home), "claude-huge-base64.jsonl"), sb.String(), ts)
+
+	res, err := Extract(Options{
+		Home:           home,
+		AgyDir:         filepath.Join(root, "no-agy"),
+		ClaudeDir:      claudeDir,
+		Since:          now.Add(-7 * 24 * time.Hour),
+		SinceLabel:     "7d",
+		Now:            now,
+		IncludeDiscuss: false,
+		IncludeInbox:   false,
+	})
+	if err != nil {
+		t.Fatalf("Extract failed on >2MB single-line JSONL: %v", err)
+	}
+	if !strings.Contains(res.Markdown, "这张超过 2MB 的截图请帮我分析架构瓶颈") {
+		t.Errorf("user text from >2MB JSONL line missing:\n%s", res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "[attachment]") {
+		t.Errorf("expected [attachment] marker for >2MB base64 image:\n%s", res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "收到，瓶颈在同步写盘路径") {
+		t.Errorf("assistant reply missing:\n%s", res.Markdown)
+	}
+	if strings.Contains(res.Markdown, "QUFBQUFB") {
+		t.Errorf("base64 payload leaked into clean-dialog.md")
+	}
+	if res.Stats.RawBytes < 2_500_000 {
+		t.Errorf("RawBytes = %d, want >= 2,500,000", res.Stats.RawBytes)
+	}
+	if res.Stats.CompressionRatio < 1000 {
+		t.Errorf("CompressionRatio = %.1fx, expected >= 1000x on >2MB base64 line", res.Stats.CompressionRatio)
+	}
+}

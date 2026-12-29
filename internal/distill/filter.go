@@ -15,7 +15,7 @@ var (
 	stripAddMetaRe        = regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`)
 	stripSettingsChangeRe = regexp.MustCompile(`(?s)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`)
 	stripLocalCmdRe       = regexp.MustCompile(`(?s)<(?:command-name|command-message|command-args|local-command-stdout|local-command-caveat)>.*?</(?:command-name|command-message|command-args|local-command-stdout|local-command-caveat)>`)
-	unclosedSystemTagRe   = regexp.MustCompile(`(?s)<(?:SYSTEM_MESSAGE|CONTEXT_SUMMARY)>.*$`)
+	unclosedSystemTagRe   = regexp.MustCompile(`(?ms)^[ \t]*<(?:SYSTEM_MESSAGE|CONTEXT_SUMMARY)>[ \t]*(?:\n.*)?\z`)
 
 	// User request wrapper (when raw agy USER_INPUT reaches purifier directly).
 	userRequestTagRe = regexp.MustCompile(`(?s)<USER_REQUEST>(.*?)</USER_REQUEST>`)
