@@ -226,6 +226,7 @@ export const RightInspector: React.FC = React.memo(() => {
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [decidingCardKeys, setDecidingCardKeys] = useState<Record<string, string>>({});
   const decidingCardsRef = useRef<Set<string>>(new Set());
+  const inspectorBodyRef = useRef<HTMLDivElement | null>(null);
   const [backlogOpen, setBacklogOpen] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [todosOpen, setTodosOpen] = useState(false);
@@ -306,6 +307,13 @@ export const RightInspector: React.FC = React.memo(() => {
     activeSessionName,
     activeSessionMeta,
   );
+
+  // Keep the first inspector card flush beneath the topbar when switching panes/sessions
+  useEffect(() => {
+    if (inspectorBodyRef.current) {
+      inspectorBodyRef.current.scrollTop = 0;
+    }
+  }, [selectedServerId, activeSessionName, isSecretaryWindow]);
   const effectiveInspector = resolveEffectiveInspectorData(
     activeSessionName,
     inspector,
@@ -764,7 +772,11 @@ export const RightInspector: React.FC = React.memo(() => {
         </div>
       </div>
 
-      <div className="inspector-body">
+      <div
+        ref={inspectorBodyRef}
+        className="inspector-body"
+        data-testid="inspector-body"
+      >
 
       {/* Decision Queue (Secretary only) */}
       {isSecretaryWindow && (
@@ -802,7 +814,7 @@ export const RightInspector: React.FC = React.memo(() => {
                     </div>
                   </div>
 
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.question}</div>
+                  <div className="decision-question">{item.question}</div>
 
                   {hasStructuredOptions && (
                     <div className="decision-options">
@@ -1282,19 +1294,12 @@ export const RightInspector: React.FC = React.memo(() => {
               todos.map(({ serverId, item }) => (
                 <div
                   key={`${serverId}::${item.number}`}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    fontSize: 12.2,
-                    padding: '4px 0',
-                    borderBottom: '1px solid var(--border-subtle)',
-                  }}
+                  className="inspector-todo-item"
+                  data-testid={`inspector-todo-item-${item.number}`}
                 >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                    <span>
-                      <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
+                  <div className="inspector-todo-body">
+                    <span className="inspector-todo-text">
+                      <strong className="mono inspector-todo-num">
                         #{item.number}
                       </strong>
                       {item.text}
@@ -1320,7 +1325,7 @@ export const RightInspector: React.FC = React.memo(() => {
 
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm inspector-todo-complete-btn"
                     aria-label={t('inspector.completeTodoAria', { number: item.number })}
                     onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
                   >

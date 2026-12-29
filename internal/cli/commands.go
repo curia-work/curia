@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/curia-work/curia/internal/config"
+	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/statusline"
 	"github.com/curia-work/curia/internal/uds"
 )
@@ -307,7 +308,7 @@ func runNotice(args []string) int {
 		return 0
 
 	case "add":
-		pa, err := parseFlexArgs(rest, nil, map[string]bool{"from": true}, nil)
+		pa, err := parseFlexArgs(rest, nil, map[string]bool{"from": true, "worker": true}, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "notice add: %v\n", err)
 			return 2
@@ -316,18 +317,18 @@ func runNotice(args []string) int {
 			fmt.Println("usage: curia notice add [--from WORKER] TEXT...")
 			return 0
 		}
-		text := strings.TrimSpace(strings.Join(pa.pos, " "))
+		from, text := resolveNoticeAddArgs(home, pa)
 		if text == "" {
 			fmt.Fprintln(os.Stderr, "notice add: what should the user do?")
 			return 1
 		}
-		params := map[string]any{"text": text, "from": pa.values["from"]}
+		params := map[string]any{"text": text, "from": from}
 		if resp, ok := tryUDS(home, "notice.add", params); ok {
 			return emitUDSResult(resp)
 		}
 		svc := uds.NewService(home)
 		defer svc.Close()
-		res, err := svc.NoticeAdd(text, pa.values["from"])
+		res, err := svc.NoticeAdd(text, from)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -370,6 +371,92 @@ func runNotice(args []string) int {
 		fmt.Fprintf(os.Stderr, "notice: unknown action %q (expected list|add|done)\n", action)
 		return 2
 	}
+}
+
+// resolveNoticeAddArgs extracts (from, text) for `curia notice add`.
+// Supports `--from WORKER` / `--worker WORKER`, as well as shorthand positional
+// `curia notice add secretary "..."` or `curia notice add <worker> "..."` so the
+// worker name is always formatted as `[worker]` in notices.md instead of leaking
+// bare into the body text.
+func resolveNoticeAddArgs(home string, pa *parsedArgs) (string, string) {
+	from := strings.TrimSpace(pa.values["from"])
+	if from == "" {
+		from = strings.TrimSpace(pa.values["worker"])
+	}
+	pos := pa.pos
+	if from == "" && len(pos) >= 2 {
+		cand := strings.TrimSpace(pos[0])
+		if strings.HasPrefix(cand, "[") && strings.HasSuffix(cand, "]") && !strings.ContainsAny(cand, " \t\r\n") {
+			if inner := strings.Trim(cand, "[]"); inner != "" {
+				from = inner
+				pos = pos[1:]
+			}
+		} else if isNoticePositionalWorker(home, cand, pos) {
+			from = cand
+			pos = pos[1:]
+		}
+	}
+	return from, strings.TrimSpace(strings.Join(pos, " "))
+}
+
+func isNoticePositionalWorker(home, cand string, pos []string) bool {
+	if cand == "" || strings.ContainsAny(cand, " \t\r\n[]") {
+		return false
+	}
+	if cand == "secretary" {
+		return true
+	}
+	if home != "" {
+		if reg, err := registry.New(home).Read(); err == nil && reg != nil {
+			if _, ok := reg.Workers[cand]; ok {
+				return true
+			}
+		}
+	}
+	// If invoked as `curia notice add <worker-slug> "<body text>"` with a clear
+	// hyphen/underscore worker slug and a quoted/multi-token body, treat pos[0] as worker.
+	if len(pos) == 2 && isNoticeWorkerSlug(cand) && looksLikeNoticeBody(pos[1]) {
+		return true
+	}
+	return false
+}
+
+func isNoticeWorkerSlug(s string) bool {
+	if len(s) < 2 || len(s) > 64 {
+		return false
+	}
+	hasSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if c == '-' || c == '_' {
+			hasSep = true
+			continue
+		}
+		if !isAlphaNum {
+			return false
+		}
+	}
+	return hasSep
+}
+
+func looksLikeNoticeBody(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	if strings.ContainsAny(trimmed, " \t\n") || strings.Contains(trimmed, "://") {
+		return true
+	}
+	for _, r := range trimmed {
+		if r > 127 {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- show ----------

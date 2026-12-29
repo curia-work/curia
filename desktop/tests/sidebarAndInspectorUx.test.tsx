@@ -1154,4 +1154,110 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
       updatedSessions.find((s) => s.name === 'running-waiting-needs-user')?.status,
     ).toBe('needs_attention');
   });
+
+  it('wraps long URLs in RightInspector To-Dos & Decisions without clipping the complete button and prevents topbar overlap of the first card', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    const sid = useWorkbenchStore.getState().selectedServerId;
+    const longUrl = 'https://tether.curia.work/oauth/callback/google?scope=openid+email+profile&state=very_long_unbroken_token_1234567890';
+
+    act(() => {
+      const cur = useWorkbenchStore.getState().servers[sid];
+      useWorkbenchStore.setState({
+        servers: {
+          ...useWorkbenchStore.getState().servers,
+          [sid]: {
+            ...cur,
+            state: {
+              ...cur.state!,
+              decisions: [
+                {
+                  id: 'dec-url',
+                  number: 88,
+                  status: 'pending',
+                  question: `确认回调地址 ${longUrl}`,
+                  details: [],
+                  options: [
+                    { label: 'A', description: `使用 ${longUrl}`, recommended: true },
+                  ],
+                  worker: 'secretary',
+                },
+              ],
+              todos: [
+                {
+                  id: 'todo-url',
+                  number: 99,
+                  text: `把 ${longUrl} 加进 Google Cloud OAuth 授权重定向 URI`,
+                  status: 'open',
+                  url: longUrl,
+                  from_worker: 'secretary',
+                },
+              ],
+            },
+          },
+        },
+      });
+    });
+
+    // Expand To-Dos and verify long URL row has wrapping classes and non-shrinking ✓ complete button
+    fireEvent.click(screen.getByTestId('inspector-todos-toggle'));
+    const todoRow = await screen.findByTestId('inspector-todo-item-99');
+    expect(todoRow.className).toContain('inspector-todo-item');
+    const todoBody = todoRow.querySelector('.inspector-todo-body');
+    const todoText = todoRow.querySelector('.inspector-todo-text');
+    const completeBtn = within(todoRow).getByRole('button', { name: '完成待办 #99' });
+    expect(todoBody).not.toBeNull();
+    expect(todoText).not.toBeNull();
+    expect(todoText).toHaveTextContent(longUrl);
+    expect(completeBtn.className).toContain('inspector-todo-complete-btn');
+
+    // Decision card question has wrapping class
+    const inspector = screen.getByLabelText('秘书与下钻工作台');
+    const decisionQuestion = inspector.querySelector('.decision-question');
+    expect(decisionQuestion).not.toBeNull();
+    expect(decisionQuestion).toHaveTextContent(longUrl);
+
+    // Switching sessions resets inspector-body scrollTop to 0 so the first card is never clipped
+    const inspectorBody = screen.getByTestId('inspector-body');
+    inspectorBody.scrollTop = 42;
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    fireEvent.click(within(sidebar).getByRole('button', { name: /^as-tmux-core\b/ }));
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-core');
+    });
+    expect(screen.getByTestId('inspector-body').scrollTop).toBe(0);
+
+    // Verify CSS layout & wrapping invariants in theme.css
+    const cssPath = resolve(__dirname, '../src/styles/theme.css');
+    const css = readFileSync(cssPath, 'utf8');
+    const getRule = (sel: string): string => {
+      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      return m ? m[1] : '';
+    };
+
+    expect(getRule('.workbench-shell')).toContain('grid-template-rows: minmax(0, 1fr)');
+    expect(getRule('.inspector-topbar')).toContain('flex-shrink: 0');
+    const bodyRule = getRule('.inspector-body');
+    expect(bodyRule).toContain('flex: 1 1 0%');
+    expect(bodyRule).toContain('min-height: 0');
+    expect(bodyRule).toContain('overflow-y: auto');
+    expect(bodyRule).toContain('justify-content: flex-start');
+    expect(bodyRule).toContain('padding: 12px');
+    expect(bodyRule).not.toContain('justify-content: center');
+    expect(getRule('.inspector-section')).toContain('flex-shrink: 0');
+    expect(getRule('.inspector-section')).toContain('min-width: 0');
+
+    const todoBodyRule = getRule('.inspector-todo-body');
+    expect(todoBodyRule).toContain('min-width: 0');
+    expect(todoBodyRule).toContain('overflow-wrap: anywhere');
+    expect(todoBodyRule).toContain('word-break: break-word');
+    expect(getRule('.inspector-todo-complete-btn')).toContain('flex-shrink: 0');
+
+    const decQRule = getRule('.decision-question');
+    expect(decQRule).toContain('min-width: 0');
+    expect(decQRule).toContain('overflow-wrap: anywhere');
+    expect(decQRule).toContain('word-break: break-word');
+  });
 });
