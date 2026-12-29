@@ -64,6 +64,12 @@ type TranscriptPathResolver interface {
 	ResolveTranscriptPath(home, session, engine string, meta registry.Worker) string
 }
 
+// AgyStreamContextProvider is an optional extension on TranscriptProvider that exposes
+// zero-clone persisted round context for active agy live-stream deduplication.
+type AgyStreamContextProvider interface {
+	AgyLiveStreamContext(home, session, engine string, meta registry.Worker) (lastUserText, lastAssistantText string, roundDone bool)
+}
+
 // MemoryProvider abstracts Phase 2A's `internal/memory/` engine and user insights.
 type MemoryProvider interface {
 	Query(home, q, project, memType string, limit int) (map[string]any, error)
@@ -430,6 +436,17 @@ func (p *RealTranscriptProvider) ResolveTranscriptPath(home, session, engine str
 	return ""
 }
 
+func (p *RealTranscriptProvider) AgyLiveStreamContext(home, session, engine string, meta registry.Worker) (string, string, bool) {
+	if resolveTranscriptSource(engine, meta) != "agy" {
+		return "", "", false
+	}
+	target := resolveTranscriptTarget(meta)
+	if target == "" {
+		return "", "", false
+	}
+	return p.streamerFor(home).PeekAgyLiveStreamContext(target)
+}
+
 func (p *RealTranscriptProvider) readSessionTurns(home, session, engine string, meta registry.Worker, opts transcript.ReadTurnsOptions) transcript.TurnsResult {
 	st := p.streamerFor(home)
 	src := resolveTranscriptSource(engine, meta)
@@ -497,23 +514,25 @@ func (p *RealTranscriptProvider) GetTurns(home, session, engine string, meta reg
 	}
 
 	return map[string]any{
-		"session":            session,
-		"engine":             engine,
-		"source":             res.Source,
-		"path":               res.Path,
-		"turns":              turns,
-		"total_turns":        res.TotalTurns,
-		"has_more":           res.HasMore,
-		"tui_state":          tuiState,
-		"next_after":         fmt.Sprintf("offset:%d", res.Offset),
-		"offset":             res.Offset,
-		"live_steps":         steps,
-		"live_subtasks":      subtasks,
-		"live_thinking":      res.LiveThinking,
-		"live_model":         liveModel,
-		"live_model_display": res.LiveModelDisplay,
-		"live_actions":       actions,
-		"live_metrics":       res.LiveMetrics,
+		"session":                session,
+		"engine":                 engine,
+		"source":                 res.Source,
+		"path":                   res.Path,
+		"turns":                  turns,
+		"total_turns":            res.TotalTurns,
+		"has_more":               res.HasMore,
+		"tui_state":              tuiState,
+		"next_after":             fmt.Sprintf("offset:%d", res.Offset),
+		"offset":                 res.Offset,
+		"live_steps":             steps,
+		"live_subtasks":          subtasks,
+		"live_thinking":          res.LiveThinking,
+		"live_model":             liveModel,
+		"live_model_display":     res.LiveModelDisplay,
+		"live_actions":           actions,
+		"live_metrics":           res.LiveMetrics,
+		"live_stream_text":       "",
+		"live_stream_updated_at": "",
 	}
 }
 

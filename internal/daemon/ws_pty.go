@@ -92,7 +92,12 @@ func (d *Daemon) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sub, curSeq, replay, unsub := d.Events.Subscribe(ws, sinceID)
-	defer unsub()
+	defer func() {
+		unsub()
+		if d.Events.ClientCount() == 0 {
+			d.stopAllLiveStreamsOnNoClients()
+		}
+	}()
 
 	// Send hello frame first.
 	hello := WSEventEnvelope{

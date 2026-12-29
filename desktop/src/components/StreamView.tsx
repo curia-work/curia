@@ -56,6 +56,7 @@ import {
   getDaemonClient,
   getSessionPromptDialog,
   resolveEffectiveSessionStatus,
+  resolveLiveStreamPreview,
   sessionCacheKey,
   shouldShowThinkingBubble,
   useWorkbenchStore,
@@ -1193,6 +1194,58 @@ const ThinkingBubble: React.FC<{
 });
 ThinkingBubble.displayName = 'ThinkingBubble';
 
+const LiveStreamBubble: React.FC<{
+  text: string;
+  scrollRootRef: React.RefObject<HTMLDivElement | null>;
+}> = React.memo(({ text, scrollRootRef }) => {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(true);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) {
+          setInView(entry.isIntersecting);
+        }
+      },
+      { root: scrollRootRef.current, threshold: 0.05 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollRootRef]);
+
+  return (
+    <div
+      ref={rowRef}
+      className="turn-row assistant live-stream-bubble-row"
+      data-testid="live-stream-bubble"
+      data-in-view={inView ? 'true' : 'false'}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="turn-bubble-wrap">
+        <article className="turn-card assistant live-stream-bubble-card">
+          <div className="block-wrapper live-stream-markdown-body">
+            <MarkdownRenderer markdown={text} />
+            <span
+              className="live-stream-cursor"
+              data-testid="live-stream-cursor"
+              aria-hidden="true"
+            />
+          </div>
+        </article>
+      </div>
+    </div>
+  );
+});
+LiveStreamBubble.displayName = 'LiveStreamBubble';
+
 const ReplyQuoteBubble: React.FC<{
   parsed: ParsedReplyQuoteMessage;
   sourceTurnId: string | null;
@@ -1521,7 +1574,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     (s) => s.replyTargetBySession[sessionKey]?.turnId ?? null,
   );
   // Scalar boolean/string selectors: avoids re-rendering StreamView on unrelated tui_state/server ticks
-  const { showThinking, hasActiveQuestionDialog, sessionStatus } = useWorkbenchStore(
+  const { showThinking, liveStreamPreview, hasActiveQuestionDialog, sessionStatus } = useWorkbenchStore(
     useShallow((s) => {
       const sessionMeta = s.servers[serverId]?.state?.sessions.find(
         (sess) => sess.name === sessionName,
@@ -1539,6 +1592,13 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
           turns,
           pendingReply: hasPendingReply,
         }),
+        liveStreamPreview: resolveLiveStreamPreview({
+          session: sessionMeta,
+          tuiState,
+          turns,
+          liveStreamText: turnsResp?.live_stream_text,
+          pendingReply: hasPendingReply,
+        }),
         hasActiveQuestionDialog: activeDialog?.kind === 'question',
         sessionStatus: sessionMeta
           ? resolveEffectiveSessionStatus(sessionMeta, turnsResp)
@@ -1550,19 +1610,19 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     (s) => s.pendingOutgoingBySession[sessionKey] ?? EMPTY_PENDING_OUTGOING,
   );
 
-  // Active-only lightweight settle poll: while the thinking bubble is displayed,
+  // Active-only lightweight settle poll: while the thinking bubble or live preview is displayed,
   // refresh active session turns & tui_state every ~1.8s so a brief TUI redraw lag
   // after transcript write cannot leave the bubble stuck. Cleared immediately when
-  // showThinking becomes false (0 polling and 0 CPU when idle).
+  // inactive (0 polling and 0 CPU when idle).
   useEffect(() => {
-    if (!showThinking || !serverId || !sessionName) return;
+    if ((!showThinking && !liveStreamPreview) || !serverId || !sessionName) return;
     const timer = setInterval(() => {
       void syncActiveSessionTurns(serverId, sessionName);
     }, THINKING_SETTLE_POLL_INTERVAL_MS);
     return () => {
       clearInterval(timer);
     };
-  }, [showThinking, serverId, sessionName, syncActiveSessionTurns]);
+  }, [showThinking, liveStreamPreview, serverId, sessionName, syncActiveSessionTurns]);
 
   const draftKey = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[draftKey]);
@@ -1593,6 +1653,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const isNearBottomRef = useRef<boolean>(true);
   const prevTurnsRef = useRef<Turn[]>(turns);
   const prevShowThinkingRef = useRef<boolean>(showThinking);
+  const prevLiveStreamRef = useRef<string>(liveStreamPreview);
   const turnsRef = useRef<Turn[]>(turns);
   turnsRef.current = turns;
   const prevPendingIdsRef = useRef<string[]>(
@@ -1928,8 +1989,9 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     }
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
+    prevLiveStreamRef.current = liveStreamPreview;
     prevPendingIdsRef.current = pendingOutgoing.map((p) => p.clientId);
-    if (turns.length === 0 && pendingOutgoing.length === 0 && !showThinking) {
+    if (turns.length === 0 && pendingOutgoing.length === 0 && !showThinking && !liveStreamPreview) {
       initialScrolledSessionRef.current = null;
     }
   }, [sessionKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1945,21 +2007,31 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   }, [latestQuickChoices?.turnId]);
 
   // Auto-scroll to bottom on initial session load / switch, immediate scroll on new
-  // optimistic outgoing bubble, smart follow-scroll on new turns, and smooth
-  // stick-to-bottom when the dynamic thinking bubble appears
+  // optimistic outgoing bubble, smart follow-scroll on new turns / live streaming chunks,
+  // and smooth stick-to-bottom when the dynamic thinking bubble appears
   useEffect(() => {
     const turnsChanged = prevTurnsRef.current !== turns;
     const thinkingAppeared = !prevShowThinkingRef.current && showThinking;
+    const liveStreamChanged = prevLiveStreamRef.current !== liveStreamPreview;
     const prevPendingSet = new Set(prevPendingIdsRef.current);
     const hasNewPendingOutgoing = pendingOutgoing.some(
       (p) => !prevPendingSet.has(p.clientId),
     );
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
+    prevLiveStreamRef.current = liveStreamPreview;
     prevPendingIdsRef.current = pendingOutgoing.map((p) => p.clientId);
 
     const el = scrollPaneRef.current;
-    if (!el || (turns.length === 0 && pendingOutgoing.length === 0 && !showThinking)) return;
+    if (
+      !el ||
+      (turns.length === 0 &&
+        pendingOutgoing.length === 0 &&
+        !showThinking &&
+        !liveStreamPreview)
+    ) {
+      return;
+    }
 
     if (initialScrolledSessionRef.current !== sessionKey) {
       el.scrollTop = el.scrollHeight;
@@ -1984,7 +2056,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
 
     if (isNearBottomRef.current) {
       if (
-        thinkingAppeared &&
+        (thinkingAppeared || (liveStreamChanged && Boolean(liveStreamPreview))) &&
         !turnsChanged &&
         typeof el.scrollTo === 'function' &&
         !prefersReducedMotion()
@@ -1994,10 +2066,10 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
         el.scrollTop = el.scrollHeight;
       }
       setShowJumpBottom(false);
-    } else if (turnsChanged) {
+    } else if (turnsChanged || (liveStreamChanged && Boolean(liveStreamPreview))) {
       setShowJumpBottom(true);
     }
-  }, [sessionKey, turns, pendingOutgoing, showThinking, pendingSelection]);
+  }, [sessionKey, turns, pendingOutgoing, showThinking, liveStreamPreview, pendingSelection]);
 
   // Apply Chromium CSS Custom Highlights API (zero DOM mutation)
   useEffect(() => {
@@ -2145,7 +2217,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
       >
-        {visibleTurns.length === 0 && pendingOutgoing.length === 0 && !showThinking ? (
+        {visibleTurns.length === 0 && pendingOutgoing.length === 0 && !showThinking && !liveStreamPreview ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
@@ -2237,7 +2309,14 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
               />
             ))}
 
-            {showThinking && <ThinkingBubble scrollRootRef={scrollPaneRef} />}
+            {liveStreamPreview ? (
+              <LiveStreamBubble
+                text={liveStreamPreview}
+                scrollRootRef={scrollPaneRef}
+              />
+            ) : (
+              showThinking && <ThinkingBubble scrollRootRef={scrollPaneRef} />
+            )}
           </>
         )}
       </div>

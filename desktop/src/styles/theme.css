@@ -7215,6 +7215,43 @@ button {
   color: #2f5b43;
 }
 
+/* ---------- Live Streaming Assistant Preview Bubble ---------- */
+
+@keyframes live-stream-cursor-blink {
+  0%,
+  45% {
+    opacity: 0.92;
+  }
+  55%,
+  100% {
+    opacity: 0.16;
+  }
+}
+
+.live-stream-bubble-row {
+  animation: thinking-bubble-enter 140ms ease-out;
+}
+
+.turn-card.assistant.live-stream-bubble-card {
+  position: relative;
+}
+
+.live-stream-markdown-body {
+  position: relative;
+}
+
+.live-stream-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: text-bottom;
+  border-radius: 1px;
+  background: var(--green);
+  opacity: 0.85;
+  animation: live-stream-cursor-blink 1.05s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .turn-row.user.turn-row-pending {
     animation: none;
@@ -7224,7 +7261,8 @@ button {
     animation: none;
   }
 
-  .thinking-bubble-row {
+  .thinking-bubble-row,
+  .live-stream-bubble-row {
     animation: none;
   }
 
@@ -7232,6 +7270,11 @@ button {
     animation: none;
     opacity: 0.78;
     transform: none;
+  }
+
+  .live-stream-cursor {
+    animation: none;
+    opacity: 0.72;
   }
 }
 
@@ -7271,6 +7314,7 @@ button {
 /* ---------- Pause Infinite GPU Animations When Hidden / Unfocused / Minimized / Out of Viewport ---------- */
 
 .thinking-bubble-row[data-in-view='false'] .thinking-dot,
+.live-stream-bubble-row[data-in-view='false'] .live-stream-cursor,
 .turn-row-pending[data-in-view='false'] .pending-outgoing-status-icon.is-spinning {
   animation-play-state: paused;
 }
@@ -7279,6 +7323,7 @@ button {
 [data-window-hidden='true'] *::before,
 [data-window-hidden='true'] *::after,
 [data-window-hidden='true'] .thinking-dot,
+[data-window-hidden='true'] .live-stream-cursor,
 [data-window-hidden='true'] .pending-outgoing-status-icon.is-spinning,
 [data-window-hidden='true'] .composer-voice-pulse-dot,
 [data-window-hidden='true'] .bootstrap-overlay .spin,

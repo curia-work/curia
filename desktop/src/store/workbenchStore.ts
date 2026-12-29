@@ -654,12 +654,53 @@ function mergeSessionTurnsResponse(
     incoming.offset === undefined ? prev.offset : incoming.offset;
   const nextPath = incoming.path === undefined ? prev.path : incoming.path;
 
+  const nextTuiStatus = String(nextTui?.status ?? '').trim().toLowerCase();
+  const tuiAllowsLiveStream =
+    !nextTui?.prompt_dialog && ACTIVE_TUI_THINKING_STATUSES.has(nextTuiStatus);
+  const prevTailAssistantId = getLastAssistantTurnId(prev.turns);
+  const nextTailAssistantId = getLastAssistantTurnId(nextTurns);
+  const assistantTurnAdvanced = nextTailAssistantId !== prevTailAssistantId;
+
+  let nextLiveStreamText: string | undefined;
+  let nextLiveStreamUpdatedAt: string | undefined;
+  if (incoming.live_stream_text !== undefined) {
+    const trimmed = incoming.live_stream_text.trim();
+    if (
+      !trimmed ||
+      !tuiAllowsLiveStream ||
+      isLiveStreamCoveredByTurns(trimmed, nextTurns)
+    ) {
+      nextLiveStreamText = '';
+      nextLiveStreamUpdatedAt = '';
+    } else {
+      nextLiveStreamText = incoming.live_stream_text;
+      nextLiveStreamUpdatedAt =
+        incoming.live_stream_updated_at ?? prev.live_stream_updated_at ?? '';
+    }
+  } else {
+    const prevText = (prev.live_stream_text ?? '').trim();
+    if (
+      !prevText ||
+      !tuiAllowsLiveStream ||
+      assistantTurnAdvanced ||
+      isLiveStreamCoveredByTurns(prevText, nextTurns)
+    ) {
+      nextLiveStreamText = prev.live_stream_text ? '' : prev.live_stream_text;
+      nextLiveStreamUpdatedAt = prev.live_stream_updated_at ? '' : prev.live_stream_updated_at;
+    } else {
+      nextLiveStreamText = prev.live_stream_text;
+      nextLiveStreamUpdatedAt = prev.live_stream_updated_at;
+    }
+  }
+
   if (
     nextTurns === prev.turns &&
     nextTui === prev.tui_state &&
     nextSteps === prev.live_steps &&
     nextSubtasks === prev.live_subtasks &&
     nextThinking === prev.live_thinking &&
+    nextLiveStreamText === prev.live_stream_text &&
+    nextLiveStreamUpdatedAt === prev.live_stream_updated_at &&
     nextModel === prev.live_model &&
     nextLiveMetrics === prev.live_metrics &&
     nextAfter === prev.next_after &&
@@ -680,6 +721,8 @@ function mergeSessionTurnsResponse(
     live_steps: nextSteps,
     live_subtasks: nextSubtasks,
     live_thinking: nextThinking,
+    live_stream_text: nextLiveStreamText,
+    live_stream_updated_at: nextLiveStreamUpdatedAt,
     live_model: nextModel,
     live_metrics: nextLiveMetrics,
   };
@@ -912,6 +955,95 @@ export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
   }
 
   return false;
+}
+
+export interface LiveStreamPreviewInput {
+  session?: SessionSummary | null;
+  tuiState?: TuiState | null;
+  turns?: Turn[];
+  liveStreamText?: string | null;
+  pendingReply?: boolean;
+}
+
+function normalizeLiveStreamCompare(text: string): string {
+  return String(text || '')
+    .replace(/[*`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function isLiveStreamCoveredByTurns(
+  liveStreamText: string,
+  turns: Turn[] | undefined,
+): boolean {
+  const normCand = normalizeLiveStreamCompare(liveStreamText);
+  if (!normCand || !turns || turns.length === 0) return false;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i];
+    if (turn.role === 'system') continue;
+    if (turn.role !== 'assistant') return false;
+    const body = (turn.blocks ?? [])
+      .filter((b) => b.type !== 'tool_group' && b.type !== 'report')
+      .map((b) => String(b.raw_markdown || '').trim())
+      .filter(Boolean)
+      .join('\n\n');
+    const normPersisted = normalizeLiveStreamCompare(body);
+    if (!normPersisted) return false;
+    return normPersisted === normCand || normPersisted.includes(normCand);
+  }
+  return false;
+}
+
+/**
+ * Resolve the live streaming Markdown preview text to show at the bottom of the
+ * chat stream while an `agy` session is actively generating before `transcript.jsonl`
+ * flushes the final `PLANNER_RESPONSE`.
+ *
+ * Returns `''` whenever the session is idle/done/interrupted/waiting on a dialog,
+ * or once the persisted tail assistant turn already contains the preview text
+ * (guaranteeing zero duplicate / ghost rendering on handoff).
+ */
+export function resolveLiveStreamPreview(input: LiveStreamPreviewInput): string {
+  const { session, tuiState, turns, liveStreamText, pendingReply } = input;
+  const rawText = String(liveStreamText ?? '').trim();
+  if (!rawText) return '';
+
+  if (tuiState?.prompt_dialog || session?.prompt_dialog || session?.pending_dialog) {
+    return '';
+  }
+
+  const tuiStatus = String(tuiState?.status ?? '').trim().toLowerCase();
+  if (
+    tuiStatus === 'idle' ||
+    tuiStatus === 'interrupted' ||
+    (tuiStatus && NON_THINKING_TUI_STATUSES.has(tuiStatus))
+  ) {
+    return '';
+  }
+
+  const sessionStatus = String(session?.status ?? '').trim().toLowerCase();
+  const rawState = String(session?.raw_state ?? '').trim().toUpperCase();
+  if (
+    NON_THINKING_SESSION_STATUSES.has(sessionStatus) ||
+    NON_THINKING_RAW_STATES.has(rawState)
+  ) {
+    return '';
+  }
+
+  const hasActiveSignal =
+    ACTIVE_TUI_THINKING_STATUSES.has(tuiStatus) ||
+    Boolean(pendingReply) ||
+    sessionStatus === 'running';
+  if (!hasActiveSignal) {
+    return '';
+  }
+
+  if (isLiveStreamCoveredByTurns(rawText, turns)) {
+    return '';
+  }
+
+  return rawText;
 }
 
 function getLastAssistantTurn(turns: Turn[] | undefined): Turn | undefined {
@@ -5574,6 +5706,81 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
 
+    if (event.type === 'live_stream.updated' && sessionName) {
+      const key = sessionCacheKey(serverId, sessionName);
+      const rawText =
+        typeof payload.live_stream_text === 'string'
+          ? payload.live_stream_text
+          : '';
+      const rawUpdatedAt =
+        typeof payload.live_stream_updated_at === 'string'
+          ? payload.live_stream_updated_at
+          : '';
+      const incomingTui =
+        payload.tui_state && typeof payload.tui_state === 'object'
+          ? (payload.tui_state as TuiState)
+          : undefined;
+      set((s) => {
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+        const isActive = key === activeKey;
+        const cached = s.turnsCache[key];
+        if (!cached && !isActive) {
+          return s;
+        }
+        const existing: SessionTurnsResponse = cached ?? {
+          session: sessionName,
+          engine: 'agy',
+          turns: [],
+          tui_state: incomingTui ?? { status: rawText.trim() ? 'streaming' : 'idle' },
+        };
+        const resolvedTui =
+          incomingTui && !areTuiStatesEqual(existing.tui_state, incomingTui)
+            ? incomingTui
+            : existing.tui_state;
+        const tuiStatus = String(resolvedTui?.status ?? '').trim().toLowerCase();
+        const allowPreview =
+          Boolean(rawText.trim()) &&
+          !resolvedTui?.prompt_dialog &&
+          tuiStatus !== 'idle' &&
+          tuiStatus !== 'interrupted' &&
+          !NON_THINKING_TUI_STATUSES.has(tuiStatus) &&
+          !isLiveStreamCoveredByTurns(rawText, existing.turns);
+        const nextText = allowPreview ? rawText : '';
+        const nextUpdatedAt = allowPreview ? rawUpdatedAt : '';
+        if (
+          (existing.live_stream_text ?? '') === nextText &&
+          (existing.live_stream_updated_at ?? '') === nextUpdatedAt &&
+          resolvedTui === existing.tui_state
+        ) {
+          return s;
+        }
+        const nextEntry: SessionTurnsResponse = {
+          ...existing,
+          tui_state: resolvedTui,
+          live_stream_text: nextText,
+          live_stream_updated_at: nextUpdatedAt,
+        };
+        return {
+          turnsCache: isActive
+            ? upsertLruRecord(
+                s.turnsCache,
+                key,
+                nextEntry,
+                MAX_CACHED_SESSIONS,
+                activeKey,
+              )
+            : updateExistingLruRecord(
+                s.turnsCache,
+                key,
+                nextEntry,
+                MAX_CACHED_SESSIONS,
+                activeKey,
+              ),
+        };
+      });
+      return;
+    }
+
     if (
       event.type === 'turns.updated' ||
       ((event.type === 'turn.appended' || event.type === 'turn.updated') && !payload.turn)
@@ -5677,7 +5884,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           idx >= 0
             ? baseTurns.map((t, i) => (i === idx ? turn : t))
             : [...baseTurns, turn];
-        const nextEntry: SessionTurnsResponse = { ...existing, turns: nextTurns };
+        const shouldClearStream =
+          Boolean(existing.live_stream_text) &&
+          ((turn.role === 'assistant' && !hasRunningToolCall(turn)) ||
+            isLiveStreamCoveredByTurns(existing.live_stream_text ?? '', nextTurns));
+        const nextEntry: SessionTurnsResponse = shouldClearStream
+          ? {
+              ...existing,
+              turns: nextTurns,
+              live_stream_text: '',
+              live_stream_updated_at: '',
+            }
+          : { ...existing, turns: nextTurns };
         const nextTurnsCache = isActive
           ? upsertLruRecord(
               s.turnsCache,
@@ -5731,12 +5949,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 existing.tui_state.prompt_dialog,
                 resolvedTui.prompt_dialog,
               );
-          if (shouldUpdateTurnsCache) {
+          const resolvedStatus = String(resolvedTui.status ?? '').trim().toLowerCase();
+          const shouldClearStream =
+            Boolean(existing.live_stream_text) &&
+            (Boolean(resolvedTui.prompt_dialog) ||
+              !ACTIVE_TUI_THINKING_STATUSES.has(resolvedStatus));
+          if (shouldUpdateTurnsCache || shouldClearStream) {
             nextTurnsCache = {
               ...s.turnsCache,
               [key]: {
                 ...existing,
                 tui_state: resolvedTui,
+                ...(shouldClearStream
+                  ? { live_stream_text: '', live_stream_updated_at: '' }
+                  : {}),
               },
             };
           }

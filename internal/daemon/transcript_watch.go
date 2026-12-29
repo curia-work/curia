@@ -313,6 +313,7 @@ func (d *Daemon) broadcastTurnsUpdated(affected map[string]string, reason string
 	}
 	sort.Strings(names)
 	for _, sname := range names {
+		d.onSessionTranscriptUpdated(sname)
 		d.Events.Broadcast("turns.updated", map[string]any{
 			"session": sname,
 			"path":    affected[sname],
