@@ -1,11 +1,13 @@
 package util
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -62,6 +64,52 @@ func TestAtomicWriteFileAndPIDAlive(t *testing.T) {
 	}
 	if PIDMatchesProcess(os.Getpid(), "definitely-not-this-process-token-xyz") {
 		t.Fatal("PIDMatchesProcess(self, mismatch) should be false")
+	}
+}
+
+func TestAtomicWriteNewAndUniqueFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "reports")
+	target := filepath.Join(dir, "fixed.md")
+	if err := AtomicWriteNewFile(target, []byte("first\n"), 0o600, 0o700); err != nil {
+		t.Fatalf("AtomicWriteNewFile first: %v", err)
+	}
+	if err := AtomicWriteNewFile(target, []byte("overwrite-attempt\n"), 0o600, 0o700); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected os.ErrExist on existing path, got %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "first\n" {
+		t.Fatalf("existing file must not be overwritten: got %q err=%v", string(got), err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 file perm, got %v (err=%v)", fi.Mode().Perm(), err)
+		}
+		if di, err := os.Stat(dir); err != nil || di.Mode().Perm() != 0o700 {
+			t.Fatalf("expected 0700 dir perm, got %v (err=%v)", di.Mode().Perm(), err)
+		}
+	}
+
+	// Verify AtomicWriteUniqueFile retries when the first candidate collides with an existing file.
+	calls := 0
+	p, err := AtomicWriteUniqueFile(dir, func(randHex string) string {
+		calls++
+		if calls == 1 {
+			return "fixed.md"
+		}
+		return "unique-" + randHex + ".md"
+	}, []byte("second\n"), 0o600, 0o700)
+	if err != nil {
+		t.Fatalf("AtomicWriteUniqueFile: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 attempts (1 collision + 1 retry), got %d", calls)
+	}
+	if p == target {
+		t.Fatalf("expected new path distinct from existing %q", target)
+	}
+	got2, err := os.ReadFile(p)
+	if err != nil || string(got2) != "second\n" {
+		t.Fatalf("unique file content mismatch: got %q err=%v", string(got2), err)
 	}
 }
 
