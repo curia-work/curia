@@ -4,9 +4,11 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(target_os = "linux")]
 use std::borrow::Cow;
 #[cfg(target_os = "linux")]
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::process::{ChildStdin, Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
@@ -74,6 +76,111 @@ pub(crate) fn linux_cli_candidates(
     }
 }
 
+#[cfg(target_os = "linux")]
+enum StdinWriteOutcome {
+    Complete,
+    TimedOut { written: usize },
+    IoError { err: std::io::Error, written: usize },
+}
+
+/// Writes `bytes` to `stdin` in non-blocking chunks using `poll(POLLOUT)` bounded by `deadline`.
+///
+/// Prevents large clipboard payloads (>64 KiB Linux pipe capacity) from blocking `write(2)`
+/// indefinitely when the child process hangs without draining stdin.
+#[cfg(target_os = "linux")]
+fn write_stdin_with_deadline(
+    stdin: &mut ChildStdin,
+    bytes: &[u8],
+    deadline: Instant,
+) -> StdinWriteOutcome {
+    if bytes.is_empty() {
+        return StdinWriteOutcome::Complete;
+    }
+
+    let fd = stdin.as_raw_fd();
+    // SAFETY: `fd` is a valid open pipe file descriptor owned by `stdin` for the
+    // duration of this function; `F_GETFL`/`F_SETFL` only mutates the parent's
+    // write-end file status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return StdinWriteOutcome::IoError {
+            err: std::io::Error::last_os_error(),
+            written: 0,
+        };
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return StdinWriteOutcome::IoError {
+            err: std::io::Error::last_os_error(),
+            written: 0,
+        };
+    }
+
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return StdinWriteOutcome::TimedOut { written };
+        };
+        if remaining.is_zero() {
+            return StdinWriteOutcome::TimedOut { written };
+        }
+
+        let timeout_ms = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+
+        // SAFETY: `pfd` points to a valid single `libc::pollfd` element.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc == 0 {
+            return StdinWriteOutcome::TimedOut { written };
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return StdinWriteOutcome::IoError { err, written };
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return StdinWriteOutcome::IoError {
+                err: std::io::Error::from_raw_os_error(libc::EBADF),
+                written,
+            };
+        }
+
+        match stdin.write(&bytes[written..]) {
+            Ok(0) => {
+                return StdinWriteOutcome::IoError {
+                    err: std::io::Error::new(
+                        ErrorKind::WriteZero,
+                        "stdin pipe accepted zero bytes",
+                    ),
+                    written,
+                };
+            }
+            Ok(n) => {
+                written += n;
+            }
+            Err(err)
+                if err.kind() == ErrorKind::Interrupted
+                    || err.kind() == ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return StdinWriteOutcome::IoError { err, written };
+            }
+        }
+    }
+
+    StdinWriteOutcome::Complete
+}
+
 /// Writes clipboard text via an external Linux clipboard utility over stdin.
 ///
 /// Key invariants:
@@ -82,8 +189,9 @@ pub(crate) fn linux_cli_candidates(
 /// - `stdout` and `stderr` are redirected to `Stdio::null()` so forked background
 ///   selection-holder daemons (both `wl-copy` and `xclip` fork a child to serve paste
 ///   requests) never hold open pipe FDs that would deadlock waiting on the parent.
-/// - The spawned parent process is polled with a bounded timeout and ALWAYS reaped
-///   (or killed and reaped on timeout) so no zombie processes are ever left behind.
+/// - A single shared `deadline` bounds BOTH non-blocking stdin writes and child exit
+///   polling; on timeout the child is ALWAYS killed and reaped so no blocked writers,
+///   leaked threads, or zombie processes are ever left behind.
 #[cfg(target_os = "linux")]
 pub(crate) fn write_via_command_with_timeout(
     program: &str,
@@ -99,12 +207,36 @@ pub(crate) fn write_via_command_with_timeout(
         .spawn()
         .map_err(|e| format!("failed to spawn {program}: {e}"))?;
 
+    let deadline = Instant::now() + timeout;
+    let bytes = text.as_bytes();
     let mut write_err: Option<String> = None;
+
     if let Some(mut stdin) = child.stdin.take() {
-        if !text.is_empty() {
-            if let Err(e) = stdin.write_all(text.as_bytes()).and_then(|_| stdin.flush()) {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    write_err = Some(format!("failed writing stdin to {program}: {e}"));
+        if !bytes.is_empty() {
+            match write_stdin_with_deadline(&mut stdin, bytes, deadline) {
+                StdinWriteOutcome::Complete => {}
+                StdinWriteOutcome::TimedOut { written } => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{program} timed out after {}ms while writing stdin ({written}/{} bytes)",
+                        timeout.as_millis(),
+                        bytes.len()
+                    ));
+                }
+                StdinWriteOutcome::IoError { err, written } => {
+                    if err.kind() == ErrorKind::BrokenPipe {
+                        write_err = Some(format!(
+                            "truncated stdin write to {program}: wrote {written}/{} bytes before pipe closed ({err})",
+                            bytes.len()
+                        ));
+                    } else {
+                        write_err = Some(format!(
+                            "failed writing stdin to {program} after {written}/{} bytes: {err}",
+                            bytes.len()
+                        ));
+                    }
                 }
             }
         }
@@ -112,7 +244,6 @@ pub(crate) fn write_via_command_with_timeout(
         drop(stdin);
     }
 
-    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -129,7 +260,8 @@ pub(crate) fn write_via_command_with_timeout(
                 });
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -137,7 +269,7 @@ pub(crate) fn write_via_command_with_timeout(
                         timeout.as_millis()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -535,5 +667,115 @@ mod tests {
         assert!(missing_res.is_err());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn write_via_command_large_payload_enforces_timeout_and_reaps_hung_child() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "curia-clip-large-timeout-{}-{}",
+            std::process::id(),
+            crate::daemon::now_millis()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let pid_file = tmp_dir.join("child.pid");
+        let large_out = tmp_dir.join("large.txt");
+
+        // >128 KiB payload exceeds the default 64 KiB Linux pipe capacity
+        let large_payload = "A".repeat(256 * 1024);
+
+        // 1. Large payload succeeds intact when the consumer drains stdin
+        let capture_script = format!("cat > '{}'", large_out.display());
+        let ok_res = write_via_command_with_timeout(
+            "/bin/sh",
+            &["-c", &capture_script],
+            &large_payload,
+            Duration::from_secs(2),
+        );
+        assert!(ok_res.is_ok(), "large payload write failed: {ok_res:?}");
+        assert_eq!(fs::read_to_string(&large_out).unwrap(), large_payload);
+
+        // 2. Large payload to a hung child (`sleep 10`) MUST time out within deadline
+        //    and kill + reap the child rather than blocking indefinitely in write(2).
+        let hang_script = format!("echo $$ > '{}'; exec sleep 10", pid_file.display());
+        let start = Instant::now();
+        let hang_res = write_via_command_with_timeout(
+            "/bin/sh",
+            &["-c", &hang_script],
+            &large_payload,
+            Duration::from_millis(120),
+        );
+        let elapsed = start.elapsed();
+
+        assert!(hang_res.is_err(), "expected timeout error for hung child");
+        let err = hang_res.unwrap_err();
+        assert!(
+            err.contains("timed out"),
+            "expected 'timed out' error message, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "large stdin write exceeded timeout bound (elapsed: {elapsed:?})"
+        );
+
+        // Verify the hung child was killed AND reaped (kill(pid, 0) returns ESRCH, not 0/zombie)
+        let pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .expect("child should have recorded its pid before exec sleep 10")
+            .trim()
+            .parse()
+            .expect("pid file should contain a valid integer pid");
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(
+            rc, -1,
+            "hung child pid {pid} should be killed and reaped after timeout"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "expected ESRCH for reaped child pid {pid}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn write_via_command_surfaces_broken_pipe_even_on_exit_zero() {
+        // >64 KiB payload ensures write(2) cannot finish into the pipe buffer before
+        // the child closes stdin, deterministically triggering EPIPE (BrokenPipe).
+        let large_payload = "B".repeat(256 * 1024);
+
+        // 1. Child closes stdin without reading and exits 0 -> MUST return Err (no silent truncation)
+        let trunc_res = write_via_command_with_timeout(
+            "/bin/sh",
+            &["-c", "exec <&-; exit 0"],
+            &large_payload,
+            Duration::from_secs(2),
+        );
+        assert!(
+            trunc_res.is_err(),
+            "BrokenPipe with exit 0 must not silently succeed"
+        );
+        let trunc_err = trunc_res.unwrap_err();
+        assert!(
+            trunc_err.contains("truncated stdin write"),
+            "expected truncated write error, got: {trunc_err}"
+        );
+
+        // 2. Child closes stdin and exits non-zero -> prioritizes non-zero exit status while preserving write error
+        let fail_res = write_via_command_with_timeout(
+            "/bin/sh",
+            &["-c", "exec <&-; exit 7"],
+            &large_payload,
+            Duration::from_secs(2),
+        );
+        assert!(fail_res.is_err());
+        let fail_err = fail_res.unwrap_err();
+        assert!(
+            fail_err.starts_with("/bin/sh exited with status"),
+            "expected non-zero exit status as primary error, got: {fail_err}"
+        );
+        assert!(
+            fail_err.contains("truncated stdin write"),
+            "expected broken pipe write context alongside exit status, got: {fail_err}"
+        );
     }
 }

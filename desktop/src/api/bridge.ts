@@ -17,7 +17,7 @@ import type {
   WorkbenchDesktopBridge,
 } from '../types/protocol';
 import { createTauriBridge, isTauriRuntime } from './tauriBridge';
-import { copyViaLegacyExecCommand } from '../utils/clipboard';
+import { copyViaLegacyExecCommand } from '../utils/clipboardLegacy';
 
 const STORAGE_KEY = 'curia.desktop.servers.v1';
 const ACTIVE_SERVER_STORAGE_KEY = 'curia.desktop.active_server_id';
