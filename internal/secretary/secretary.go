@@ -1082,6 +1082,11 @@ func (c *Controller) WriteSecretaryPrompt(secAgent string) (string, error) {
 		cancel()
 	}
 
+	// Append user personal handbook ($CURIA_HOME/handbook.md) as the highest-priority override layer.
+	if hb := config.FormatPersonalHandbookSection(c.Home, c.cfg()); hb != "" {
+		rendered = strings.TrimRight(rendered, "\n") + "\n\n" + hb
+	}
+
 	dest := filepath.Join(c.Home, "secretary-prompt.md")
 	if err := util.AtomicWriteFile(dest, []byte(rendered), 0o600, 0o700); err != nil {
 		return "", err
