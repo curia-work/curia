@@ -391,6 +391,8 @@ export interface SessionTurnsResponse {
   live_steps?: WorkerStep[];
   live_subtasks?: WorkerSubtask[];
   live_thinking?: string;
+  live_stream_text?: string;
+  live_stream_updated_at?: string;
   live_model?: string;
   live_metrics?: SessionMetrics | null;
 }
@@ -615,6 +617,7 @@ export type WsEventType =
   | 'state.updated'
   | 'sessions_updated'
   | 'turns.updated'
+  | 'live_stream.updated'
   | 'turn.appended'
   | 'turn.updated'
   | 'inspector.updated'

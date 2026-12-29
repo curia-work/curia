@@ -82,6 +82,8 @@ type Options struct {
 	DisableAgyQuotaRefresh     bool
 	AgyQuotaRefreshInterval    time.Duration
 	AgyQuotaFetchFn            func(ctx context.Context) ([]byte, error)
+	LiveStreamInterval         time.Duration
+	LiveStreamCaptureFn        func(ctx context.Context, session string) string
 }
 
 // Daemon is the single authoritative Go Curia Daemon process:
@@ -162,6 +164,17 @@ type Daemon struct {
 	sessionTranscriptPath map[string]string
 	transcriptStats       map[string]transcriptFileSig
 	viewedSessions        map[string]time.Time
+
+	liveStreamMu          sync.Mutex
+	liveStreams           map[string]*liveStreamEntry
+	liveStreamsClosed     bool
+	liveStreamGlobalSem   chan struct{}
+	liveStreamHostSem     map[string]chan struct{}
+	liveStreamHostBackoff map[string]*liveStreamBackoffState
+	liveStreamRemoteCmdFn func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error)
+
+	remoteHostKeyMu    sync.Mutex
+	remoteHostKeyCache map[string]remoteHostKeyCacheEntry
 
 	stateBroadcastMu      sync.Mutex
 	stateBroadcastTimer   *time.Timer
@@ -263,6 +276,7 @@ func New(opts Options) (*Daemon, error) {
 		trustSentAt:       map[string]time.Time{},
 		trustAttempts:     map[string]int{},
 		remotePaneBackoff: map[string]time.Time{},
+		liveStreams:       map[string]*liveStreamEntry{},
 		activeWS:          map[*WSConn]struct{}{},
 	}
 
@@ -329,6 +343,9 @@ func New(opts Options) (*Daemon, error) {
 }
 
 func (d *Daemon) captureSessionScreen(session string) string {
+	if d.opts.LiveStreamCaptureFn != nil {
+		return d.opts.LiveStreamCaptureFn(context.Background(), session)
+	}
 	if sess := d.PTYHost.GetSession(session); sess != nil {
 		return sess.CaptureScreen(80)
 	}
@@ -337,6 +354,26 @@ func (d *Daemon) captureSessionScreen(session string) string {
 		defer cancel()
 		if out, err := bridge.CapturePane(ctx, paneID, true, true, nil); err == nil {
 			return out
+		}
+	}
+	if session != "" && session != "secretary" && (d.RemoteMux != nil || d.liveStreamRemoteCmdFn != nil) && d.Registry != nil {
+		if w, err := d.Registry.Lookup(session, true); err == nil && w != nil && strings.TrimSpace(w.String("host")) != "" {
+			if win := strings.TrimSpace(w.String("window")); win != "" {
+				mux, hostKey := d.lookupHostMuxForWorkerCached(w)
+				if (mux != nil && mux.Connected()) || d.liveStreamRemoteCmdFn != nil {
+					if d.isRemoteHostInLiveStreamBackoff(hostKey) {
+						return ""
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+					out, cerr := d.captureRemotePaneWithLimit(ctx, mux, hostKey, w, 60)
+					cancel()
+					if cerr == nil {
+						d.recordRemoteLiveStreamSuccess(hostKey)
+						return out
+					}
+					d.recordRemoteLiveStreamFailure(hostKey, 0)
+				}
+			}
 		}
 	}
 	return ""
@@ -1215,6 +1252,7 @@ func (d *Daemon) cleanupOnStartFailure() {
 func (d *Daemon) Stop() error {
 	d.stopOnce.Do(func() {
 		d.stopped.Store(true)
+		d.stopAllLiveStreams()
 		d.stopPendingStateBroadcast()
 		if d.cancel != nil {
 			d.cancel()
@@ -2345,9 +2383,16 @@ func (d *Daemon) handleSecretaryStateChange(paths []string) {
 	d.secLastStateFileStatus = curStatus
 	d.secStatusMu.Unlock()
 
+	if curStatus == "busy" || curStatus == "running" {
+		d.maybeStartLiveStream("secretary", false)
+		return
+	}
+
 	if curStatus != "idle" || prevStatus == "idle" {
 		return
 	}
+
+	d.stopLiveStream("secretary", false, "secretary.idle")
 
 	d.transcriptWatchMu.Lock()
 	secPath := d.sessionTranscriptPath["secretary"]

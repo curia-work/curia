@@ -427,7 +427,9 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 		d.ensureSessionTranscriptWatch(sname, eng, meta)
 		after := r.URL.Query().Get("after")
 		limit := queryInt(r, "limit", 0)
-		writeJSON(w, r, http.StatusOK, d.Providers.Transcript.GetTurns(d.Home, sname, eng, meta, after, limit))
+		resp := d.Providers.Transcript.GetTurns(d.Home, sname, eng, meta, after, limit)
+		d.enrichTurnsWithLiveStream(sname, eng, meta, resp)
+		writeJSON(w, r, http.StatusOK, resp)
 		return
 	}
 	if m := reSessionInspector.FindStringSubmatch(path); len(m) == 2 {
@@ -841,6 +843,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 		action := strings.TrimSpace(strVal(body, "action"))
 		switch action {
 		case "interrupt":
+			d.stopLiveStream(sname, true, "control.interrupt")
 			key := strVal(body, "key")
 			if key != "" || sname == "secretary" {
 				if key == "" {
@@ -876,6 +879,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 				d.writeDomainError(w, r, err)
 				return
 			}
+			d.stopLiveStream(sname, true, "control.shelve")
 			d.Events.Broadcast("worker_shelved", map[string]any{"worker": res.Name}, res.Name)
 			d.broadcastStateAsync(true, "worker.shelved", false)
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": res.Name, "action": action, "via": "worker", "stdout": res.Message + "\n"})
@@ -920,6 +924,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 				d.writeDomainError(w, r, err)
 				return
 			}
+			d.stopLiveStream(sname, true, "control.close")
 			d.broadcastStateAsync(true, "worker.closed", false)
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": res.Name, "action": action, "archived": res.Archived, "via": "worker", "stdout": res.Message + "\n"})
 			return
@@ -1403,6 +1408,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "via": "umb", "worker": name, "event": ev})
 			return
 		case "interrupt":
+			d.stopLiveStream(name, true, "control.interrupt")
 			key := strVal(body, "key")
 			if key == "" {
 				key = "Escape"
@@ -1434,6 +1440,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 				d.writeDomainError(w, r, err)
 				return
 			}
+			d.stopLiveStream(name, true, "control.shelve")
 			d.Events.Broadcast("worker_shelved", map[string]any{"worker": res.Name}, res.Name)
 			d.broadcastStateAsync(true, "worker.shelved", false)
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "worker": res.Name, "via": "worker", "stdout": res.Message + "\n"})
@@ -1559,6 +1566,9 @@ func (d *Daemon) deliverToSessionPreparedWithOptions(name, text string, submit, 
 			return nil, conflict
 		}
 		_ = sess.SendInput(text, true, submit)
+		if submit {
+			d.maybeStartLiveStream(name, true)
+		}
 		return attachResult(map[string]any{
 			"ok":      true,
 			"via":     "pty",
@@ -1584,6 +1594,9 @@ func (d *Daemon) deliverToSessionPreparedWithOptions(name, text string, submit, 
 				Reason:  "tmux_send_failed",
 				Error:   err.Error(),
 			}
+		}
+		if submit {
+			d.maybeStartLiveStream(name, true)
 		}
 		return attachResult(map[string]any{
 			"ok":      true,
@@ -1614,6 +1627,9 @@ func (d *Daemon) deliverToSessionPreparedWithOptions(name, text string, submit, 
 	if pubErr != nil {
 		res["error"] = pubErr.Error()
 		return attachResult(res), nil
+	}
+	if submit {
+		d.maybeStartLiveStream(name, true)
 	}
 	// Claude Code secretary's `secretary-watch` consumes `<home>/alerts/*.txt` rather than
 	// `umb.db` directly. Mirror secretary messages to alerts/ and mark the UMB row acked so

@@ -401,6 +401,84 @@ func (s *Streamer) readTurnsLocked(src, realPath string, info os.FileInfo, opts 
 	}
 }
 
+// PeekAgyLiveStreamContext advances the cached incremental stream state for an
+// agy transcript (if the file grew) and returns the latest user prompt text,
+// tail assistant text (only when the latest dialogue turn is an assistant turn),
+// and whether the current round is already completed in transcript.jsonl.
+// It avoids cloning the full turn slice so it is safe to call at live-stream cadence.
+func (s *Streamer) PeekAgyLiveStreamContext(pathOrID string) (lastUserText, lastAssistantText string, roundDone bool) {
+	isPath := strings.ContainsAny(pathOrID, `/\`)
+	resolved := s.resolveTarget("agy", pathOrID, isPath)
+	if resolved == "" {
+		return "", "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", false
+	}
+	realPath := resolved
+	if rp, err := filepath.EvalSymlinks(resolved); err == nil {
+		realPath = filepath.Clean(rp)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := "agy\x00" + realPath
+	state := s.states[key]
+	ino, hasIno := statIno(info)
+	fileSize := info.Size()
+
+	if state == nil || (state.hasIno && hasIno && state.ino != ino) || fileSize < state.offset {
+		state = newStreamState("agy", realPath, ino, hasIno)
+		fullPath := filepath.Join(filepath.Dir(realPath), "transcript_full.jsonl")
+		state.agyFullIndex = newAgyFullIndex(fullPath)
+		s.states[key] = state
+	}
+	if fileSize > state.offset {
+		s.advanceState(state, fileSize)
+	}
+
+	joinTurn := func(t *Turn) string {
+		var parts []string
+		for _, b := range t.Blocks {
+			if b.Type == "tool_group" || b.Type == "report" {
+				continue
+			}
+			if txt := strings.TrimSpace(b.RawMarkdown); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n\n"))
+	}
+
+	foundTailDialogue := false
+	for i := len(state.turns) - 1; i >= 0; i-- {
+		t := state.turns[i]
+		if t == nil || t.Role == "system" {
+			continue
+		}
+		if !foundTailDialogue {
+			foundTailDialogue = true
+			if t.Role == "assistant" {
+				lastAssistantText = joinTurn(t)
+			}
+		}
+		if t.Role == "user" {
+			lastUserText = joinTurn(t)
+			break
+		}
+	}
+
+	switch state.agyRoundKind {
+	case "user":
+		roundDone = state.agyUserRoundDone
+	case "background":
+		roundDone = state.agyBgRoundDone
+	}
+	return lastUserText, lastAssistantText, roundDone
+}
+
 // ReadDeltaTurns advances the stream by byte offset and returns only newly created or modified turns.
 func (s *Streamer) ReadDeltaTurns(source, pathOrID string, includeSystem bool) (DeltaTurnsResult, error) {
 	src, err := normalizeSource(source)
