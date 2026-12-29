@@ -23,7 +23,9 @@ type AgyLiveStreamOptions struct {
 }
 
 var (
-	agyStreamRuleRe = regexp.MustCompile(`^\s*[─━═┄┈╌╍⎯\-_=]{10,}\s*$`)
+	// Only Unicode box-drawing rules represent TUI prompt box borders; ASCII
+	// separators like "----------" or "==========" are valid Markdown/prose content.
+	agyStreamRuleRe = regexp.MustCompile(`^\s*[─━═┄┈╌╍⎯]{10,}\s*$`)
 	agyStreamBoxRe  = regexp.MustCompile(`^\s*[╭╮╰╯┌┐└┘├┤┬┴┼│─━═┃▀▄█▌▐░▒▓\s]+$`)
 
 	agyStreamBannerLineRe = regexp.MustCompile(
@@ -125,7 +127,9 @@ var (
 	//   ⎿  ✓ Read file
 	//   ⎿  ○ Pending
 	//   └ 180 lines
-	agyStreamTreeSubRe      = regexp.MustCompile(`^\s*[⎿└├]\s*`)
+	// Note: require whitespace after └/├ so Unicode box-drawing table borders
+	// like "├───┼───┤" or "└───┴───┘" are not treated as tool tree lines.
+	agyStreamTreeSubRe      = regexp.MustCompile(`^\s*(?:⎿|[└├]\s+)`)
 	agyStreamChecklistRowRe = regexp.MustCompile(`^\s{1,8}[✓✔●○◐◯✗✘⊘▸▹]\s+\S`)
 	agyStreamBgTaskLineRe   = regexp.MustCompile(`^\s*[●⏺]\s+\[\d{2}:\d{2}:\d{2}\]\s+`)
 
@@ -165,6 +169,57 @@ func ExtractAgyLiveStreamText(screen string) string {
 	return ExtractAgyLiveStreamTextWithOptions(screen, AgyLiveStreamOptions{})
 }
 
+type agyScreenLine struct {
+	raw   string
+	plain string
+}
+
+func splitAgyScreenLines(screen string) []agyScreenLine {
+	rawLines := util.SplitLines(screen)
+	out := make([]agyScreenLine, len(rawLines))
+	for i, l := range rawLines {
+		out[i] = agyScreenLine{
+			raw:   l,
+			plain: strings.TrimRight(tui.StripANSI(l), " \t\r"),
+		}
+	}
+	return out
+}
+
+// HasNewerAgyUserTurn reports whether the captured screen contains a newer user
+// prompt line after the persisted lastUserText (indicating a new round whose
+// USER_INPUT has not flushed to transcript.jsonl yet).
+func HasNewerAgyUserTurn(screen, lastUserText string) bool {
+	normLastUser := normalizeStreamCompare(lastUserText)
+	if normLastUser == "" || strings.TrimSpace(screen) == "" {
+		return false
+	}
+	region := trimAgyBottomChrome(splitAgyScreenLines(screen))
+	if len(region) == 0 {
+		return false
+	}
+	region = trimAgyTopBanner(region)
+	if len(region) == 0 {
+		return false
+	}
+	candidates := extractAgyUserCandidates(region, normLastUser)
+	if len(candidates) == 0 {
+		return false
+	}
+	matchedCandIdx := findMatchingUserCandidate(candidates, normLastUser)
+	if matchedCandIdx >= 0 {
+		return matchedCandIdx < len(candidates)-1
+	}
+	// If lastUserText scrolled off viewport, only treat an unmistakable styled or
+	// non-'>' prompt as a newer user turn (never plain '>' Markdown blockquotes).
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if candidates[i].glyph != ">" || candidates[i].styledAsUser {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractAgyLiveStreamTextWithOptions extracts the live streaming assistant reply
 // text using optional transcript context for round anchoring and deduplication
 // against already-persisted assistant turns.
@@ -179,14 +234,10 @@ func ExtractAgyLiveStreamTextWithOptions(screen string, opts AgyLiveStreamOption
 		return ""
 	}
 
-	rawLines := util.SplitLines(screen)
-	plainLines := make([]string, len(rawLines))
-	for i, l := range rawLines {
-		plainLines[i] = strings.TrimRight(tui.StripANSI(l), " \t\r")
-	}
+	screenLines := splitAgyScreenLines(screen)
 
 	// 2. Cut off bottom TUI chrome (prompt box, status bars, shortcuts, spinners, tips).
-	region := trimAgyBottomChrome(plainLines)
+	region := trimAgyBottomChrome(screenLines)
 	if len(region) == 0 {
 		return ""
 	}
@@ -203,7 +254,7 @@ func ExtractAgyLiveStreamTextWithOptions(screen string, opts AgyLiveStreamOption
 	}
 
 	// 4. Slice to the current round AFTER the last user input line (`> ...`).
-	region = sliceAfterLastAgyUserTurn(region, opts.LastUserText)
+	region, newerTurnDetected := sliceAfterLastAgyUserTurn(region, opts.LastUserText)
 	if len(region) == 0 {
 		return ""
 	}
@@ -221,8 +272,10 @@ func ExtractAgyLiveStreamTextWithOptions(screen string, opts AgyLiveStreamOption
 	}
 
 	// 7. Deduplicate against already-persisted assistant text so old replies or newly flushed
-	//    PLANNER_RESPONSE turns never produce duplicate preview ghosts.
-	if strings.TrimSpace(opts.LastAssistantText) != "" {
+	//    PLANNER_RESPONSE turns never produce duplicate preview ghosts. Skip when a newer
+	//    unpersisted user turn was detected so stale previous-round assistant text never
+	//    swallows the new round's reply.
+	if !newerTurnDetected && strings.TrimSpace(opts.LastAssistantText) != "" {
 		candidate = DeduplicateAgyLiveStreamText(candidate, opts.LastAssistantText)
 	}
 	return candidate
@@ -247,17 +300,43 @@ func isAgySpinnerLine(line string) bool {
 	return agyStreamBrailleSpinnerRe.MatchString(line) || agyStreamOtherSpinnerRe.MatchString(line)
 }
 
+func isAgyPromptBoxInterior(lines []agyScreenLine, nonEmptyIdx []int, topPos, botPos int) bool {
+	span := botPos - topPos
+	if span <= 0 || span > 6 {
+		return false
+	}
+	if span == 1 {
+		// Empty box between two Unicode rules: accept only if footer/chrome follows.
+		for k := botPos + 1; k < len(nonEmptyIdx); k++ {
+			l := lines[nonEmptyIdx[k]].plain
+			if isAgyChromeLine(l) || agyStreamPromptPlaceholderRe.MatchString(l) || isAgySpinnerLine(l) {
+				return true
+			}
+		}
+		return false
+	}
+	for k := topPos + 1; k < botPos; k++ {
+		l := lines[nonEmptyIdx[k]].plain
+		if agyStreamPromptPlaceholderRe.MatchString(l) ||
+			agyStreamUserLineRe.MatchString(l) ||
+			agyStreamBgTaskLineRe.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
 // trimAgyBottomChrome removes the bottom prompt box, status bars, shortcut hints,
 // background task strips, and trailing spinners/tips above the prompt box.
-func trimAgyBottomChrome(lines []string) []string {
-	// Locate horizontal rule indices among non-empty lines to detect framed prompt box.
+func trimAgyBottomChrome(lines []agyScreenLine) []agyScreenLine {
+	// Locate Unicode horizontal rule indices among non-empty lines to detect framed prompt box.
 	var nonEmptyIdx []int
 	var rulePositions []int // indices into nonEmptyIdx
 	for i, l := range lines {
-		if strings.TrimSpace(l) == "" {
+		if strings.TrimSpace(l.plain) == "" {
 			continue
 		}
-		if agyStreamRuleRe.MatchString(l) {
+		if agyStreamRuleRe.MatchString(l.plain) {
 			rulePositions = append(rulePositions, len(nonEmptyIdx))
 		}
 		nonEmptyIdx = append(nonEmptyIdx, i)
@@ -268,8 +347,10 @@ func trimAgyBottomChrome(lines []string) []string {
 
 	end := len(lines)
 
-	// If there is a bottom prompt box framed by horizontal rules (within the last 5 non-empty lines),
+	// If there is a bottom prompt box framed by Unicode box-drawing rules (within the last
+	// 5 non-empty lines) and its interior contains a prompt or background-task strip,
 	// slice off everything starting at the top rule of that prompt box.
+	framedCut := false
 	if len(rulePositions) >= 2 {
 		lastRulePos := rulePositions[len(rulePositions)-1]
 		if len(nonEmptyIdx)-1-lastRulePos <= 5 {
@@ -281,27 +362,38 @@ func trimAgyBottomChrome(lines []string) []string {
 			//   ───────
 			//   ● [22:56:16] curia watch running
 			//   ───────
-			if len(rulePositions) >= 3 && botPos-topPos <= 3 {
+			bgMatched := false
+			if len(rulePositions) >= 3 && botPos-topPos <= 3 && botPos-topPos >= 2 {
 				allBg := true
 				for k := topPos + 1; k < botPos; k++ {
-					if !agyStreamBgTaskLineRe.MatchString(lines[nonEmptyIdx[k]]) {
+					if !agyStreamBgTaskLineRe.MatchString(lines[nonEmptyIdx[k]].plain) {
 						allBg = false
 						break
 					}
 				}
 				if allBg {
+					bgMatched = true
+					botPos = topPos
 					topPos = rulePositions[len(rulePositions)-3]
 				}
 			}
-			end = nonEmptyIdx[topPos]
+			if isAgyPromptBoxInterior(lines, nonEmptyIdx, topPos, botPos) {
+				end = nonEmptyIdx[topPos]
+				framedCut = true
+			} else if bgMatched {
+				// Even if the box above wasn't a prompt box, cut the background-task strip itself.
+				end = nonEmptyIdx[botPos]
+				framedCut = true
+			}
 		}
-	} else if len(rulePositions) == 1 {
-		// Single divider rule near the bottom with prompt/status below it.
-		lastRulePos := rulePositions[0]
-		if len(nonEmptyIdx)-1-lastRulePos <= 5 {
+	}
+	if !framedCut && len(rulePositions) >= 1 {
+		// Single divider rule near the bottom with only prompt/status/chrome below it.
+		lastRulePos := rulePositions[len(rulePositions)-1]
+		if len(nonEmptyIdx)-1-lastRulePos <= 5 && lastRulePos < len(nonEmptyIdx)-1 {
 			belowAllChrome := true
 			for k := lastRulePos + 1; k < len(nonEmptyIdx); k++ {
-				l := lines[nonEmptyIdx[k]]
+				l := lines[nonEmptyIdx[k]].plain
 				if !isAgyChromeLine(l) && !agyStreamPromptPlaceholderRe.MatchString(l) && !isAgySpinnerLine(l) {
 					belowAllChrome = false
 					break
@@ -317,7 +409,7 @@ func trimAgyBottomChrome(lines []string) []string {
 
 	// Strip trailing chrome, prompt placeholders, spinners, tips, and rules from the bottom.
 	for len(region) > 0 {
-		last := region[len(region)-1]
+		last := region[len(region)-1].plain
 		trimmed := strings.TrimSpace(last)
 		if trimmed == "" ||
 			isAgyChromeLine(last) ||
@@ -332,12 +424,12 @@ func trimAgyBottomChrome(lines []string) []string {
 	return region
 }
 
-func looksLikeAgyPermissionModal(lines []string) bool {
+func looksLikeAgyPermissionModal(lines []agyScreenLine) bool {
 	// Inspect the trailing 12 non-empty lines for a modal confirmation prompt.
 	var tail []string
 	for i := len(lines) - 1; i >= 0 && len(tail) < 12; i-- {
-		if strings.TrimSpace(lines[i]) != "" {
-			tail = append(tail, lines[i])
+		if strings.TrimSpace(lines[i].plain) != "" {
+			tail = append(tail, lines[i].plain)
 		}
 	}
 	if len(tail) == 0 {
@@ -400,10 +492,10 @@ func isASCIIArtLogoLine(trimmed string) bool {
 	return alphaNum == 0 && artChars == utf8.RuneCountInString(trimmed)
 }
 
-func trimAgyTopBanner(lines []string) []string {
+func trimAgyTopBanner(lines []agyScreenLine) []agyScreenLine {
 	start := 0
 	for start < len(lines) {
-		l := lines[start]
+		l := lines[start].plain
 		// Stop immediately when we hit a user prompt, tool header, or thought line.
 		if agyStreamUserLineRe.MatchString(l) || agyStreamToolHeaderRe.MatchString(l) || agyStreamThoughtRe.MatchString(l) {
 			break
@@ -417,17 +509,175 @@ func trimAgyTopBanner(lines []string) []string {
 	return lines[start:]
 }
 
-func sliceAfterLastAgyUserTurn(lines []string, lastUserText string) []string {
-	type userCandidate struct {
-		idx   int
-		glyph string
-		text  string
+type agyUserCandidate struct {
+	idx           int
+	glyph         string
+	text          string
+	styledAsUser  bool
+	styledAsQuote bool
+}
+
+// classifyAgyPromptLineANSI inspects ANSI SGR escape codes preceding the prompt glyph
+// (`>`, `❯`, `›`) to distinguish styled user prompt rows (background fill, bold, accent
+// foreground) from muted/italic/gray Markdown blockquotes.
+func classifyAgyPromptLineANSI(raw string) (styledAsUser, styledAsQuote bool) {
+	if !strings.Contains(raw, "\x1b[") {
+		return false, false
 	}
-	var candidates []userCandidate
+	hasBg := false
+	hasAccentFg := false
+	hasBold := false
+	hasDim := false
+	hasItalic := false
+	hasGrayFg := false
+
+	parseNum := func(s string) int {
+		v := 0
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c < '0' || c > '9' {
+				return -1
+			}
+			v = v*10 + int(c-'0')
+		}
+		return v
+	}
+
+	i := 0
+	for i < len(raw) {
+		if raw[i] == '\x1b' && i+1 < len(raw) && raw[i+1] == '[' {
+			j := i + 2
+			for j < len(raw) && ((raw[j] >= '0' && raw[j] <= '9') || raw[j] == ';') {
+				j++
+			}
+			if j < len(raw) {
+				if raw[j] == 'm' {
+					paramStr := raw[i+2 : j]
+					if paramStr == "" {
+						hasBg, hasAccentFg, hasBold, hasDim, hasItalic, hasGrayFg = false, false, false, false, false, false
+					} else {
+						parts := strings.Split(paramStr, ";")
+						for k := 0; k < len(parts); k++ {
+							code := parseNum(parts[k])
+							switch {
+							case code == 0:
+								hasBg, hasAccentFg, hasBold, hasDim, hasItalic, hasGrayFg = false, false, false, false, false, false
+							case code == 1:
+								hasBold = true
+							case code == 2:
+								hasDim = true
+							case code == 3:
+								hasItalic = true
+							case code == 22:
+								hasBold, hasDim = false, false
+							case code == 23:
+								hasItalic = false
+							case (code >= 40 && code <= 47) || (code >= 100 && code <= 107):
+								hasBg = true
+							case code == 49:
+								hasBg = false
+							case code == 48:
+								hasBg = true
+								if k+1 < len(parts) && parts[k+1] == "5" {
+									k += 2
+								} else if k+1 < len(parts) && parts[k+1] == "2" {
+									k += 4
+								}
+							case code == 90:
+								hasGrayFg = true
+							case (code >= 31 && code <= 36) || (code >= 91 && code <= 97):
+								hasAccentFg = true
+							case code == 39:
+								hasAccentFg, hasGrayFg = false, false
+							case code == 38:
+								if k+2 < len(parts) && parts[k+1] == "5" {
+									n := parseNum(parts[k+2])
+									if n == 8 || (n >= 238 && n <= 250) {
+										hasGrayFg = true
+									} else if n >= 0 {
+										hasAccentFg = true
+									}
+									k += 2
+								} else if k+4 < len(parts) && parts[k+1] == "2" {
+									r := parseNum(parts[k+2])
+									g := parseNum(parts[k+3])
+									b := parseNum(parts[k+4])
+									diffRG := r - g
+									if diffRG < 0 {
+										diffRG = -diffRG
+									}
+									diffGB := g - b
+									if diffGB < 0 {
+										diffGB = -diffGB
+									}
+									if diffRG < 12 && diffGB < 12 && r < 180 {
+										hasGrayFg = true
+									} else {
+										hasAccentFg = true
+									}
+									k += 4
+								}
+							}
+						}
+					}
+				}
+				i = j + 1
+				continue
+			}
+			break
+		}
+		if raw[i] == ' ' {
+			i++
+			continue
+		}
+		// Reached the first visible rune (the prompt glyph).
+		break
+	}
+
+	styledAsUser = hasBg || (!hasDim && !hasItalic && (hasAccentFg || hasBold))
+	styledAsQuote = !styledAsUser && (hasDim || hasItalic || hasGrayFg)
+	return styledAsUser, styledAsQuote
+}
+
+func candidateMatchesLastUser(candText, normLastUser string) bool {
+	if normLastUser == "" {
+		return false
+	}
+	normCand := normalizeStreamCompare(candText)
+	if normCand == "" {
+		return false
+	}
+	return strings.HasPrefix(normLastUser, normCand) || strings.HasPrefix(normCand, normLastUser)
+}
+
+func findMatchingUserCandidate(candidates []agyUserCandidate, normLastUser string) int {
+	if normLastUser == "" {
+		return -1
+	}
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if candidateMatchesLastUser(candidates[i].text, normLastUser) {
+			return i
+		}
+	}
+	return -1
+}
+
+func prevNonEmptyLine(lines []agyScreenLine, idx int) (string, bool) {
+	for i := idx - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i].plain) != "" {
+			return lines[i].plain, true
+		}
+	}
+	return "", false
+}
+
+func extractAgyUserCandidates(lines []agyScreenLine, normLastUser string) []agyUserCandidate {
+	var rawCands []agyUserCandidate
 	inCodeFence := false
+	hasStyledUserPrompt := false
 
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		trimmed := strings.TrimSpace(line.plain)
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			inCodeFence = !inCodeFence
 			continue
@@ -435,7 +685,7 @@ func sliceAfterLastAgyUserTurn(lines []string, lastUserText string) []string {
 		if inCodeFence {
 			continue
 		}
-		m := agyStreamUserLineRe.FindStringSubmatch(line)
+		m := agyStreamUserLineRe.FindStringSubmatch(line.plain)
 		if m == nil {
 			continue
 		}
@@ -444,67 +694,232 @@ func sliceAfterLastAgyUserTurn(lines []string, lastUserText string) []string {
 		if body == "" {
 			continue
 		}
-		if glyph == ">" {
-			if agyStreamGHAlertRe.MatchString(line) || agyStreamCalloutQuoteRe.MatchString(line) {
+		styledAsUser, styledAsQuote := classifyAgyPromptLineANSI(line.raw)
+		if styledAsUser {
+			hasStyledUserPrompt = true
+		}
+		rawCands = append(rawCands, agyUserCandidate{
+			idx:           i,
+			glyph:         glyph,
+			text:          body,
+			styledAsUser:  styledAsUser,
+			styledAsQuote: styledAsQuote,
+		})
+	}
+
+	candidates := make([]agyUserCandidate, 0, len(rawCands))
+	for _, c := range rawCands {
+		matchesLast := candidateMatchesLastUser(c.text, normLastUser)
+		if c.glyph == ">" && !matchesLast {
+			plain := lines[c.idx].plain
+			if agyStreamGHAlertRe.MatchString(plain) ||
+				agyStreamCalloutQuoteRe.MatchString(plain) ||
+				strings.HasPrefix(c.text, ">") {
 				continue
 			}
-			// Consecutive `> ` lines are a multi-line Markdown blockquote, not a new user turn.
-			if i > 0 && strings.HasPrefix(strings.TrimSpace(lines[i-1]), ">") {
+			if c.styledAsQuote {
 				continue
+			}
+			// If the terminal renders user prompts with ANSI styling, an unstyled `> ` is a blockquote.
+			if hasStyledUserPrompt && !c.styledAsUser {
+				continue
+			}
+			// Consecutive `> ` lines belong to a multi-line Markdown blockquote, not a user turn.
+			if c.idx > 0 && strings.HasPrefix(strings.TrimSpace(lines[c.idx-1].plain), ">") {
+				continue
+			}
+			if !c.styledAsUser && c.idx+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[c.idx+1].plain), ">") {
+				continue
+			}
+			// Indented `  > ` under a list item or indented prose is a nested blockquote.
+			if strings.HasPrefix(plain, "  ") {
+				if prev, ok := prevNonEmptyLine(lines, c.idx); ok &&
+					(agyStreamListItemRe.MatchString(prev) || strings.HasPrefix(prev, "  ")) {
+					continue
+				}
+			}
+			// Plain `> ` introduced by a colon-terminated lead-in line ("引用如下：\n\n> ...") is a blockquote.
+			if !c.styledAsUser {
+				if prev, ok := prevNonEmptyLine(lines, c.idx); ok {
+					prevTrim := strings.TrimSpace(prev)
+					if strings.HasSuffix(prevTrim, ":") || strings.HasSuffix(prevTrim, "：") {
+						continue
+					}
+				}
 			}
 		}
-		candidates = append(candidates, userCandidate{idx: i, glyph: glyph, text: body})
+		candidates = append(candidates, c)
 	}
+	return candidates
+}
 
-	if len(candidates) == 0 {
-		return lines
+func isAgyUserSkipStopLine(plain string) bool {
+	return agyStreamThoughtRe.MatchString(plain) ||
+		agyStreamToolHeaderRe.MatchString(plain) ||
+		agyStreamTreeSubRe.MatchString(plain) ||
+		isAgySpinnerLine(plain) ||
+		agyStreamAssistantGlyphRe.MatchString(plain)
+}
+
+func consumeSequentialUserLine(remaining, line string) (rest string, ok bool) {
+	normLine := normalizeStreamCompare(line)
+	if normLine == "" {
+		return remaining, false
 	}
+	if strings.HasPrefix(remaining, normLine) {
+		return strings.TrimSpace(remaining[len(normLine):]), true
+	}
+	// Handle Ink TUI rendering Markdown bullets (`- item`, `* item`, `+ item`) as `• item` or `- item`.
+	for _, pfx := range []string{"• ", "- ", "+ "} {
+		if strings.HasPrefix(normLine, pfx) {
+			body := strings.TrimSpace(normLine[len(pfx):])
+			if body == "" {
+				continue
+			}
+			for _, remPfx := range []string{"- ", "+ ", "• ", ""} {
+				cand := remPfx + body
+				if strings.HasPrefix(remaining, cand) {
+					return strings.TrimSpace(remaining[len(cand):]), true
+				}
+			}
+		}
+	}
+	return remaining, false
+}
 
-	anchorIdx := -1
+func sliceAfterLastAgyUserTurn(lines []agyScreenLine, lastUserText string) ([]agyScreenLine, bool) {
 	normLastUser := normalizeStreamCompare(lastUserText)
+	candidates := extractAgyUserCandidates(lines, normLastUser)
+	if len(candidates) == 0 {
+		return lines, false
+	}
+
+	anchorCandIdx := -1
+	newerTurnDetected := false
+
 	if normLastUser != "" {
-		// Prefer the last candidate that matches the persisted user input prefix.
-		for i := len(candidates) - 1; i >= 0; i-- {
-			normCand := normalizeStreamCompare(candidates[i].text)
-			if normCand != "" && (strings.HasPrefix(normLastUser, normCand) || strings.HasPrefix(normCand, normLastUser)) {
-				anchorIdx = candidates[i].idx
+		matchedCandIdx := findMatchingUserCandidate(candidates, normLastUser)
+		if matchedCandIdx >= 0 {
+			if matchedCandIdx < len(candidates)-1 {
+				// Never jump backwards over a newer user prompt line to match a stale lastUserText.
+				anchorCandIdx = len(candidates) - 1
+				newerTurnDetected = true
+			} else {
+				anchorCandIdx = matchedCandIdx
+			}
+		} else {
+			// lastUserText scrolled off the viewport: NEVER fall back to a plain `> ` quote line
+			// inside assistant output. Only anchor if:
+			//  1. An unambiguous styled or non-'>' prompt exists on screen, OR
+			//  2. The sole candidate is a plain `> ` at the very top of the transcript region
+			//     with no preceding assistant lines (e.g. a fresh/unpersisted user turn).
+			for i := len(candidates) - 1; i >= 0; i-- {
+				if candidates[i].glyph != ">" || candidates[i].styledAsUser {
+					anchorCandIdx = i
+					newerTurnDetected = true
+					break
+				}
+			}
+			if anchorCandIdx < 0 && len(candidates) == 1 {
+				if _, hasPrev := prevNonEmptyLine(lines, candidates[0].idx); !hasPrev {
+					anchorCandIdx = 0
+					newerTurnDetected = true
+				}
+			}
+			if anchorCandIdx < 0 {
+				return lines, false
+			}
+		}
+	} else {
+		anchorCandIdx = len(candidates) - 1
+	}
+
+	anchor := candidates[anchorCandIdx]
+	pos := anchor.idx + 1
+
+	// When we matched the persisted user prompt, sequentially consume all remaining lines
+	// of a multi-line user input (allowing blank lines and Markdown headings/lists) until
+	// the full prompt is consumed or a thought/tool/spinner/non-matching line is reached.
+	if normLastUser != "" && !newerTurnDetected {
+		remaining := normLastUser
+		normFirst := normalizeStreamCompare(anchor.text)
+		if normFirst != "" && strings.HasPrefix(remaining, normFirst) {
+			remaining = strings.TrimSpace(remaining[len(normFirst):])
+		} else {
+			remaining = ""
+		}
+
+		for pos < len(lines) && remaining != "" {
+			l := lines[pos].plain
+			trimmed := strings.TrimSpace(l)
+			if trimmed == "" {
+				// Peek ahead across blank line(s) to see if more of the multi-line user prompt follows.
+				nextIdx := pos + 1
+				for nextIdx < len(lines) && strings.TrimSpace(lines[nextIdx].plain) == "" {
+					nextIdx++
+				}
+				if nextIdx >= len(lines) {
+					pos++
+					break
+				}
+				nextPlain := lines[nextIdx].plain
+				if isAgyUserSkipStopLine(nextPlain) {
+					pos++
+					break
+				}
+				if _, ok := consumeSequentialUserLine(remaining, strings.TrimSpace(nextPlain)); ok {
+					pos = nextIdx
+					continue
+				}
+				pos++
 				break
 			}
+			if isAgyUserSkipStopLine(l) {
+				break
+			}
+			// Pure delimiter lines (e.g. ``` or ***) normalize to "" because * and ` are stripped;
+			// skip them only if a following line still matches remaining user prompt text.
+			if normalizeStreamCompare(trimmed) == "" {
+				nextIdx := pos + 1
+				for nextIdx < len(lines) && strings.TrimSpace(lines[nextIdx].plain) == "" {
+					nextIdx++
+				}
+				if nextIdx < len(lines) && !isAgyUserSkipStopLine(lines[nextIdx].plain) {
+					if _, ok := consumeSequentialUserLine(remaining, strings.TrimSpace(lines[nextIdx].plain)); ok {
+						pos++
+						continue
+					}
+				}
+				break
+			}
+			nextRem, ok := consumeSequentialUserLine(remaining, trimmed)
+			if !ok {
+				break
+			}
+			remaining = nextRem
+			pos++
 		}
-	}
-	if anchorIdx < 0 {
-		// Pick the last user prompt line.
-		anchorIdx = candidates[len(candidates)-1].idx
+		if pos < len(lines) && strings.TrimSpace(lines[pos].plain) == "" {
+			pos++
+		}
+		return lines[pos:], false
 	}
 
-	// Skip the user prompt line and any immediately wrapped continuation lines of that prompt.
-	pos := anchorIdx + 1
-	userLineWidth := visibleCellWidth(lines[anchorIdx])
+	// Without matching lastUserText: only skip indented soft-wrapped continuation lines
+	// immediately following a long single-paragraph prompt line.
+	userLineWidth := visibleCellWidth(lines[anchor.idx].plain)
 	for pos < len(lines) {
-		l := lines[pos]
+		l := lines[pos].plain
 		trimmed := strings.TrimSpace(l)
 		if trimmed == "" {
 			pos++
 			break
 		}
-		if agyStreamThoughtRe.MatchString(l) ||
-			agyStreamToolHeaderRe.MatchString(l) ||
-			agyStreamTreeSubRe.MatchString(l) ||
-			isAgySpinnerLine(l) ||
-			agyStreamAssistantGlyphRe.MatchString(l) ||
+		if isAgyUserSkipStopLine(l) ||
 			agyStreamMarkdownStructRe.MatchString(trimmed) ||
 			agyStreamUserLineRe.MatchString(l) {
 			break
 		}
-		if normLastUser != "" {
-			normLine := normalizeStreamCompare(trimmed)
-			if normLine != "" && strings.Contains(normLastUser, normLine) {
-				pos++
-				continue
-			}
-			break
-		}
-		// Without lastUserText: only skip indented continuation lines when the prompt line was long.
 		if userLineWidth >= 50 && strings.HasPrefix(l, "  ") && !strings.HasPrefix(l, "    ") {
 			userLineWidth = visibleCellWidth(l)
 			pos++
@@ -512,15 +927,16 @@ func sliceAfterLastAgyUserTurn(lines []string, lastUserText string) []string {
 		}
 		break
 	}
-	return lines[pos:]
+	return lines[pos:], newerTurnDetected
 }
 
-func filterAgyRoundNoise(lines []string) []string {
+func filterAgyRoundNoise(lines []agyScreenLine) []string {
 	out := make([]string, 0, len(lines))
 	inCodeFence := false
 	inToolBlock := false
 
-	for _, line := range lines {
+	for _, sl := range lines {
+		line := sl.plain
 		trimmed := strings.TrimSpace(line)
 
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
@@ -636,21 +1052,44 @@ func unwrapAgySoftLines(lines []string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+func isTableOrBoxLine(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "|") || strings.Contains(trimmed, " | ") {
+		return true
+	}
+	if strings.ContainsAny(trimmed, "│┃║┌┐└┘├┤┬┴┼╭╮╰╯╔╗╚╝╠╣╦╩╬") {
+		return true
+	}
+	return agyStreamRuleRe.MatchString(trimmed)
+}
+
 func shouldJoinSoftWrappedLines(prev, next string) bool {
 	prevTrim := strings.TrimSpace(prev)
 	nextTrim := strings.TrimSpace(next)
 	if prevTrim == "" || nextTrim == "" {
 		return false
 	}
-	// Never join headings, blockquotes, tables, code fences, or horizontal rules.
+	// Never join 4-space or Tab indented code blocks onto preceding lines.
+	if strings.HasPrefix(next, "    ") || strings.HasPrefix(next, "\t") {
+		return false
+	}
+	// Never join headings, blockquotes, tables, box-drawing rows, code fences, or horizontal rules.
 	if agyStreamMarkdownStructRe.MatchString(nextTrim) {
 		return false
 	}
-	if strings.HasPrefix(prevTrim, "#") || strings.HasPrefix(prevTrim, "|") || strings.HasPrefix(prevTrim, ">") {
+	if strings.HasPrefix(prevTrim, "#") || strings.HasPrefix(prevTrim, ">") {
 		return false
 	}
-	// Wrapped continuation of a list item (e.g. "- long bullet text...\n  continuation").
-	if agyStreamListItemRe.MatchString(prev) && (strings.HasPrefix(next, "  ") || strings.HasPrefix(next, "\t")) {
+	if isTableOrBoxLine(prevTrim) || isTableOrBoxLine(nextTrim) {
+		return false
+	}
+	// Wrapped continuation of a list item: only 2-space indent (exclude 4-space / Tab code blocks).
+	if agyStreamListItemRe.MatchString(prev) &&
+		strings.HasPrefix(next, "  ") &&
+		!strings.HasPrefix(next, "   ") {
 		return true
 	}
 	// Join terminal soft-wrapped prose lines near typical column wrap width (>= 52 cells).
@@ -778,6 +1217,23 @@ func AgyLiveStreamContextFromTurns(turns []Turn) (lastUserText, lastAssistantTex
 	return lastUserText, lastAssistantText
 }
 
+const minAnchoredDedupRunes = 24
+
+func isNormalizedStreamCoveredByPersisted(normCand, normPers string) bool {
+	if normCand == "" || normPers == "" {
+		return false
+	}
+	if normCand == normPers {
+		return true
+	}
+	if utf8.RuneCountInString(normCand) >= minAnchoredDedupRunes {
+		if strings.HasPrefix(normPers, normCand) || strings.HasSuffix(normPers, normCand) {
+			return true
+		}
+	}
+	return false
+}
+
 // DeduplicateAgyLiveStreamText suppresses candidate preview text that is already
 // persisted in the latest assistant turn (or strips an already-persisted leading
 // prefix from multi-step rounds so only newly streaming text is returned).
@@ -790,7 +1246,7 @@ func DeduplicateAgyLiveStreamText(candidate, persisted string) string {
 	if normPers == "" {
 		return candidate
 	}
-	if normCand == normPers || strings.Contains(normPers, normCand) {
+	if isNormalizedStreamCoveredByPersisted(normCand, normPers) {
 		return ""
 	}
 	// Multi-step turn: if screen still shows earlier persisted assistant prose followed by

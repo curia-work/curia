@@ -542,6 +542,7 @@ function mergeSessionTurnsResponse(
   incoming: SessionTurnsResponse,
   isDelta: boolean,
   baseOffset?: number,
+  pendingReply?: PendingReplyEntry,
 ): SessionTurnsResponse {
   if (!prev) {
     return incoming;
@@ -661,6 +662,12 @@ function mergeSessionTurnsResponse(
   const nextTailAssistantId = getLastAssistantTurnId(nextTurns);
   const assistantTurnAdvanced = nextTailAssistantId !== prevTailAssistantId;
 
+  const skipLiveStreamCoverage = shouldSkipLiveStreamTurnCoverage(
+    nextTurns,
+    Boolean(pendingReply),
+    pendingReply?.baselineAssistantTurnId ?? null,
+  );
+
   let nextLiveStreamText: string | undefined;
   let nextLiveStreamUpdatedAt: string | undefined;
   if (incoming.live_stream_text !== undefined) {
@@ -668,7 +675,7 @@ function mergeSessionTurnsResponse(
     if (
       !trimmed ||
       !tuiAllowsLiveStream ||
-      isLiveStreamCoveredByTurns(trimmed, nextTurns)
+      (!skipLiveStreamCoverage && isLiveStreamCoveredByTurns(trimmed, nextTurns))
     ) {
       nextLiveStreamText = '';
       nextLiveStreamUpdatedAt = '';
@@ -683,7 +690,7 @@ function mergeSessionTurnsResponse(
       !prevText ||
       !tuiAllowsLiveStream ||
       assistantTurnAdvanced ||
-      isLiveStreamCoveredByTurns(prevText, nextTurns)
+      (!skipLiveStreamCoverage && isLiveStreamCoveredByTurns(prevText, nextTurns))
     ) {
       nextLiveStreamText = prev.live_stream_text ? '' : prev.live_stream_text;
       nextLiveStreamUpdatedAt = prev.live_stream_updated_at ? '' : prev.live_stream_updated_at;
@@ -963,7 +970,10 @@ export interface LiveStreamPreviewInput {
   turns?: Turn[];
   liveStreamText?: string | null;
   pendingReply?: boolean;
+  baselineAssistantTurnId?: string | null;
 }
+
+const MIN_ANCHORED_DEDUP_LENGTH = 24;
 
 function normalizeLiveStreamCompare(text: string): string {
   return String(text || '')
@@ -971,6 +981,59 @@ function normalizeLiveStreamCompare(text: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+}
+
+function getTailDialogueTurn(turns: Turn[] | undefined): Turn | undefined {
+  if (!turns || turns.length === 0) return undefined;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].role !== 'system') {
+      return turns[i];
+    }
+  }
+  return undefined;
+}
+
+function shouldSkipLiveStreamTurnCoverage(
+  turns: Turn[] | undefined,
+  pendingReply?: boolean,
+  baselineAssistantTurnId?: string | null,
+): boolean {
+  const tailTurn = getTailDialogueTurn(turns);
+  if (!tailTurn || tailTurn.role !== 'assistant') {
+    return false;
+  }
+  if (hasRunningToolCall(tailTurn)) {
+    return true;
+  }
+  if (
+    pendingReply &&
+    baselineAssistantTurnId != null &&
+    tailTurn.turn_id === baselineAssistantTurnId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function clearLiveStreamTextForServer(
+  turnsCache: Record<string, SessionTurnsResponse>,
+  serverId: string,
+): Record<string, SessionTurnsResponse> {
+  const prefix = `${serverId}::`;
+  let changed = false;
+  const next: Record<string, SessionTurnsResponse> = { ...turnsCache };
+  for (const [k, entry] of Object.entries(turnsCache)) {
+    if (!k.startsWith(prefix) || !entry) continue;
+    if (entry.live_stream_text || entry.live_stream_updated_at) {
+      next[k] = {
+        ...entry,
+        live_stream_text: '',
+        live_stream_updated_at: '',
+      };
+      changed = true;
+    }
+  }
+  return changed ? next : turnsCache;
 }
 
 export function isLiveStreamCoveredByTurns(
@@ -990,7 +1053,13 @@ export function isLiveStreamCoveredByTurns(
       .join('\n\n');
     const normPersisted = normalizeLiveStreamCompare(body);
     if (!normPersisted) return false;
-    return normPersisted === normCand || normPersisted.includes(normCand);
+    if (normPersisted === normCand) return true;
+    if ([...normCand].length >= MIN_ANCHORED_DEDUP_LENGTH) {
+      return (
+        normPersisted.startsWith(normCand) || normPersisted.endsWith(normCand)
+      );
+    }
+    return false;
   }
   return false;
 }
@@ -1005,7 +1074,14 @@ export function isLiveStreamCoveredByTurns(
  * (guaranteeing zero duplicate / ghost rendering on handoff).
  */
 export function resolveLiveStreamPreview(input: LiveStreamPreviewInput): string {
-  const { session, tuiState, turns, liveStreamText, pendingReply } = input;
+  const {
+    session,
+    tuiState,
+    turns,
+    liveStreamText,
+    pendingReply,
+    baselineAssistantTurnId,
+  } = input;
   const rawText = String(liveStreamText ?? '').trim();
   if (!rawText) return '';
 
@@ -1039,7 +1115,12 @@ export function resolveLiveStreamPreview(input: LiveStreamPreviewInput): string 
     return '';
   }
 
-  if (isLiveStreamCoveredByTurns(rawText, turns)) {
+  const skipCoverage = shouldSkipLiveStreamTurnCoverage(
+    turns,
+    pendingReply,
+    baselineAssistantTurnId,
+  );
+  if (!skipCoverage && isLiveStreamCoveredByTurns(rawText, turns)) {
     return '';
   }
 
@@ -2664,6 +2745,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           set((s) => {
             const cur = s.servers[targetProfile.id];
             if (!cur) return s;
+            const nextTurnsCache = connected
+              ? s.turnsCache
+              : clearLiveStreamTextForServer(s.turnsCache, targetProfile.id);
             return {
               servers: {
                 ...s.servers,
@@ -2672,6 +2756,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                   connectionStatus: connected ? 'connected' : 'disconnected',
                 },
               },
+              ...(nextTurnsCache !== s.turnsCache
+                ? { turnsCache: nextTurnsCache }
+                : {}),
             };
           });
         },
@@ -2936,6 +3023,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           set((s) => {
             const cur = s.servers[connectProfile.id];
             if (!cur) return s;
+            const nextTurnsCache = connected
+              ? s.turnsCache
+              : clearLiveStreamTextForServer(s.turnsCache, connectProfile.id);
             return {
               servers: {
                 ...s.servers,
@@ -2944,6 +3034,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                   connectionStatus: connected ? 'connected' : 'disconnected',
                 },
               },
+              ...(nextTurnsCache !== s.turnsCache
+                ? { turnsCache: nextTurnsCache }
+                : {}),
             };
           });
         },
@@ -4668,17 +4761,32 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await client.controlSession(activeSessionName, action, extra);
     if (action === 'interrupt' || action === 'shelve' || action === 'close') {
       const key = sessionCacheKey(selectedServerId, activeSessionName);
-      set((s) => ({
-        pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
-        ...(action === 'shelve' || action === 'close'
-          ? {
-              pendingOutgoingBySession: omitPendingOutgoingKey(
-                s.pendingOutgoingBySession,
-                key,
-              ),
-            }
-          : {}),
-      }));
+      set((s) => {
+        const existing = s.turnsCache[key];
+        const nextTurnsCache =
+          existing && (existing.live_stream_text || existing.live_stream_updated_at)
+            ? {
+                ...s.turnsCache,
+                [key]: {
+                  ...existing,
+                  live_stream_text: '',
+                  live_stream_updated_at: '',
+                },
+              }
+            : s.turnsCache;
+        return {
+          ...(nextTurnsCache !== s.turnsCache ? { turnsCache: nextTurnsCache } : {}),
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+          ...(action === 'shelve' || action === 'close'
+            ? {
+                pendingOutgoingBySession: omitPendingOutgoingKey(
+                  s.pendingOutgoingBySession,
+                  key,
+                ),
+              }
+            : {}),
+        };
+      });
     }
     get().showToast(t('toast.controlExecuted', { action }), 'info');
   },
@@ -5331,6 +5439,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           fresh,
           useDeltaMerge,
           baseOffset,
+          s.pendingReplyBySession[key],
         );
         const nextPendingReply = reconcilePendingReplyAfterTurnsFetch(
           s.pendingReplyBySession,
@@ -5738,13 +5847,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             ? incomingTui
             : existing.tui_state;
         const tuiStatus = String(resolvedTui?.status ?? '').trim().toLowerCase();
+        const pendingEntry = s.pendingReplyBySession[key];
+        const skipCoverage = shouldSkipLiveStreamTurnCoverage(
+          existing.turns,
+          Boolean(pendingEntry),
+          pendingEntry?.baselineAssistantTurnId ?? null,
+        );
         const allowPreview =
           Boolean(rawText.trim()) &&
           !resolvedTui?.prompt_dialog &&
           tuiStatus !== 'idle' &&
           tuiStatus !== 'interrupted' &&
           !NON_THINKING_TUI_STATUSES.has(tuiStatus) &&
-          !isLiveStreamCoveredByTurns(rawText, existing.turns);
+          (skipCoverage || !isLiveStreamCoveredByTurns(rawText, existing.turns));
         const nextText = allowPreview ? rawText : '';
         const nextUpdatedAt = allowPreview ? rawUpdatedAt : '';
         if (
@@ -5884,10 +5999,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           idx >= 0
             ? baseTurns.map((t, i) => (i === idx ? turn : t))
             : [...baseTurns, turn];
+        const pendingAfter = nextPendingReplyBySession[key];
+        const skipCoverage = shouldSkipLiveStreamTurnCoverage(
+          nextTurns,
+          Boolean(pendingAfter),
+          pendingAfter?.baselineAssistantTurnId ?? null,
+        );
         const shouldClearStream =
           Boolean(existing.live_stream_text) &&
           ((turn.role === 'assistant' && !hasRunningToolCall(turn)) ||
-            isLiveStreamCoveredByTurns(existing.live_stream_text ?? '', nextTurns));
+            (!skipCoverage &&
+              isLiveStreamCoveredByTurns(existing.live_stream_text ?? '', nextTurns)));
         const nextEntry: SessionTurnsResponse = shouldClearStream
           ? {
               ...existing,

@@ -165,9 +165,16 @@ type Daemon struct {
 	transcriptStats       map[string]transcriptFileSig
 	viewedSessions        map[string]time.Time
 
-	liveStreamMu      sync.Mutex
-	liveStreams       map[string]*liveStreamEntry
-	liveStreamsClosed bool
+	liveStreamMu          sync.Mutex
+	liveStreams           map[string]*liveStreamEntry
+	liveStreamsClosed     bool
+	liveStreamGlobalSem   chan struct{}
+	liveStreamHostSem     map[string]chan struct{}
+	liveStreamHostBackoff map[string]*liveStreamBackoffState
+	liveStreamRemoteCmdFn func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error)
+
+	remoteHostKeyMu    sync.Mutex
+	remoteHostKeyCache map[string]remoteHostKeyCacheEntry
 
 	stateBroadcastMu      sync.Mutex
 	stateBroadcastTimer   *time.Timer
@@ -349,19 +356,22 @@ func (d *Daemon) captureSessionScreen(session string) string {
 			return out
 		}
 	}
-	if session != "" && session != "secretary" && d.RemoteMux != nil && d.Registry != nil {
+	if session != "" && session != "secretary" && (d.RemoteMux != nil || d.liveStreamRemoteCmdFn != nil) && d.Registry != nil {
 		if w, err := d.Registry.Lookup(session, true); err == nil && w != nil && strings.TrimSpace(w.String("host")) != "" {
 			if win := strings.TrimSpace(w.String("window")); win != "" {
-				cfg := config.Load(d.Home)
-				if mux := d.lookupHostMuxForWorker(w, cfg); mux != nil && mux.Connected() {
-					ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-					resp, herr := mux.SendHostCommand(ctx, "tmux.capture_pane", map[string]any{"target": win, "lines": 60})
-					cancel()
-					if herr == nil && resp != nil && resp.OK && resp.Payload != nil {
-						if out, ok := resp.Payload["output"].(string); ok {
-							return out
-						}
+				mux, hostKey := d.lookupHostMuxForWorkerCached(w)
+				if (mux != nil && mux.Connected()) || d.liveStreamRemoteCmdFn != nil {
+					if d.isRemoteHostInLiveStreamBackoff(hostKey) {
+						return ""
 					}
+					ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+					out, cerr := d.captureRemotePaneWithLimit(ctx, mux, hostKey, w, 60)
+					cancel()
+					if cerr == nil {
+						d.recordRemoteLiveStreamSuccess(hostKey)
+						return out
+					}
+					d.recordRemoteLiveStreamFailure(hostKey, 0)
 				}
 			}
 		}
@@ -2382,7 +2392,7 @@ func (d *Daemon) handleSecretaryStateChange(paths []string) {
 		return
 	}
 
-	d.stopLiveStream("secretary", true, "secretary.idle")
+	d.stopLiveStream("secretary", false, "secretary.idle")
 
 	d.transcriptWatchMu.Lock()
 	secPath := d.sessionTranscriptPath["secretary"]

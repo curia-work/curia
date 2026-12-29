@@ -1574,14 +1574,22 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     (s) => s.replyTargetBySession[sessionKey]?.turnId ?? null,
   );
   // Scalar boolean/string selectors: avoids re-rendering StreamView on unrelated tui_state/server ticks
-  const { showThinking, liveStreamPreview, hasActiveQuestionDialog, sessionStatus } = useWorkbenchStore(
+  const {
+    showThinking,
+    liveStreamPreview,
+    hasActiveQuestionDialog,
+    sessionStatus,
+    connectionStatus,
+  } = useWorkbenchStore(
     useShallow((s) => {
-      const sessionMeta = s.servers[serverId]?.state?.sessions.find(
+      const serverEntry = s.servers[serverId];
+      const sessionMeta = serverEntry?.state?.sessions.find(
         (sess) => sess.name === sessionName,
       );
       const turnsResp = s.turnsCache[sessionKey];
       const tuiState = turnsResp?.tui_state;
-      const hasPendingReply = Boolean(s.pendingReplyBySession[sessionKey]);
+      const pendingReplyEntry = s.pendingReplyBySession[sessionKey];
+      const hasPendingReply = Boolean(pendingReplyEntry);
       const activeDialog = sessionMeta
         ? getSessionPromptDialog(sessionMeta, turnsResp)
         : (tuiState?.prompt_dialog ?? null);
@@ -1598,14 +1606,17 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
           turns,
           liveStreamText: turnsResp?.live_stream_text,
           pendingReply: hasPendingReply,
+          baselineAssistantTurnId: pendingReplyEntry?.baselineAssistantTurnId ?? null,
         }),
         hasActiveQuestionDialog: activeDialog?.kind === 'question',
         sessionStatus: sessionMeta
           ? resolveEffectiveSessionStatus(sessionMeta, turnsResp)
           : undefined,
+        connectionStatus: serverEntry?.connectionStatus ?? 'disconnected',
       };
     }),
   );
+  const hasLiveStreamPreview = Boolean(liveStreamPreview);
   const pendingOutgoing = useWorkbenchStore(
     (s) => s.pendingOutgoingBySession[sessionKey] ?? EMPTY_PENDING_OUTGOING,
   );
@@ -1613,16 +1624,30 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   // Active-only lightweight settle poll: while the thinking bubble or live preview is displayed,
   // refresh active session turns & tui_state every ~1.8s so a brief TUI redraw lag
   // after transcript write cannot leave the bubble stuck. Cleared immediately when
-  // inactive (0 polling and 0 CPU when idle).
+  // inactive or disconnected (0 polling and 0 CPU when idle/offline).
   useEffect(() => {
-    if ((!showThinking && !liveStreamPreview) || !serverId || !sessionName) return;
+    if (
+      connectionStatus !== 'connected' ||
+      (!showThinking && !hasLiveStreamPreview) ||
+      !serverId ||
+      !sessionName
+    ) {
+      return;
+    }
     const timer = setInterval(() => {
       void syncActiveSessionTurns(serverId, sessionName);
     }, THINKING_SETTLE_POLL_INTERVAL_MS);
     return () => {
       clearInterval(timer);
     };
-  }, [showThinking, liveStreamPreview, serverId, sessionName, syncActiveSessionTurns]);
+  }, [
+    connectionStatus,
+    showThinking,
+    hasLiveStreamPreview,
+    serverId,
+    sessionName,
+    syncActiveSessionTurns,
+  ]);
 
   const draftKey = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[draftKey]);
@@ -2012,6 +2037,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   useEffect(() => {
     const turnsChanged = prevTurnsRef.current !== turns;
     const thinkingAppeared = !prevShowThinkingRef.current && showThinking;
+    const liveStreamAppeared = !prevLiveStreamRef.current && Boolean(liveStreamPreview);
     const liveStreamChanged = prevLiveStreamRef.current !== liveStreamPreview;
     const prevPendingSet = new Set(prevPendingIdsRef.current);
     const hasNewPendingOutgoing = pendingOutgoing.some(
@@ -2056,7 +2082,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
 
     if (isNearBottomRef.current) {
       if (
-        (thinkingAppeared || (liveStreamChanged && Boolean(liveStreamPreview))) &&
+        (thinkingAppeared || liveStreamAppeared) &&
         !turnsChanged &&
         typeof el.scrollTo === 'function' &&
         !prefersReducedMotion()
