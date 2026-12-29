@@ -204,11 +204,13 @@ Host syd-host
 		t.Fatalf("remote.sync failed: res=%#v err=%v", syncRes, err)
 	}
 
-	// Wait for auto-restore to create `scholarpedia@syd` and persist local_window.
+	// Wait for auto-restore to create `scholarpedia@syd` AND persist local_window in registry.json.
 	wantTab := worker.RemoteViewTabName("scholarpedia", "syd", "syd-host")
 	var restoredWin string
+	var saved registry.Worker
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		restoredWin = ""
 		out := runIsolatedTmuxCmd(t, tmuxTmp, localSock, "list-windows", "-t", "="+localSess, "-F", "#{window_id}|#{window_name}")
 		for _, line := range strings.Split(out, "\n") {
 			if parts := strings.SplitN(strings.TrimSpace(line), "|", 2); len(parts) == 2 && parts[1] == wantTab {
@@ -217,7 +219,10 @@ Host syd-host
 			}
 		}
 		if restoredWin != "" {
-			break
+			saved, _ = d.Registry.Lookup("scholarpedia", false)
+			if saved != nil && saved.String("local_window") == restoredWin {
+				break
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -227,7 +232,6 @@ Host syd-host
 	}
 
 	// Verify registry local_window updated, dead & shelved workers did NOT get tabs.
-	saved, _ := d.Registry.Lookup("scholarpedia", false)
 	if saved == nil || saved.String("local_window") != restoredWin {
 		t.Fatalf("expected persisted local_window=%q, got %#v", restoredWin, saved)
 	}
