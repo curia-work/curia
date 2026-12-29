@@ -49,7 +49,7 @@ const (
 	AgyOvernightCtxWarnDefault = 100_000
 
 	BriefingShelvedLimit   = 5
-	BriefingNotesMax       = 1200
+	BriefingNotesMax       = config.DefaultBriefingNotesMax
 	BriefingHistoryLimit   = 8
 	BriefingHistoryLineMax = 140
 
@@ -65,7 +65,7 @@ var (
 	terminalTypes  = map[string]bool{"DONE": true, "FAILED": true, "BLOCKED": true, "NEED_DECISION": true}
 	turnEndedTypes = map[string]bool{"DONE": true, "FAILED": true, "BLOCKED": true, "NEED_DECISION": true, "WAITING": true}
 	knownReportTyp = map[string]bool{"PROGRESS": true, "WAITING": true, "DONE": true, "FAILED": true, "BLOCKED": true, "NEED_DECISION": true}
-	reportFieldRe  = regexp.MustCompile(`(?i)^\s*(TYPE|DID|RESULT|NEXT|ASK|ISSUE|NOTIFY|TODO)\s*[:：]\s*(.*)$`)
+	reportFieldRe  = regexp.MustCompile(`(?i)^\s*(TYPE|DID|RESULT|DECISIONS|NEXT|ASK|ISSUE|NOTIFY|TODO)\s*[:：]\s*(.*)$`)
 	noneNotifyRe   = regexp.MustCompile(`(?i)^(none|n/a|na|无|没有|暂无|-|—)$`)
 )
 

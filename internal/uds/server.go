@@ -441,6 +441,7 @@ func (s *Server) dispatchUnary(req Request) Response {
 			Shelved:      paramBool(p, "shelved"),
 			ShelvedLimit: shLim,
 			ActiveOnly:   paramBool(p, "active_only"),
+			Compact:      paramBool(p, "compact"),
 			Format:       paramStr(p, "format"),
 		})
 		if errMsg != "" {

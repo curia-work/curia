@@ -26,16 +26,19 @@ import (
 )
 
 const (
-	ReportInlineMax      = 4000
+	ReportInlineMax      = config.DefaultReportSlimMaxChars
+	ReportInlineMaxLines = config.DefaultReportSlimMaxLines
 	StatusShelvedRecent  = 3
 	StatusRemindersLimit = 3
 )
 
 var (
-	reportKeyRe = regexp.MustCompile(`^([A-Z_]+):\s?(.*)$`)
-	typeWordRe  = regexp.MustCompile(`^[A-Za-z_]+`)
-	noNewDoneRe = regexp.MustCompile(`(?i)无新增(?:变更|改动)|无新(?:增)?(?:改动|变更)|无变更|没有(?:新的?)?(?:改动|变更)|no (?:new|further) changes?|nothing new|no changes? (?:made|since)`)
-	modelCmdRe  = regexp.MustCompile(`^/model\b`)
+	reportKeyRe  = regexp.MustCompile(`(?i)^\s*(TYPE|DID|RESULT|DECISIONS|NEXT|ASK|ISSUE|NOTIFY|TODO)\s*[:：]\s?(.*)$`)
+	typeWordRe   = regexp.MustCompile(`^[A-Za-z_]+`)
+	noNewDoneRe  = regexp.MustCompile(`(?i)无新增(?:变更|改动)|无新(?:增)?(?:改动|变更)|无变更|没有(?:新的?)?(?:改动|变更)|no (?:new|further) changes?|nothing new|no changes? (?:made|since)`)
+	modelCmdRe   = regexp.MustCompile(`^/model\b`)
+	noneFieldRe  = regexp.MustCompile(`(?i)^(none|n/a|na|无|没有|暂无|-|—)$`)
+	safeFileRe   = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
 	terminalTypes  = map[string]bool{"DONE": true, "FAILED": true, "BLOCKED": true, "NEED_DECISION": true}
 	turnEndedTypes = map[string]bool{"DONE": true, "FAILED": true, "BLOCKED": true, "NEED_DECISION": true, "WAITING": true}
@@ -353,6 +356,7 @@ type StatusQueryOptions struct {
 	Shelved      bool
 	ShelvedLimit *int
 	ActiveOnly   bool
+	Compact      bool
 	Format       string
 }
 
@@ -398,9 +402,17 @@ func (s *Service) Status(opts StatusQueryOptions) (map[string]any, string, int) 
 	if len(activeNames) == 0 {
 		out.WriteString(cfg.Tr("没有 worker。\n", "No workers.\n"))
 	} else {
-		hdr := []string{"", "worker", "model", "status", "ago", "tokens", "$ today", "latest", "you?"}
-		if zh {
-			hdr = []string{"", "worker", "模型", "状态", "距今", "token", "$今天", "最近", "等你？"}
+		var hdr []string
+		if opts.Compact {
+			hdr = []string{"", "worker", "model", "status", "ago", "latest", "you?"}
+			if zh {
+				hdr = []string{"", "worker", "模型", "状态", "距今", "最近", "等你？"}
+			}
+		} else {
+			hdr = []string{"", "worker", "model", "status", "ago", "tokens", "$ today", "latest", "you?"}
+			if zh {
+				hdr = []string{"", "worker", "模型", "状态", "距今", "token", "$今天", "最近", "等你？"}
+			}
 		}
 		rows := [][]string{hdr}
 		for _, name := range activeNames {
@@ -414,11 +426,11 @@ func (s *Service) Status(opts StatusQueryOptions) (map[string]any, string, int) 
 					summary = pa
 				}
 			}
-			summary = strings.ReplaceAll(summary, "\n", " ")
+			summary = strings.Join(strings.Fields(summary), " ")
 			if db := w.String("delegated_by"); db != "" {
 				summary = cfg.Tr(fmt.Sprintf("[为 %s] ", db), fmt.Sprintf("[for %s] ", db)) + summary
 			}
-			model := strings.TrimPrefix(w.String("model"), "claude-")
+			model := util.TruncateEllipsis(strings.TrimPrefix(w.String("model"), "claude-"), 24)
 			hostTag := ""
 			if h := w.String("host"); h != "" {
 				ha := w.String("host_alias")
@@ -435,7 +447,11 @@ func (s *Service) Status(opts StatusQueryOptions) (map[string]any, string, int) 
 			if needsUserTypes[statusStr] {
 				you = cfg.Tr("← 是", "← yes")
 			}
-			rows = append(rows, []string{mark, name + hostTag, model, dispStatus, age, "-", "-", truncateRunes(summary, 48), you})
+			if opts.Compact {
+				rows = append(rows, []string{mark, name + hostTag, model, dispStatus, age, util.TruncateEllipsis(summary, 48), you})
+			} else {
+				rows = append(rows, []string{mark, name + hostTag, model, dispStatus, age, "-", "-", truncateRunes(summary, 48), you})
+			}
 			activeSnap = append(activeSnap, map[string]any{
 				"name":   name,
 				"status": statusStr,
@@ -540,7 +556,8 @@ func (s *Service) Status(opts StatusQueryOptions) (map[string]any, string, int) 
 		}
 		out.WriteString(cfg.Tr("\n定时任务：\n", "\nReminders:\n"))
 		for _, rem := range reminders[:limit] {
-			out.WriteString(fmt.Sprintf("  %s  %s → %s  %s\n", rem["id"], rem["due"], rem["target"], rem["text"]))
+			remText := util.TruncateEllipsis(strings.Join(strings.Fields(asStrAny(rem["text"])), " "), 90)
+			out.WriteString(fmt.Sprintf("  %s  %s → %s  %s\n", rem["id"], rem["due"], rem["target"], remText))
 		}
 	}
 
@@ -556,7 +573,8 @@ func (s *Service) Status(opts StatusQueryOptions) (map[string]any, string, int) 
 			if it.Worker != nil && *it.Worker != "" {
 				tag = fmt.Sprintf("[%s] ", *it.Worker)
 			}
-			out.WriteString(fmt.Sprintf("  %s %s%s\n", numStr, tag, it.Text))
+			noticeText := util.TruncateEllipsis(strings.Join(strings.Fields(it.Text), " "), 100)
+			out.WriteString(fmt.Sprintf("  %s %s%s\n", numStr, tag, noticeText))
 		}
 	}
 
@@ -640,7 +658,7 @@ func ParseReport(text string) map[string]string {
 	curKey := ""
 	for _, line := range queue.SplitLines(text) {
 		if m := reportKeyRe.FindStringSubmatch(line); len(m) == 3 {
-			curKey = m[1]
+			curKey = strings.ToUpper(m[1])
 			fields[curKey] = m[2]
 		} else if curKey != "" {
 			fields[curKey] += "\n" + line
@@ -732,54 +750,145 @@ func (s *Service) noNewDone(name, text, typ string) bool {
 	return false
 }
 
+func sanitizeReportFilename(name string) string {
+	s := strings.Trim(safeFileRe.ReplaceAllString(strings.TrimSpace(name), "-"), ".-")
+	if s == "" {
+		return "worker"
+	}
+	if len(s) > 48 {
+		s = s[:48]
+	}
+	return s
+}
+
+func compactHeadTailLines(raw string, maxLines, maxLineRunes int, zh bool) string {
+	var clean []string
+	for _, l := range queue.SplitLines(util.StripANSI(raw)) {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if maxLineRunes > 0 {
+			t = util.TruncateEllipsis(t, maxLineRunes)
+		}
+		clean = append(clean, t)
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	if maxLines <= 0 || len(clean) <= maxLines {
+		return strings.Join(clean, "\n")
+	}
+	if maxLines <= 2 {
+		return strings.Join(clean[:maxLines], "\n")
+	}
+	headCount := (maxLines + 1) / 2
+	tailCount := maxLines - headCount - 1
+	if tailCount < 1 {
+		tailCount = 1
+		headCount = maxLines - 2
+	}
+	omitted := len(clean) - headCount - tailCount
+	var marker string
+	if zh {
+		marker = fmt.Sprintf("…（省略 %d 行）", omitted)
+	} else {
+		marker = fmt.Sprintf("... (%d lines omitted)", omitted)
+	}
+	out := make([]string, 0, maxLines)
+	out = append(out, clean[:headCount]...)
+	out = append(out, marker)
+	out = append(out, clean[len(clean)-tailCount:]...)
+	return strings.Join(out, "\n")
+}
+
+func formatCardField(key, val string) string {
+	if strings.Contains(val, "\n") {
+		return key + ":\n" + val
+	}
+	return key + ": " + val
+}
+
 func (s *Service) reportDigest(name, text, typ string, r map[string]string, zh bool) (string, string) {
-	if len([]rune(text)) <= ReportInlineMax {
+	cfg := s.cfg()
+	maxChars := cfg.EffectiveReportSlimMaxChars()
+	maxLines := cfg.EffectiveReportSlimMaxLines()
+
+	runeCount := len([]rune(text))
+	lineCount := len(queue.SplitLines(text))
+	exceedsChars := maxChars > 0 && runeCount > maxChars
+	exceedsLines := maxLines > 0 && lineCount > maxLines
+	if !exceedsChars && !exceedsLines {
 		return text, ""
 	}
-	dir := filepath.Join(s.Home, "reports")
-	_ = os.MkdirAll(dir, 0o755)
-	p := filepath.Join(dir, fmt.Sprintf("%s-report-%d.md", name, time.Now().UnixNano()))
-	_ = os.WriteFile(p, []byte(text+"\n"), 0o644)
 
+	dir := filepath.Join(s.Home, "reports")
+	now := time.Now()
+	p := filepath.Join(dir, fmt.Sprintf("%s-report-%s-%06d.md", sanitizeReportFilename(name), now.Format("20060102-150405"), now.UnixNano()%1e6))
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if err := util.AtomicWriteFile(p, []byte(text+"\n"), 0o644, 0o755); err != nil {
+		// Fail-open to inline text if disk write fails so no information is ever lost.
+		return text, ""
+	}
+
+	didRaw := strings.Join(strings.Fields(r["DID"]), " ")
+	if didRaw == "" {
+		for _, l := range queue.SplitLines(text) {
+			if t := strings.TrimSpace(l); t != "" {
+				didRaw = t
+				break
+			}
+		}
+	}
 	lines := []string{
 		"TYPE: " + typ,
-		"DID: " + truncateRunes(strings.ReplaceAll(strings.TrimSpace(r["DID"]), "\n", " "), 240),
+		"DID: " + util.TruncateEllipsis(didRaw, 220),
 	}
+
+	// RESULT: preserve head + tail key points (<= 6 lines).
+	// Special protection: if NEED_DECISION omitted ASK and placed options in RESULT, keep RESULT intact.
 	if res := strings.TrimSpace(r["RESULT"]); res != "" {
-		ls := queue.SplitLines(res)
-		if len(ls) > 3 {
-			ls = ls[:3]
+		if typ == "NEED_DECISION" && strings.TrimSpace(r["ASK"]) == "" {
+			lines = append(lines, formatCardField("RESULT", res))
+		} else if compact := compactHeadTailLines(res, 6, 220, zh); compact != "" {
+			lines = append(lines, formatCardField("RESULT", compact))
 		}
-		lines = append(lines, "RESULT: "+truncateRunes(strings.Join(ls, "\n"), 800))
 	}
+
+	// DECISIONS: include when present and non-trivial.
+	if dec := strings.TrimSpace(r["DECISIONS"]); dec != "" && !noneFieldRe.MatchString(dec) {
+		if compact := compactHeadTailLines(dec, 4, 200, zh); compact != "" {
+			lines = append(lines, formatCardField("DECISIONS", compact))
+		}
+	}
+
+	// Special protection: NEED_DECISION ASK question & options block must NEVER be truncated.
 	if typ == "NEED_DECISION" && strings.TrimSpace(r["ASK"]) != "" {
-		lines = append(lines, "ASK: "+strings.TrimSpace(r["ASK"]))
+		lines = append(lines, formatCardField("ASK", strings.TrimSpace(r["ASK"])))
 	}
+
 	if (typ == "BLOCKED" || typ == "FAILED") && strings.TrimSpace(r["ISSUE"]) != "" {
-		ls := queue.SplitLines(strings.TrimSpace(r["ISSUE"]))
-		if len(ls) > 8 {
-			ls = ls[:8]
+		if compact := compactHeadTailLines(r["ISSUE"], 5, 220, zh); compact != "" {
+			lines = append(lines, formatCardField("ISSUE", compact))
 		}
-		lines = append(lines, "ISSUE: "+truncateRunes(strings.Join(ls, "\n"), 1000))
 	}
-	if n := strings.TrimSpace(r["NOTIFY"]); n != "" {
-		ls := queue.SplitLines(n)
-		if len(ls) > 4 {
-			ls = ls[:4]
+	if n := reportNotifyText(r); n != "" {
+		if compact := compactHeadTailLines(n, 3, 200, zh); compact != "" {
+			lines = append(lines, formatCardField("NOTIFY", compact))
 		}
-		lines = append(lines, "NOTIFY: "+truncateRunes(strings.Join(ls, "\n"), 500))
 	}
-	if td := strings.TrimSpace(r["TODO"]); td != "" {
-		ls := queue.SplitLines(td)
-		if len(ls) > 8 {
-			ls = ls[:8]
+	if td := strings.TrimSpace(r["TODO"]); td != "" && !noneFieldRe.MatchString(td) {
+		if compact := compactHeadTailLines(td, 4, 200, zh); compact != "" {
+			lines = append(lines, formatCardField("TODO", compact))
 		}
-		lines = append(lines, "TODO: "+truncateRunes(strings.Join(ls, "\n"), 1000))
 	}
+
 	if zh {
-		lines = append(lines, fmt.Sprintf("（全文 %d 字在 %s；要看细节再读，别整段转给用户）", len([]rune(text)), p))
+		lines = append(lines, fmt.Sprintf("完整原文: %s（%d 字, %d 行；按需 read_file）", p, runeCount, lineCount))
 	} else {
-		lines = append(lines, fmt.Sprintf("(full report, %d chars, at %s; read it only if you need detail, don't pass it on whole)", len([]rune(text)), p))
+		lines = append(lines, fmt.Sprintf("Full report: %s (%d chars, %d lines; read_file if details needed)", p, runeCount, lineCount))
 	}
 	return strings.Join(lines, "\n"), p
 }
@@ -1416,18 +1525,20 @@ func formatTable(rows [][]string) string {
 	}
 	var b strings.Builder
 	for _, row := range rows {
+		var line strings.Builder
 		for c := 0; c < cols; c++ {
 			val := ""
 			if c < len(row) {
 				val = row[c]
 			}
 			if c == cols-1 {
-				b.WriteString(val)
+				line.WriteString(val)
 			} else {
-				b.WriteString(padDisplay(val, widths[c]))
-				b.WriteString("  ")
+				line.WriteString(padDisplay(val, widths[c]))
+				line.WriteString("  ")
 			}
 		}
+		b.WriteString(strings.TrimRight(line.String(), " "))
 		b.WriteByte('\n')
 	}
 	return b.String()

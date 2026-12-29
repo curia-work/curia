@@ -13,7 +13,7 @@ import (
 var Version = "1.0.0-go"
 
 const helpText = `usage: curia [-h] [-V]
-             {init,setup,install,doctor,config,sync,start,daemon,ui,run,spawn,host,host-check,remote-agent,remote-mux,view,attach,status,statusline,health,uds-serve,budget,cost,log,interrupt,close,leftovers,peek,sessions,adopt,shelve,wake,redir,rename,remind,watchdog,watch,silent,show,stale,dnd,discuss,notice,queue,dashboard,sidebar,review,distill,report,send,model,delegate,wait,lifecycle,archive,history,memory,insights,sim,lesson,resurrect-hook,hook,plugin}
+             {init,setup,install,doctor,config,sync,start,daemon,ui,run,spawn,host,host-check,remote-agent,remote-mux,view,attach,status,statusline,health,uds-serve,budget,cost,log,interrupt,close,leftovers,peek,sessions,adopt,shelve,wake,redir,rename,remind,watchdog,watch,silent,slim,show,stale,dnd,discuss,notice,queue,dashboard,sidebar,review,distill,report,send,model,delegate,wait,lifecycle,archive,history,memory,insights,sim,lesson,resurrect-hook,hook,plugin}
              ...
 
 curia — Attention is all you need. (Go single static binary)
@@ -30,6 +30,7 @@ Native Go commands (zero Python runtime):
   curia dashboard {on|off|layout|show|focus} [notices|queue|status|reminders]  secretary tmux dashboard panes
   curia sidebar {on|off|layout|show} [WORKER]   worker tmux sidebar pane
   curia silent                      end the current agy secretary turn silently with zero text output
+  curia slim [--max-bytes N] [--head N] [--tail N] [--label NAME] [-- CMD ...]  slim noisy command output with full-log offload
   curia remind [WHEN TARGET TEXT...] [--every P|--cron E|--list|--cancel ID|--move ID WHEN]
   curia watchdog [--repair|--once|--json]  check/repair background checker & run watchdog tick
   curia lifecycle {shelve-all|wake-all|reminders} [RUN_PID]  secretary lifecycle jobs
@@ -135,6 +136,8 @@ func Run(argv []string) int {
 		return runRun(rest)
 	case "silent":
 		return runSilent(rest)
+	case "slim":
+		return runSlim(rest)
 	case "dashboard":
 		return runDashboard(rest)
 	case "sidebar":

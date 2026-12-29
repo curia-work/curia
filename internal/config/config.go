@@ -7,27 +7,37 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+)
+
+const (
+	DefaultReportSlimMaxChars = 900
+	DefaultReportSlimMaxLines = 14
+	DefaultBriefingNotesMax   = 800
 )
 
 // Config holds the Curia configuration loaded from $CURIA_HOME/config.json.
 type Config struct {
-	Home              string         `json:"-"`
-	Raw               map[string]any `json:"-"`
-	Language          string         `json:"language"`
-	Host              string         `json:"host"`
-	DaemonHost        string         `json:"daemon_host"`
-	DaemonPort        int            `json:"daemon_port"`
-	SecretaryName     string         `json:"secretary_name"`
-	SecretaryAgent    string         `json:"secretary_agent"`
-	TmuxSession       string         `json:"tmux_session"`
-	TmuxSocket        string         `json:"tmux_socket"`
-	QueueMaxNumber    *int           `json:"queue_max_number"`
-	AgyWorkerEvents   *bool          `json:"agy_worker_events"`
-	UmbClaudeUDS      bool           `json:"umb_claude_uds"`
-	UmbBlobOffload    *int           `json:"umb_blob_offload_bytes"`
-	WatchCoalesceMs   int            `json:"watch_coalesce_ms"`
-	AgyCtxWarnTokens  *int           `json:"agy_ctx_warn_tokens"`
+	Home               string         `json:"-"`
+	Raw                map[string]any `json:"-"`
+	Language           string         `json:"language"`
+	Host               string         `json:"host"`
+	DaemonHost         string         `json:"daemon_host"`
+	DaemonPort         int            `json:"daemon_port"`
+	SecretaryName      string         `json:"secretary_name"`
+	SecretaryAgent     string         `json:"secretary_agent"`
+	TmuxSession        string         `json:"tmux_session"`
+	TmuxSocket         string         `json:"tmux_socket"`
+	QueueMaxNumber     *int           `json:"queue_max_number"`
+	AgyWorkerEvents    *bool          `json:"agy_worker_events"`
+	UmbClaudeUDS       bool           `json:"umb_claude_uds"`
+	UmbBlobOffload     *int           `json:"umb_blob_offload_bytes"`
+	WatchCoalesceMs    int            `json:"watch_coalesce_ms"`
+	AgyCtxWarnTokens   *int           `json:"agy_ctx_warn_tokens"`
+	ReportSlimMaxChars *int           `json:"report_slim_max_chars"`
+	ReportSlimMaxLines *int           `json:"report_slim_max_lines"`
+	BriefingNotesMax   *int           `json:"briefing_notes_max"`
 }
 
 // DefaultHome returns $CURIA_HOME if set, else ~/.curia.
@@ -142,6 +152,64 @@ func (c *Config) AgyWorkerEventsEnabled() bool {
 		return true
 	}
 	return *c.AgyWorkerEvents
+}
+
+func envIntOverride(keys ...string) (int, bool) {
+	for _, k := range keys {
+		if raw, ok := os.LookupEnv(k); ok {
+			if v, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
+				return v, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// EffectiveReportSlimMaxChars returns the rune threshold above which worker reports are
+// offloaded to disk and delivered as a compact structured card (<=0 disables char threshold).
+func (c *Config) EffectiveReportSlimMaxChars() int {
+	if v, ok := envIntOverride("CURIA_REPORT_SLIM_MAX_CHARS", "CURIA_REPORT_SLIM_CHARS"); ok {
+		if v <= 0 {
+			return 0
+		}
+		return v
+	}
+	if c != nil && c.ReportSlimMaxChars != nil {
+		if *c.ReportSlimMaxChars <= 0 {
+			return 0
+		}
+		return *c.ReportSlimMaxChars
+	}
+	return DefaultReportSlimMaxChars
+}
+
+// EffectiveReportSlimMaxLines returns the line threshold above which worker reports are
+// offloaded to disk and delivered as a compact structured card (<=0 disables line threshold).
+func (c *Config) EffectiveReportSlimMaxLines() int {
+	if v, ok := envIntOverride("CURIA_REPORT_SLIM_MAX_LINES", "CURIA_REPORT_SLIM_LINES"); ok {
+		if v <= 0 {
+			return 0
+		}
+		return v
+	}
+	if c != nil && c.ReportSlimMaxLines != nil {
+		if *c.ReportSlimMaxLines <= 0 {
+			return 0
+		}
+		return *c.ReportSlimMaxLines
+	}
+	return DefaultReportSlimMaxLines
+}
+
+// EffectiveBriefingNotesMax returns the max rune budget for secretary-notes.md in startup briefings.
+func (c *Config) EffectiveBriefingNotesMax() int {
+	if v, ok := envIntOverride("CURIA_BRIEFING_NOTES_MAX"); ok && v > 0 {
+		return v
+	}
+	if c != nil && c.BriefingNotesMax != nil && *c.BriefingNotesMax > 0 {
+		return *c.BriefingNotesMax
+	}
+	return DefaultBriefingNotesMax
 }
 
 // ControlSocketPath returns the UDS Control Server socket path (<home>/daemon.sock),

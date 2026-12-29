@@ -519,10 +519,12 @@ func runStatus(args []string) int {
 		format = "json"
 	}
 	home := config.DefaultHome()
+	compact := strings.TrimSpace(os.Getenv("CURIA_SECRETARY")) != ""
 	params := map[string]any{
 		"all":         pa.bools["all"],
 		"shelved":     pa.bools["shelved"],
 		"active_only": pa.bools["active"],
+		"compact":     compact,
 		"format":      format,
 	}
 	if shLimit != nil {
@@ -538,6 +540,7 @@ func runStatus(args []string) int {
 		Shelved:      pa.bools["shelved"],
 		ShelvedLimit: shLimit,
 		ActiveOnly:   pa.bools["active"],
+		Compact:      compact,
 		Format:       format,
 	})
 	if errMsg != "" {

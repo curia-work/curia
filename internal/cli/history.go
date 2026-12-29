@@ -50,6 +50,9 @@ func runHistory(args []string) int {
 			return 0
 		}
 		limit := history.SearchLimitDefault
+		if strings.TrimSpace(os.Getenv("CURIA_SECRETARY")) != "" {
+			limit = 10
+		}
 		if pa.hasVal["limit"] {
 			n, err := strconv.Atoi(pa.values["limit"])
 			if err != nil || n < 0 {
@@ -137,6 +140,9 @@ func runHistory(args []string) int {
 			return 0
 		}
 		n := history.TailDefault
+		if strings.TrimSpace(os.Getenv("CURIA_SECRETARY")) != "" {
+			n = 10
+		}
 		if len(pa.pos) > 1 {
 			fmt.Fprintln(os.Stderr, "history tail: unexpected extra positional arguments")
 			return 2

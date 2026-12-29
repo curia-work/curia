@@ -15,7 +15,30 @@ import (
 	"github.com/curia-work/curia/internal/util"
 )
 
-var peekNoiseRE = regexp.MustCompile(`^(?:[─━═┄┈╌╍⎯\-_=·•\s]{4,}|[▀▄█▌▐░▒▓\s]+)$`)
+var (
+	peekNoiseRE      = regexp.MustCompile(`^(?:[─━═┄┈╌╍⎯\-_=·•\s]{4,}|[▀▄█▌▐░▒▓\s]+)$`)
+	peekSpaceRunRE   = regexp.MustCompile(`[ \t]{4,}`)
+)
+
+const peekMaxLineRunes = 220
+
+func compactPeekLine(line string) string {
+	trimmedRight := strings.TrimRight(line, " \t")
+	// Preserve short leading indentation (up to 4 spaces) while collapsing wide terminal padding gaps.
+	leadLen := len(trimmedRight) - len(strings.TrimLeft(trimmedRight, " \t"))
+	lead := ""
+	rest := trimmedRight
+	if leadLen > 0 {
+		if leadLen > 4 {
+			lead = "    "
+		} else {
+			lead = trimmedRight[:leadLen]
+		}
+		rest = trimmedRight[leadLen:]
+	}
+	rest = peekSpaceRunRE.ReplaceAllString(rest, "  ")
+	return util.TruncateEllipsis(lead+rest, peekMaxLineRunes)
+}
 
 // ---------- Rename ----------
 
@@ -622,7 +645,15 @@ func (m *Manager) Peek(ctx context.Context, rawName string, n int, raw bool) (*P
 		if strings.TrimSpace(trimmedRight) == "" {
 			continue
 		}
-		if !raw && peekNoiseRE.MatchString(strings.TrimSpace(trimmedRight)) {
+		if !raw {
+			if peekNoiseRE.MatchString(strings.TrimSpace(trimmedRight)) {
+				continue
+			}
+			line := compactPeekLine(trimmedRight)
+			if len(filtered) > 0 && filtered[len(filtered)-1] == line {
+				continue
+			}
+			filtered = append(filtered, line)
 			continue
 		}
 		filtered = append(filtered, trimmedRight)

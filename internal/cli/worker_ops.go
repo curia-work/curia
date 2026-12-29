@@ -117,6 +117,9 @@ func runPeek(args []string) int {
 	}
 
 	n := 15
+	if strings.TrimSpace(os.Getenv("CURIA_SECRETARY")) != "" {
+		n = 12
+	}
 	if pa.hasVal["lines"] {
 		v, perr := strconv.Atoi(strings.TrimSpace(pa.values["lines"]))
 		if perr != nil || v <= 0 {

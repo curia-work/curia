@@ -28,7 +28,7 @@ const (
 	watchRearmEn = "[curia] The alert watcher timed out and is being re-armed: there are no new alerts, and this is not a task. Do nothing and don't reply; just end this turn (ending it re-arms the watcher)."
 
 	progressKeep    = 20
-	progressLineMax = 160
+	progressLineMax = 200
 )
 
 var (
@@ -226,7 +226,7 @@ func (e *Engine) secretaryStartupBriefing(watchdogNote string) string {
 		e.compactStatusSummary(BriefingShelvedLimit))
 
 	notesPath := filepath.Join(e.Home, "secretary-notes.md")
-	if summary := e.secretaryNotesSummary(notesPath, BriefingNotesMax); summary != "" {
+	if summary := e.secretaryNotesSummary(notesPath, cfg.EffectiveBriefingNotesMax()); summary != "" {
 		out = append(out, "", cfg.Tr(fmt.Sprintf("秘书备忘摘要（%s）：", notesPath), fmt.Sprintf("Secretary notes summary (%s):", notesPath)), summary)
 	}
 
@@ -258,14 +258,14 @@ func (e *Engine) secretaryStartupBriefing(watchdogNote string) string {
 					fmt.Sprintf("另有 %d 件在「搁置」，用户提起前不问：", len(backlog)),
 					fmt.Sprintf("And %d in Backlog, not to be asked about until the user brings them up:", len(backlog)),
 				))
-				out = append(out, e.briefingQueueLines(backlog, 600)...)
+				out = append(out, e.briefingQueueLines(backlog, 450)...)
 			}
 			if len(ideas) > 0 {
 				out = append(out, "", cfg.Tr(
 					fmt.Sprintf("「记录」里 %d 条是用户让记下的想法，不是要问的问题：", len(ideas)),
 					fmt.Sprintf("Ideas holds %d notes the user asked to keep, not questions:", len(ideas)),
 				))
-				out = append(out, e.briefingQueueLines(ideas, 600)...)
+				out = append(out, e.briefingQueueLines(ideas, 450)...)
 			}
 		}
 	}
@@ -332,7 +332,7 @@ func (e *Engine) secretaryStartupBriefing(watchdogNote string) string {
 		}
 	}
 
-	return truncateRunes(strings.Join(out, "\n"), 9500)
+	return truncateRunes(strings.Join(out, "\n"), 7500)
 }
 
 func formatQueueRawLine(it queue.QueueItem) string {
@@ -367,7 +367,17 @@ func (e *Engine) takeProgress() []string {
 		return nil
 	}
 	cfg := e.cfg()
-	var lines []string
+
+	type progressItem struct {
+		name    string
+		line    string
+		count   int
+		lastSeq int
+	}
+	byWorker := make(map[string]*progressItem)
+	var anon []*progressItem
+	seq := 0
+
 	for _, rawLine := range strings.Split(string(raw), "\n") {
 		rawLine = strings.TrimSpace(rawLine)
 		if rawLine == "" {
@@ -382,13 +392,13 @@ func (e *Engine) takeProgress() []string {
 		typ := reportType(r)
 		var parts []string
 		for _, k := range []string{"DID", "NEXT"} {
-			if v := strings.TrimSpace(strings.ReplaceAll(r[k], "\n", " ")); v != "" {
+			if v := strings.Join(strings.Fields(r[k]), " "); v != "" {
 				parts = append(parts, v)
 			}
 		}
 		body := strings.Join(parts, cfg.Tr("；下一步：", "; next: "))
 		if body == "" {
-			body = strings.ReplaceAll(txt, "\n", " ")
+			body = strings.Join(strings.Fields(txt), " ")
 		}
 		tag := ""
 		if typ == "WAITING" {
@@ -402,7 +412,40 @@ func (e *Engine) takeProgress() []string {
 		if len(at) >= 16 {
 			hhmm = at[11:16]
 		}
-		lines = append(lines, fmt.Sprintf("- [%s %s] %s%s", asStr(en["name"]), hhmm, tag, body))
+		name := strings.TrimSpace(asStr(en["name"]))
+		formatted := fmt.Sprintf("- [%s %s] %s%s", name, hhmm, tag, body)
+		seq++
+		if name == "" {
+			anon = append(anon, &progressItem{line: formatted, count: 1, lastSeq: seq})
+			continue
+		}
+		if prev, ok := byWorker[name]; ok {
+			prev.line = formatted
+			prev.count++
+			prev.lastSeq = seq
+		} else {
+			byWorker[name] = &progressItem{name: name, line: formatted, count: 1, lastSeq: seq}
+		}
+	}
+
+	items := make([]*progressItem, 0, len(byWorker)+len(anon))
+	for _, it := range byWorker {
+		items = append(items, it)
+	}
+	items = append(items, anon...)
+	sort.Slice(items, func(i, j int) bool { return items[i].lastSeq < items[j].lastSeq })
+
+	lines := make([]string, 0, len(items))
+	for _, it := range items {
+		line := it.line
+		if it.count > 1 {
+			omitted := it.count - 1
+			line += " " + cfg.Tr(
+				fmt.Sprintf("(已合并省略 %d 条更早进度)", omitted),
+				fmt.Sprintf("(%d earlier progress updates collapsed)", omitted),
+			)
+		}
+		lines = append(lines, line)
 	}
 	if len(lines) > progressKeep {
 		dropped := len(lines) - progressKeep
