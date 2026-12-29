@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import hljs from 'highlight.js/lib/common';
-import { Check, Copy } from 'lucide-react';
-import ReactMarkdown, { type Components } from 'react-markdown';
+import { Check, Copy, FolderOpen } from 'lucide-react';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getDesktopBridge } from '../api/bridge';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { useI18n } from '../i18n';
+import { useWorkbenchStore } from '../store/workbenchStore';
 import { formatMessageMarkdown } from '../utils/messageFormatting';
-import { isSafeExternalHttpUrl } from '../utils/url';
+import { isSafeExternalHttpUrl, parseLocalFileUrl } from '../utils/url';
 
 interface CodeBlockProps {
   language?: string;
@@ -148,8 +149,222 @@ HighlightedCodeBlock.displayName = 'HighlightedCodeBlock';
 interface MdastNode {
   type: string;
   value?: string;
+  url?: string;
   children?: MdastNode[];
 }
+
+const BARE_FILE_URL_RE = /file:\/\/[^\s<>'"`]+/gi;
+const TRAILING_PUNCT_RE = /[.,;:!?。，；：！？、」』】》]+$/;
+const SKIP_AUTOLINK_PARENTS = new Set([
+  'link',
+  'linkReference',
+  'definition',
+  'code',
+  'inlineCode',
+  'html',
+]);
+
+function trimBareFileUrlCandidate(raw: string): string {
+  let candidate = raw;
+  while (candidate.length > 0) {
+    const before = candidate;
+    candidate = candidate.replace(TRAILING_PUNCT_RE, '');
+    const pairs: Array<[string, string]> = [
+      ['(', ')'],
+      ['[', ']'],
+      ['{', '}'],
+    ];
+    for (const [open, close] of pairs) {
+      while (candidate.endsWith(close)) {
+        const opens = candidate.split(open).length - 1;
+        const closes = candidate.split(close).length - 1;
+        if (closes > opens) {
+          candidate = candidate.slice(0, -1);
+        } else {
+          break;
+        }
+      }
+    }
+    if (candidate === before) {
+      break;
+    }
+  }
+  return candidate;
+}
+
+/**
+ * Turns bare `file:///...` URLs inside plain Markdown text nodes into link
+ * nodes (matching how remark-gfm autolinks `https://...`), while strictly
+ * skipping code blocks, inline code, and existing Markdown links.
+ */
+function remarkAutolinkFileUrls() {
+  return (tree: MdastNode) => {
+    const walk = (node: MdastNode): void => {
+      if (SKIP_AUTOLINK_PARENTS.has(node.type)) return;
+      if (!Array.isArray(node.children) || node.children.length === 0) return;
+
+      const nextChildren: MdastNode[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (
+          child.type === 'text' &&
+          typeof child.value === 'string' &&
+          /file:\/\//i.test(child.value)
+        ) {
+          const text = child.value;
+          BARE_FILE_URL_RE.lastIndex = 0;
+          let lastIndex = 0;
+          let matchedAny = false;
+          let match: RegExpExecArray | null;
+
+          while ((match = BARE_FILE_URL_RE.exec(text)) !== null) {
+            const rawMatch = match[0];
+            const candidate = trimBareFileUrlCandidate(rawMatch);
+            if (!candidate || parseLocalFileUrl(candidate) === null) {
+              continue;
+            }
+            const start = match.index;
+            if (start > lastIndex) {
+              nextChildren.push({ type: 'text', value: text.slice(lastIndex, start) });
+            }
+            nextChildren.push({
+              type: 'link',
+              url: candidate,
+              children: [{ type: 'text', value: candidate }],
+            });
+            lastIndex = start + candidate.length;
+            matchedAny = true;
+          }
+
+          if (matchedAny) {
+            if (lastIndex < text.length) {
+              nextChildren.push({ type: 'text', value: text.slice(lastIndex) });
+            }
+            changed = true;
+          } else {
+            nextChildren.push(child);
+          }
+        } else {
+          walk(child);
+          nextChildren.push(child);
+        }
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    walk(tree);
+  };
+}
+
+interface LocalFileLinkProps {
+  href: string;
+  localPath: string;
+  children: React.ReactNode;
+}
+
+const LocalFileLinkImpl: React.FC<LocalFileLinkProps> = ({ href, localPath, children }) => {
+  const { t } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const triggerOpen = useCallback(
+    async (reveal: boolean) => {
+      if (busy) return;
+      setBusy(true);
+      const showToast = useWorkbenchStore.getState().showToast;
+      try {
+        const bridge = getDesktopBridge();
+        if (typeof bridge.openLocalPath !== 'function') {
+          const copied = await copyTextToClipboard(localPath);
+          showToast(
+            copied
+              ? t('markdown.fileLinkBrowserCopied', { path: localPath })
+              : t('markdown.fileLinkBrowserUnsupported', { path: localPath }),
+            copied ? 'info' : 'error',
+          );
+          return;
+        }
+        const res = await bridge.openLocalPath(localPath, { reveal });
+        if (res.ok) {
+          if (!reveal && (res.downgraded || res.revealed)) {
+            showToast(t('markdown.fileLinkDowngradedToFolder'), 'info');
+          }
+          return;
+        }
+        if (res.unsupported) {
+          const copied = await copyTextToClipboard(localPath);
+          showToast(
+            copied
+              ? t('markdown.fileLinkBrowserCopied', { path: localPath })
+              : t('markdown.fileLinkBrowserUnsupported', { path: localPath }),
+            copied ? 'info' : 'error',
+          );
+          return;
+        }
+        showToast(
+          t('markdown.fileLinkOpenFailed', { error: res.error || localPath }),
+          'error',
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || localPath);
+        showToast(t('markdown.fileLinkOpenFailed', { error: msg }), 'error');
+      } finally {
+        if (mountedRef.current) {
+          setBusy(false);
+        }
+      }
+    },
+    [busy, localPath, t],
+  );
+
+  const revealLabel = t('markdown.revealInFolder');
+
+  return (
+    <span className="md-file-link-wrap">
+      <a
+        href={href}
+        className="md-file-link"
+        title={t('markdown.fileLinkOpenTitle', { path: localPath })}
+        onClick={(e) => {
+          e.preventDefault();
+          const reveal = e.altKey || e.shiftKey;
+          void triggerOpen(reveal);
+        }}
+        style={{ color: 'var(--accent)' }}
+      >
+        {children}
+      </a>
+      <button
+        type="button"
+        className="md-file-reveal-btn"
+        title={revealLabel}
+        aria-label={revealLabel}
+        disabled={busy}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void triggerOpen(true);
+        }}
+      >
+        <FolderOpen size={12} aria-hidden="true" />
+      </button>
+    </span>
+  );
+};
+
+const LocalFileLink = React.memo(LocalFileLinkImpl);
+LocalFileLink.displayName = 'LocalFileLink';
 
 function stripTrailingHorizontalWhitespace(value: string): string {
   let end = value.length;
@@ -209,10 +424,22 @@ function remarkSoftBreaks() {
 }
 
 /**
- * Module-level stable plugin & component registries so `react-markdown`
- * never invalidates its pipeline or rebuilds the AST on unrelated re-renders.
+ * Module-level stable plugin, URL transform & component registries so
+ * `react-markdown` never invalidates its pipeline or rebuilds the AST on
+ * unrelated re-renders.
  */
-const REMARK_PLUGINS = [remarkGfm, remarkSoftBreaks];
+const REMARK_PLUGINS = [remarkGfm, remarkAutolinkFileUrls, remarkSoftBreaks];
+
+function transformMarkdownUrl(
+  url: string,
+  key: string,
+  node: Readonly<{ tagName?: string }>,
+): string {
+  if (key === 'href' && node?.tagName === 'a' && parseLocalFileUrl(url) !== null) {
+    return url.trim();
+  }
+  return defaultUrlTransform(url);
+}
 
 const MARKDOWN_COMPONENTS: Components = {
   code(props) {
@@ -241,6 +468,15 @@ const MARKDOWN_COMPONENTS: Components = {
   },
   a({ href, children }) {
     const trimmedHref = (href ?? '').trim();
+    const localPath = parseLocalFileUrl(trimmedHref);
+    if (localPath !== null) {
+      return (
+        <LocalFileLink href={trimmedHref} localPath={localPath}>
+          {children}
+        </LocalFileLink>
+      );
+    }
+
     const isInPageHash = trimmedHref.startsWith('#') && trimmedHref.length > 1;
     return (
       <a
@@ -283,6 +519,7 @@ const MarkdownRendererImpl: React.FC<MarkdownRendererProps> = ({ markdown }) => 
     <div className="md-body">
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
+        urlTransform={transformMarkdownUrl}
         components={MARKDOWN_COMPONENTS}
       >
         {formattedMarkdown}

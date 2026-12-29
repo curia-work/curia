@@ -548,6 +548,12 @@
   "report.askImmediatelyPrompt": "À propos de « {quote} » dans le rapport `{path}`, précisez :",
 
   "markdown.copyCodeAria": "Copier le code",
+  "markdown.revealInFolder": "Afficher dans le dossier",
+  "markdown.fileLinkOpenTitle": "Ouvrir {path} (Alt/Maj+clic pour afficher dans le dossier)",
+  "markdown.fileLinkDowngradedToFolder": "Par sécurité, les fichiers exécutables ne sont pas lancés directement ; dossier parent ouvert",
+  "markdown.fileLinkBrowserCopied": "Le mode navigateur ne peut pas ouvrir les fichiers locaux directement ; chemin copié : {path}",
+  "markdown.fileLinkBrowserUnsupported": "Le mode navigateur ne peut pas ouvrir les fichiers locaux directement : {path}",
+  "markdown.fileLinkOpenFailed": "Impossible d'ouvrir le chemin local : {error}",
 
   "palette.dialogAria": "Palette de commandes globale",
   "palette.placeholder": "Rechercher serveurs, projets, workers ou commandes...",

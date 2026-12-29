@@ -92,7 +92,8 @@ pub fn run() {
             commands::get_bootstrap_state, commands::restart_daemon_cmd, commands::get_quit_context,
             commands::request_quit, commands::execute_quit, commands::show_native_notification,
             commands::read_clipboard_image, commands::write_clipboard_text, commands::pick_files,
-            commands::open_external_url, commands::set_window_title, commands::minimize_window,
+            commands::open_external_url, commands::open_local_path, commands::set_window_title,
+            commands::minimize_window,
             commands::toggle_maximize_window, commands::hide_window_to_tray, commands::is_window_maximized,
         ])
         .setup(|app| {

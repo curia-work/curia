@@ -12,6 +12,8 @@ export type {
   LocalVoiceDetection,
   NativeNotificationPayload,
   NavigatePayload,
+  OpenLocalPathOptions,
+  OpenLocalPathResult,
   PickedFileAttachment,
   QuitActiveWorker,
   QuitContext,

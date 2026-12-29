@@ -548,6 +548,12 @@
   "report.askImmediatelyPrompt": "Regarding \"{quote}\" in report `{path}`, please clarify:",
 
   "markdown.copyCodeAria": "Copy code",
+  "markdown.revealInFolder": "Reveal in folder",
+  "markdown.fileLinkOpenTitle": "Open {path} (Alt/Shift-click to reveal in folder)",
+  "markdown.fileLinkDowngradedToFolder": "For safety, executable files are not run directly; opened containing folder instead",
+  "markdown.fileLinkBrowserCopied": "Browser mode cannot open local files directly; path copied: {path}",
+  "markdown.fileLinkBrowserUnsupported": "Browser mode cannot open local files directly: {path}",
+  "markdown.fileLinkOpenFailed": "Failed to open local path: {error}",
 
   "palette.dialogAria": "Global Command Palette",
   "palette.placeholder": "Search servers, projects, workers, or commands...",
