@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
-import { formatQuotaResetTime } from '../src/components/RightInspector';
+import { formatQuotaResetTime } from '../src/utils/metrics';
 import { SelectionAnnotationOverlay } from '../src/components/SelectionAnnotationOverlay';
 import { StreamView } from '../src/components/StreamView';
 import { useReviewStore } from '../src/review/reviewStore';

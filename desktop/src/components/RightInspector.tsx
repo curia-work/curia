@@ -11,7 +11,6 @@ import {
   ChevronRight,
   Circle,
   Clock,
-  DollarSign,
   ExternalLink,
   GitFork,
   Loader2,
@@ -40,16 +39,6 @@ import {
   isValidManualWhen,
   parseNaturalReminder,
 } from '../utils/naturalReminder';
-import {
-  buildCacheHitTooltip,
-  buildQuotaTooltip,
-  formatExactPct,
-  formatMetricPct,
-  formatTokenCount,
-  getCacheHitSeverity,
-  getQuotaRemainingSeverity,
-  resolveQuotaWindow,
-} from '../utils/metrics';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import { extractDecisionCardChoices } from '../utils/choiceExtractor';
 import { SessionMoreMenu } from './SessionMoreMenu';
@@ -162,23 +151,6 @@ export function formatReminderTime(rawWhen: string): string {
   return s;
 }
 
-export function formatQuotaResetTime(rawReset?: string): string {
-  const s = (rawReset || '').trim();
-  if (!s) return '';
-  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
-    const d = new Date(s);
-    if (!Number.isNaN(d.getTime())) {
-      const now = new Date();
-      const mmdd = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-      const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-      return d.getFullYear() !== now.getFullYear()
-        ? `${d.getFullYear()}-${mmdd} ${hhmm}`
-        : `${mmdd} ${hhmm}`;
-    }
-  }
-  return s;
-}
-
 function formatEveryBadge(
   every: string | undefined,
   translate: (key: string, params?: Record<string, string>) => string,
@@ -254,6 +226,7 @@ export const RightInspector: React.FC = React.memo(() => {
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [decidingCardKeys, setDecidingCardKeys] = useState<Record<string, string>>({});
   const decidingCardsRef = useRef<Set<string>>(new Set());
+  const inspectorBodyRef = useRef<HTMLDivElement | null>(null);
   const [backlogOpen, setBacklogOpen] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [todosOpen, setTodosOpen] = useState(false);
@@ -326,33 +299,6 @@ export const RightInspector: React.FC = React.memo(() => {
   );
 
   const activeServer = servers[selectedServerId];
-  const cost = activeServer?.state?.cost ?? activeServer?.state?.cost_today;
-  const quota5h = useMemo(() => {
-    const resolved = resolveQuotaWindow(cost, '5h');
-    if (!resolved) return null;
-    const roundedPct = Math.round(resolved.remainingPct);
-    const severity = getQuotaRemainingSeverity(resolved.remainingPct);
-    const resetTime = formatQuotaResetTime(resolved.resetAt);
-    const tooltip = buildQuotaTooltip(t, {
-      windowLabel: '5h',
-      usedPct: resolved.usedPct,
-      resetTime,
-    });
-    return { ...resolved, roundedPct, severity, tooltip };
-  }, [cost, t]);
-  const quota7d = useMemo(() => {
-    const resolved = resolveQuotaWindow(cost, '7d');
-    if (!resolved) return null;
-    const roundedPct = Math.round(resolved.remainingPct);
-    const severity = getQuotaRemainingSeverity(resolved.remainingPct);
-    const resetTime = formatQuotaResetTime(resolved.resetAt);
-    const tooltip = buildQuotaTooltip(t, {
-      windowLabel: '7d',
-      usedPct: resolved.usedPct,
-      resetTime,
-    });
-    return { ...resolved, roundedPct, severity, tooltip };
-  }, [cost, t]);
   const serverSessions = activeServer?.state?.sessions ?? [];
   const activeSessionMeta = serverSessions.find(
     (s) => s.name === activeSessionName,
@@ -361,6 +307,13 @@ export const RightInspector: React.FC = React.memo(() => {
     activeSessionName,
     activeSessionMeta,
   );
+
+  // Keep the first inspector card flush beneath the topbar when switching panes/sessions
+  useEffect(() => {
+    if (inspectorBodyRef.current) {
+      inspectorBodyRef.current.scrollTop = 0;
+    }
+  }, [selectedServerId, activeSessionName, isSecretaryWindow]);
   const effectiveInspector = resolveEffectiveInspectorData(
     activeSessionName,
     inspector,
@@ -819,7 +772,11 @@ export const RightInspector: React.FC = React.memo(() => {
         </div>
       </div>
 
-      <div className="inspector-body">
+      <div
+        ref={inspectorBodyRef}
+        className="inspector-body"
+        data-testid="inspector-body"
+      >
 
       {/* Decision Queue (Secretary only) */}
       {isSecretaryWindow && (
@@ -857,7 +814,7 @@ export const RightInspector: React.FC = React.memo(() => {
                     </div>
                   </div>
 
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.question}</div>
+                  <div className="decision-question">{item.question}</div>
 
                   {hasStructuredOptions && (
                     <div className="decision-options">
@@ -1337,19 +1294,12 @@ export const RightInspector: React.FC = React.memo(() => {
               todos.map(({ serverId, item }) => (
                 <div
                   key={`${serverId}::${item.number}`}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    fontSize: 12.2,
-                    padding: '4px 0',
-                    borderBottom: '1px solid var(--border-subtle)',
-                  }}
+                  className="inspector-todo-item"
+                  data-testid={`inspector-todo-item-${item.number}`}
                 >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                    <span>
-                      <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
+                  <div className="inspector-todo-body">
+                    <span className="inspector-todo-text">
+                      <strong className="mono inspector-todo-num">
                         #{item.number}
                       </strong>
                       {item.text}
@@ -1375,7 +1325,7 @@ export const RightInspector: React.FC = React.memo(() => {
 
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm inspector-todo-complete-btn"
                     aria-label={t('inspector.completeTodoAria', { number: item.number })}
                     onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
                   >
@@ -1689,175 +1639,6 @@ export const RightInspector: React.FC = React.memo(() => {
             ))}
           </div>
         )}
-        </section>
-      )}
-
-      {/* Cost & agy 5h/7d Quota (Secretary only) */}
-      {isSecretaryWindow && cost && (
-        <section className="inspector-section">
-          <div className="inspector-heading">
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <DollarSign size={13} style={{ color: 'var(--green)' }} />
-              <span>{t('inspector.costTitle')}</span>
-            </span>
-            <span className="mono" style={{ color: 'var(--text-primary)' }}>
-              ${cost.today_usd.toFixed(2)}
-              {cost.daily_budget_usd ? ` / $${cost.daily_budget_usd.toFixed(0)}` : ''}
-            </span>
-          </div>
-
-          {cost.daily_budget_usd && cost.daily_budget_usd > 0 && (
-            <div className="progress-track">
-              <div
-                className="progress-fill"
-                style={{
-                  width: `${Math.min(100, (cost.today_usd / cost.daily_budget_usd) * 100)}%`,
-                  background: 'var(--green)',
-                }}
-              />
-            </div>
-          )}
-
-          {(() => {
-            const hasTodayCache =
-              typeof cost.cache_hit_rate === 'number' &&
-              Number.isFinite(cost.cache_hit_rate);
-            const hasTodayTokens =
-              typeof cost.tokens_today === 'number' &&
-              Number.isFinite(cost.tokens_today) &&
-              cost.tokens_today > 0;
-            if (!hasTodayCache && !hasTodayTokens) return null;
-            const todayCacheRate = hasTodayCache ? cost.cache_hit_rate! : 0;
-            return (
-              <div
-                style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
-                data-testid="inspector-today-cache"
-                title={buildCacheHitTooltip(t, {
-                  cache_hit_rate: hasTodayCache ? todayCacheRate : null,
-                  tokens_total: hasTodayTokens ? cost.tokens_today : null,
-                  token_breakdown: cost.token_breakdown_today,
-                })}
-              >
-                <div className="sidebar-title-row">
-                  <span>
-                    {hasTodayCache
-                      ? t('inspector.todayCacheHit')
-                      : t('inspector.todayTokensLabel')}
-                  </span>
-                  <span className="mono inspector-cache-value">
-                    {hasTodayCache && (
-                      <span
-                        className={`inspector-cache-pct cache-${getCacheHitSeverity(
-                          todayCacheRate,
-                        )}`}
-                        data-testid="inspector-today-cache-pct"
-                      >
-                        {formatMetricPct(todayCacheRate)}
-                      </span>
-                    )}
-                    {hasTodayTokens && (
-                      <span className="inspector-tokens-sub">
-                        {hasTodayCache ? ' · ' : ''}
-                        {t('metrics.todayTokens', {
-                          total: formatTokenCount(cost.tokens_today),
-                        })}
-                      </span>
-                    )}
-                  </span>
-                </div>
-                {hasTodayCache && (
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill"
-                      style={{
-                        width: `${Math.max(0, Math.min(100, todayCacheRate))}%`,
-                        background:
-                          getCacheHitSeverity(todayCacheRate) === 'good'
-                            ? 'var(--green)'
-                            : getCacheHitSeverity(todayCacheRate) === 'warn'
-                              ? 'var(--amber)'
-                              : 'var(--red)',
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-
-          {quota5h && (
-            <div
-              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
-              data-testid="inspector-quota-5h"
-              data-severity={quota5h.severity}
-              data-remaining-pct={quota5h.roundedPct}
-              title={quota5h.tooltip}
-            >
-              <div className="sidebar-title-row">
-                <span>{t('inspector.quota5h')}</span>
-                <span className="mono" title={quota5h.resetAt || undefined}>
-                  {t('inspector.quotaRemaining', {
-                    pct: formatExactPct(quota5h.remainingPct),
-                  })}
-                  {quota5h.resetAt
-                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(quota5h.resetAt) })}`
-                    : ''}
-                </span>
-              </div>
-              <div className="progress-track">
-                <div
-                  className="progress-fill"
-                  data-testid="inspector-quota-5h-fill"
-                  style={{
-                    width: `${Math.min(100, quota5h.remainingPct)}%`,
-                    background:
-                      quota5h.severity === 'good'
-                        ? 'var(--green)'
-                        : quota5h.severity === 'warn'
-                          ? 'var(--amber)'
-                          : 'var(--red)',
-                  }}
-                />
-              </div>
-            </div>
-          )}
-
-          {quota7d && (
-            <div
-              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
-              data-testid="inspector-quota-7d"
-              data-severity={quota7d.severity}
-              data-remaining-pct={quota7d.roundedPct}
-              title={quota7d.tooltip}
-            >
-              <div className="sidebar-title-row">
-                <span>{t('inspector.quota7d')}</span>
-                <span className="mono" title={quota7d.resetAt || undefined}>
-                  {t('inspector.quotaRemaining', {
-                    pct: formatExactPct(quota7d.remainingPct),
-                  })}
-                  {quota7d.resetAt
-                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(quota7d.resetAt) })}`
-                    : ''}
-                </span>
-              </div>
-              <div className="progress-track">
-                <div
-                  className="progress-fill"
-                  data-testid="inspector-quota-7d-fill"
-                  style={{
-                    width: `${Math.min(100, quota7d.remainingPct)}%`,
-                    background:
-                      quota7d.severity === 'good'
-                        ? 'var(--green)'
-                        : quota7d.severity === 'warn'
-                          ? 'var(--amber)'
-                          : 'var(--red)',
-                  }}
-                />
-              </div>
-            </div>
-          )}
         </section>
       )}
       </div>

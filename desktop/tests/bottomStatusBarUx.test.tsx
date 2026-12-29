@@ -362,4 +362,174 @@ describe('BottomStatusBar Single-Secretary Minimalist UX', () => {
     expect(connStatus.className).toContain('conn-error');
     expect(connStatus).toHaveAttribute('title', 'SSH handshake timeout');
   });
+
+  it('removes duplicate RightInspector cost/quota card and opens interactive BottomStatusBar QuotaPopover with Escape & outside-click dismissal, 3P windows, and empty-state fallback', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    // RightInspector must NOT render the duplicate cost/quota card
+    const inspector = screen.getByLabelText('秘书与下钻工作台');
+    expect(within(inspector).queryByText(/今日花费 & agy 额度/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-quota-5h')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-quota-7d')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-today-cache')).not.toBeInTheDocument();
+
+    // Trigger in BottomStatusBar has proper dialog button ARIA attributes
+    const trigger = screen.getByTestId('statusbar-cost-glance');
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveAttribute('aria-label', '查看今日花费与 agy 额度详情');
+    expect(screen.queryByTestId('statusbar-quota-popover')).not.toBeInTheDocument();
+
+    // Click trigger -> opens Popover dialog with spend, cache hit, tokens, breakdown, 5h & 7d windows
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const popover = await screen.findByTestId('statusbar-quota-popover');
+    expect(popover).toHaveAttribute('role', 'dialog');
+    expect(popover).toHaveAttribute('aria-label', '今日花费 & agy 额度');
+    expect(within(popover).getByTestId('quota-popover-spend')).toHaveTextContent('$4.82 / $15');
+    expect(within(popover).getByTestId('quota-popover-today-cache')).toHaveTextContent('89%');
+    expect(within(popover).getByTestId('quota-popover-today-cache')).toHaveTextContent('8.45M tok');
+    expect(within(popover).getByTestId('quota-popover-token-breakdown')).toHaveTextContent('7.09M');
+    expect(within(popover).getByTestId('quota-popover-bucket-agy-5h')).toHaveTextContent('剩余 62%');
+    expect(within(popover).getByTestId('quota-popover-bucket-agy-5h')).toHaveTextContent('重置 2h 14m');
+    expect(within(popover).getByTestId('quota-popover-bucket-agy-7d')).toHaveTextContent('剩余 76%');
+    expect(within(popover).getByTestId('quota-popover-bucket-agy-7d')).toHaveTextContent('重置 4d 11h');
+
+    // Escape closes popover and returns focus to trigger
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('statusbar-quota-popover')).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(trigger);
+
+    // Reopen and dismiss via outside click
+    fireEvent.click(trigger);
+    expect(await screen.findByTestId('statusbar-quota-popover')).toBeInTheDocument();
+    fireEvent.mouseDown(inspector);
+    expect(screen.queryByTestId('statusbar-quota-popover')).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Seed multi-group buckets (Gemini + 3P third-party models) + stale flag
+    const sid = useWorkbenchStore.getState().selectedServerId;
+    useWorkbenchStore.setState((s) => ({
+      servers: {
+        ...s.servers,
+        [sid]: {
+          ...s.servers[sid],
+          state: {
+            ...s.servers[sid].state!,
+            cost: {
+              today_usd: 2.08,
+              tokens_today: 5_800_000,
+              cache_hit_rate: 94.2,
+              quota: {
+                engine: 'agy',
+                stale: true,
+                buckets: [
+                  {
+                    id: 'gemini-5h',
+                    label: '5h',
+                    remaining_fraction: 0.98,
+                    remaining_pct: 98,
+                    reset_time: '2026-12-29T19:00:00Z',
+                  },
+                  {
+                    id: 'gemini-weekly',
+                    label: '7d',
+                    remaining_fraction: 0.975,
+                    remaining_pct: 97.5,
+                    reset_time: '2027-01-05T00:00:00Z',
+                  },
+                  {
+                    id: '3p-5h',
+                    label: '5h',
+                    remaining_fraction: 0.24,
+                    remaining_pct: 24,
+                    reset_in_seconds: 5400,
+                  },
+                  {
+                    id: '3p-weekly',
+                    label: '7d',
+                    remaining_fraction: 0.11,
+                    remaining_pct: 11,
+                    reset_time: '2027-01-04T12:00:00Z',
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    }));
+
+    fireEvent.click(screen.getByTestId('statusbar-cost-glance'));
+    const multiPop = await screen.findByTestId('statusbar-quota-popover');
+    expect(within(multiPop).getByTestId('quota-popover-stale-badge')).toHaveTextContent('缓存数据');
+    const geminiGroup = within(multiPop).getByTestId('quota-popover-group-gemini');
+    expect(geminiGroup).toHaveTextContent('Gemini 模型');
+    expect(within(geminiGroup).getByTestId('quota-popover-bucket-gemini-5h')).toHaveTextContent('剩余 98%');
+    expect(within(geminiGroup).getByTestId('quota-popover-bucket-gemini-weekly')).toHaveTextContent('剩余 97.5%');
+
+    const thirdPartyGroup = within(multiPop).getByTestId('quota-popover-group-3p');
+    expect(thirdPartyGroup).toHaveTextContent('第三方模型 (3P)');
+    const p5h = within(thirdPartyGroup).getByTestId('quota-popover-bucket-3p-5h');
+    expect(p5h).toHaveAttribute('data-severity', 'warn');
+    expect(p5h).toHaveTextContent('剩余 24%');
+    expect(p5h).toHaveTextContent('重置 1h 30m');
+    const p7d = within(thirdPartyGroup).getByTestId('quota-popover-bucket-3p-weekly');
+    expect(p7d).toHaveAttribute('data-severity', 'low');
+    expect(p7d).toHaveTextContent('剩余 11%');
+
+    // Verify EN & FR translations inside Popover
+    useI18nStore.getState().setLocale('en');
+    await waitFor(() => {
+      expect(within(multiPop).getByText('3P Models')).toBeInTheDocument();
+    });
+    expect(within(multiPop).getByText('Gemini Models')).toBeInTheDocument();
+    expect(within(multiPop).getByText('Cached')).toBeInTheDocument();
+
+    useI18nStore.getState().setLocale('fr');
+    await waitFor(() => {
+      expect(within(multiPop).getByText('Modèles tiers (3P)')).toBeInTheDocument();
+    });
+    expect(within(multiPop).getByText('Modèles Gemini')).toBeInTheDocument();
+    useI18nStore.getState().setLocale('zh-CN');
+
+    // Graceful empty state when quota buckets have not been fetched yet (and NaN today_usd guard)
+    useWorkbenchStore.setState((s) => ({
+      servers: {
+        ...s.servers,
+        [sid]: {
+          ...s.servers[sid],
+          state: {
+            ...s.servers[sid].state!,
+            cost: {
+              today_usd: Number.NaN,
+              buckets: [],
+            },
+          },
+        },
+      },
+    }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('quota-popover-empty')).toHaveTextContent('暂未拉取到 agy 额度数据');
+    });
+    expect(screen.getByTestId('statusbar-quota-popover').textContent).not.toContain('NaN');
+    expect(screen.getByTestId('statusbar-cost-spend')).toHaveTextContent('—');
+
+    // Verify Popover positioning & theme CSS invariants
+    const cssPath = path.resolve(__dirname, '../src/styles/theme.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    const popMatch = css.match(/\.statusbar-quota-popover\s*\{([^}]*)\}/);
+    expect(popMatch).not.toBeNull();
+    const popRule = popMatch![1];
+    expect(popRule).toContain('position: absolute');
+    expect(popRule).toContain('bottom: 100%');
+    expect(popRule).toContain('margin-bottom: 6px');
+    expect(popRule).toContain('z-index: 140');
+    expect(popRule).toContain('max-width: calc(100vw - 16px)');
+    expect(popRule).toContain('background: var(--bg-surface)');
+  });
 });

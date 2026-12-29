@@ -142,7 +142,7 @@ describe('Workbench 7-Item Polish UX & Real-Time Sync', () => {
     expect(getTurnsSpy).toHaveBeenLastCalledWith('secretary');
   });
 
-  it('Req 2: BottomStatusBar and RightInspector render 5h/7d remaining % and reset time from structured quota.buckets and flat fields', async () => {
+  it('Req 2: BottomStatusBar and its QuotaPopover render 5h/7d remaining % and reset time from structured quota.buckets and flat fields without duplicating RightInspector card', async () => {
     render(<App />);
     await screen.findByTestId('bottom-statusbar');
 
@@ -194,12 +194,18 @@ describe('Workbench 7-Item Polish UX & Real-Time Sync', () => {
     expect(screen.getByTestId('statusbar-quota-5h')).toHaveAttribute('data-severity', 'good');
     expect(screen.getByTestId('statusbar-quota-7d')).toHaveAttribute('data-severity', 'warn');
 
-    const insp5h = screen.getByTestId('inspector-quota-5h');
-    const insp7d = screen.getByTestId('inspector-quota-7d');
-    expect(insp5h).toHaveTextContent('72%');
-    expect(insp5h).toHaveTextContent('重置');
-    expect(insp7d).toHaveTextContent('22%');
-    expect(insp7d).toHaveTextContent('重置');
+    // RightInspector no longer duplicates quota cards
+    expect(screen.queryByTestId('inspector-quota-5h')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-quota-7d')).not.toBeInTheDocument();
+
+    // Open BottomStatusBar QuotaPopover to inspect full remaining % & reset times
+    fireEvent.click(screen.getByTestId('statusbar-cost-glance'));
+    const pop5h = await screen.findByTestId('quota-popover-bucket-gemini-5h');
+    const pop7d = screen.getByTestId('quota-popover-bucket-gemini-weekly');
+    expect(pop5h).toHaveTextContent('72%');
+    expect(pop5h).toHaveTextContent('重置');
+    expect(pop7d).toHaveTextContent('22%');
+    expect(pop7d).toHaveTextContent('重置');
 
     // 2. Flat fields via cost_today fallback (cost undefined)
     act(() => {
@@ -230,8 +236,8 @@ describe('Workbench 7-Item Polish UX & Real-Time Sync', () => {
       expect(screen.getByTestId('statusbar-quota-7d-pct')).toHaveTextContent('65%');
     });
     expect(screen.getByTestId('statusbar-quota-5h')).toHaveAttribute('data-severity', 'low');
-    expect(screen.getByTestId('inspector-quota-5h')).toHaveTextContent('10%');
-    expect(screen.getByTestId('inspector-quota-7d')).toHaveTextContent('65%');
+    expect(screen.getByTestId('quota-popover-bucket-agy-5h')).toHaveTextContent('10%');
+    expect(screen.getByTestId('quota-popover-bucket-agy-7d')).toHaveTextContent('65%');
   });
 
   it('Req 3: ChatImageThumb builds tokenized /api/files/image preview URL and opens Lightbox on click', async () => {
@@ -310,7 +316,7 @@ describe('Workbench 7-Item Polish UX & Real-Time Sync', () => {
       const dict = BUILTIN_MESSAGES[loc];
       expect(dict['inspector.queueBacklogTitle']).toBeTruthy();
       expect(dict['inspector.queueIdeasTitle']).toBeTruthy();
-      expect(dict['inspector.quotaRemaining']).toBeTruthy();
+      expect(dict['statusbar.quotaRemaining']).toBeTruthy();
     }
     expect(BUILTIN_MESSAGES['zh-CN']['inspector.queueBacklogTitle']).toBe('搁置');
     expect(BUILTIN_MESSAGES['zh-CN']['inspector.queueIdeasTitle']).toBe('记录');
