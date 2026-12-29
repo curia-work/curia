@@ -143,3 +143,89 @@ func TestCLISyncEndToEndZeroPython(t *testing.T) {
 		t.Fatalf("forbidden secrets/prod.key leaked to Device B!")
 	}
 }
+
+func TestCLISyncDryRunGuardOversizedJSONAndAutostashConflict(t *testing.T) {
+	bin := buildTestBinary(t)
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	bare := filepath.Join(t.TempDir(), "curia-memory.git")
+
+	initBare := exec.Command("git", "init", "--bare", bare)
+	if out, err := initBare.CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, string(out))
+	}
+
+	// Seed Device A and push.
+	if err := os.WriteFile(filepath.Join(homeA, "handbook.md"), []byte("line 1\nbase line 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCuriaCmd(t, bin, homeA, nil, "sync", "init", bare); err != nil {
+		t.Fatalf("init A: %v\n%s", err, out)
+	}
+	if out, err := runCuriaCmd(t, bin, homeA, nil, "sync", "push", "-m", "base"); err != nil {
+		t.Fatalf("push A: %v\n%s", err, out)
+	}
+
+	// Device B joins and pushes a new version of handbook.md.
+	if out, err := runCuriaCmd(t, bin, homeB, nil, "sync", "init", bare); err != nil {
+		t.Fatalf("init B: %v\n%s", err, out)
+	}
+	if out, err := runCuriaCmd(t, bin, homeB, nil, "sync", "pull"); err != nil {
+		t.Fatalf("pull B: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(homeB, "handbook.md"), []byte("line 1\nfrom B line 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCuriaCmd(t, bin, homeB, nil, "sync", "push", "-m", "B update"); err != nil {
+		t.Fatalf("push B: %v\n%s", err, out)
+	}
+
+	// 1. Bidirectional `curia sync --dry-run` MUST fail with guidance pointing to `curia sync push --dry-run`
+	// and MUST NOT pull B's change into homeA!
+	dryOut, err := runCuriaCmd(t, bin, homeA, nil, "sync", "--dry-run")
+	if err == nil {
+		t.Fatalf("expected `curia sync --dry-run` to fail, got success: %q", dryOut)
+	}
+	if !strings.Contains(dryOut, "curia sync push --dry-run") {
+		t.Fatalf("expected guidance mentioning `curia sync push --dry-run`, got: %q", dryOut)
+	}
+	hbA, err := os.ReadFile(filepath.Join(homeA, "handbook.md"))
+	if err != nil || string(hbA) != "line 1\nbase line 2\n" {
+		t.Fatalf("`curia sync --dry-run` unexpectedly modified handbook.md: err=%v body=%q", err, string(hbA))
+	}
+
+	// 2. Autostash conflict on dirty working tree: `curia sync pull` MUST exit non-zero and show handbook.md + recovery steps.
+	if err := os.WriteFile(filepath.Join(homeA, "handbook.md"), []byte("line 1\ndirty A line 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pullOut, err := runCuriaCmd(t, bin, homeA, nil, "sync", "pull")
+	if err == nil {
+		t.Fatalf("expected `curia sync pull` to fail on autostash conflict, got success: %q", pullOut)
+	}
+	if !strings.Contains(pullOut, "autostash") || !strings.Contains(pullOut, "handbook.md") || !strings.Contains(pullOut, "stash list") {
+		t.Fatalf("expected autostash conflict guidance citing handbook.md and stash list, got: %q", pullOut)
+	}
+
+	// 3. `curia sync push --json` on an oversized file (> 5 MiB) returns `"code": "oversized_file"`.
+	if err := os.MkdirAll(filepath.Join(homeB, "memory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, 5*1024*1024+1024)
+	for i := range big {
+		big[i] = 'x'
+	}
+	if err := os.WriteFile(filepath.Join(homeB, "memory", "big.md"), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sizeOut, err := runCuriaCmd(t, bin, homeB, nil, "sync", "push", "--json")
+	if err == nil {
+		t.Fatalf("expected oversized push to fail, got success: %q", sizeOut)
+	}
+	var errDoc map[string]any
+	if jerr := json.Unmarshal([]byte(sizeOut), &errDoc); jerr != nil {
+		t.Fatalf("expected valid JSON error output, got %v:\n%s", jerr, sizeOut)
+	}
+	if errDoc["ok"] != false || errDoc["code"] != "oversized_file" {
+		t.Fatalf("expected ok=false and code=oversized_file, got %+v", errDoc)
+	}
+}

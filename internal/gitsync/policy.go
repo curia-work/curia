@@ -193,8 +193,10 @@ func EnsureGitignore(home string) (changed bool, err error) {
 		return false, err
 	}
 	dest := filepath.Join(home, ".gitignore")
-	if existing, rerr := os.ReadFile(dest); rerr == nil && string(existing) == WhitelistGitignoreContent {
-		return false, nil
+	if fi, lerr := os.Lstat(dest); lerr == nil && fi.Mode().IsRegular() {
+		if existing, rerr := os.ReadFile(dest); rerr == nil && string(existing) == WhitelistGitignoreContent {
+			return false, nil
+		}
 	}
 	if err := util.AtomicWriteFile(dest, []byte(WhitelistGitignoreContent), 0o600, 0o700); err != nil {
 		return false, err

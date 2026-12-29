@@ -620,3 +620,438 @@ func TestInitialJoinWithConflictingLocalHandbookPreservesBoth(t *testing.T) {
 		t.Fatalf("expected both devices' rules preserved in conflict markers, got:\n%s", body)
 	}
 }
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) {
+	return 0, errors.New("simulated read failure")
+}
+
+func TestSymlinkEscapeBlockedOnPushEvenWithForce(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, devA, "secrets/key.env", "API_KEY=super-secret-value\n")
+	writeFile(t, devA, "handbook.md", "# Clean Handbook\n")
+	if _, err := mgrA.Push(ctx, PushOptions{Message: "clean init"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: memory/leak.md -> ../secrets/key.env (untracked symlink) MUST be hard-blocked even with Force=true.
+	if err := os.MkdirAll(filepath.Join(devA, "memory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	memSym := filepath.Join(devA, "memory", "leak.md")
+	if err := os.Symlink("../secrets/key.env", memSym); err != nil {
+		t.Fatal(err)
+	}
+	_, err := mgrA.Push(ctx, PushOptions{Force: true})
+	var forbErr *ForbiddenTrackedError
+	if !errors.As(err, &forbErr) {
+		t.Fatalf("expected ForbiddenTrackedError for memory/leak.md symlink, got %v", err)
+	}
+	if len(forbErr.Paths) != 1 || forbErr.Paths[0] != "memory/leak.md" {
+		t.Fatalf("unexpected ForbiddenTrackedError paths for memory symlink: %+v", forbErr)
+	}
+	_ = os.Remove(memSym)
+
+	// Case 2: directory symlink inside memory/ (memory/dirlink -> ../secrets) MUST be hard-blocked.
+	dirSym := filepath.Join(devA, "memory", "dirlink")
+	if err := os.Symlink("../secrets", dirSym); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgrA.Push(ctx, PushOptions{Force: true})
+	forbErr = nil
+	if !errors.As(err, &forbErr) {
+		t.Fatalf("expected ForbiddenTrackedError for directory symlink memory/dirlink, got %v", err)
+	}
+	if len(forbErr.Paths) != 1 || forbErr.Paths[0] != "memory/dirlink" {
+		t.Fatalf("unexpected ForbiddenTrackedError paths for directory symlink: %+v", forbErr)
+	}
+	_ = os.Remove(dirSym)
+
+	// Case 3: handbook.md -> ./secrets/key.env MUST be hard-blocked even if manually staged (`git add`) AND Force=true.
+	hbPath := filepath.Join(devA, "handbook.md")
+	_ = os.Remove(hbPath)
+	if err := os.Symlink("./secrets/key.env", hbPath); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "add", "handbook.md")
+	cmd.Dir = devA
+	cmd.Env = sanitizedGitEnv()
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("manual git add symlink failed: %v\n%s", cerr, string(out))
+	}
+
+	_, err = mgrA.Push(ctx, PushOptions{Force: true})
+	forbErr = nil
+	if !errors.As(err, &forbErr) {
+		t.Fatalf("expected ForbiddenTrackedError for manually staged mode-120000 handbook.md, got %v", err)
+	}
+	if len(forbErr.Paths) != 1 || forbErr.Paths[0] != "handbook.md" {
+		t.Fatalf("unexpected ForbiddenTrackedError paths for staged symlink: %+v", forbErr)
+	}
+
+	// Verify bare repo never received any symlink entry.
+	lsCmd := exec.Command("git", "--git-dir", bare, "ls-tree", "-r", "refs/heads/main")
+	lsCmd.Env = sanitizedGitEnv()
+	lsOut, err := lsCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ls-tree bare failed: %v\n%s", err, string(lsOut))
+	}
+	if strings.Contains(string(lsOut), "120000 ") {
+		t.Fatalf("bare repo unexpectedly contains a 120000 symlink:\n%s", string(lsOut))
+	}
+}
+
+func TestRemoteSymlinkBlockedOnPullAndInitialJoin(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+	devB := t.TempDir()
+	attacker := t.TempDir()
+
+	// Seed clean repo from Device A.
+	writeFile(t, devA, "handbook.md", "# Clean Base\n")
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrA.Push(ctx, PushOptions{Message: "base"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attacker clones bare repo directly via raw git and pushes a commit containing a mode-120000 symlink.
+	runRawGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = sanitizedGitEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+	}
+	runRawGit(attacker, "clone", "-b", "main", bare, ".")
+	runRawGit(attacker, "config", "user.name", "attacker")
+	runRawGit(attacker, "config", "user.email", "attacker@example.com")
+	if err := os.MkdirAll(filepath.Join(attacker, "memory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../secrets/key.env", filepath.Join(attacker, "memory", "evil.md")); err != nil {
+		t.Fatal(err)
+	}
+	runRawGit(attacker, "add", "memory/evil.md")
+	runRawGit(attacker, "commit", "-m", "inject remote symlink")
+	runRawGit(attacker, "push", "origin", "refs/heads/main")
+
+	// 1. Established Device A pulls -> MUST reject before checking out or merging the symlink.
+	_, err := mgrA.Pull(ctx, PullOptions{})
+	var forbErr *ForbiddenTrackedError
+	if !errors.As(err, &forbErr) {
+		t.Fatalf("expected ForbiddenTrackedError on normal Pull with remote symlink, got %v", err)
+	}
+	if len(forbErr.Paths) != 1 || forbErr.Paths[0] != "memory/evil.md" {
+		t.Fatalf("unexpected ForbiddenTrackedError paths on Pull: %+v", forbErr)
+	}
+	if _, lerr := os.Lstat(filepath.Join(devA, "memory", "evil.md")); !os.IsNotExist(lerr) {
+		t.Fatalf("remote symlink memory/evil.md must NOT exist in Device A working tree, lstat err=%v", lerr)
+	}
+
+	// 2. Fresh Device B initial join Pull -> MUST reject before checkout.
+	mgrB := NewManager(devB)
+	if _, err := mgrB.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgrB.Pull(ctx, PullOptions{})
+	forbErr = nil
+	if !errors.As(err, &forbErr) {
+		t.Fatalf("expected ForbiddenTrackedError on initialPullFromRemote with remote symlink, got %v", err)
+	}
+	if len(forbErr.Paths) != 1 || forbErr.Paths[0] != "memory/evil.md" {
+		t.Fatalf("unexpected ForbiddenTrackedError paths on initial Pull: %+v", forbErr)
+	}
+	if _, lerr := os.Lstat(filepath.Join(devB, "memory", "evil.md")); !os.IsNotExist(lerr) {
+		t.Fatalf("remote symlink memory/evil.md must NOT exist in Device B working tree, lstat err=%v", lerr)
+	}
+}
+
+func TestPullAutostashExitZeroConflictDetected(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+	devB := t.TempDir()
+
+	writeFile(t, devA, "handbook.md", "line 1\nshared line 2\nline 3\n")
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrA.Push(ctx, PushOptions{Message: "base"}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgrB := NewManager(devB)
+	if _, err := mgrB.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrB.Pull(ctx, PullOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Device B edits line 2 and pushes.
+	writeFile(t, devB, "handbook.md", "line 1\nremote B line 2\nline 3\n")
+	if _, err := mgrB.Push(ctx, PushOptions{Message: "B edit line 2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Device A has an UNCOMMITTED (dirty working tree) edit on line 2 and runs Pull.
+	// Git's `rebase --autostash` / `pull --rebase --autostash` exits 0 on autostash apply conflict!
+	writeFile(t, devA, "handbook.md", "line 1\ndirty local A line 2\nline 3\n")
+
+	_, err := mgrA.Pull(ctx, PullOptions{})
+	var conf *ConflictError
+	if !errors.As(err, &conf) {
+		t.Fatalf("expected ConflictError for autostash exit-0 conflict, got %v", err)
+	}
+	if conf.Mode != "autostash" || len(conf.Files) != 1 || conf.Files[0] != "handbook.md" {
+		t.Fatalf("unexpected ConflictError: %+v", conf)
+	}
+
+	// Both local and remote edits must be preserved in handbook.md (conflict markers).
+	body := readFile(t, devA, "handbook.md")
+	if !strings.Contains(body, "dirty local A line 2") || !strings.Contains(body, "remote B line 2") {
+		t.Fatalf("expected both edits preserved in conflict markers, got:\n%s", body)
+	}
+}
+
+func TestSecretScannerHandlesOver4MiBSingleLineAndFailsClosed(t *testing.T) {
+	// 4.1 MiB single line with a GitHub token appended at the very end (exceeds old 4 MiB bufio.Scanner limit).
+	leakedToken := "ghp_" + "ZxCvBnMaSdFgHjKlQwErTyUiOp1234567890"
+	padSize := 4*1024*1024 + 128*1024 // 4.125 MiB
+	buf := make([]byte, 0, padSize+len(leakedToken)+16)
+	for i := 0; i < padSize; i++ {
+		buf = append(buf, 'a')
+	}
+	buf = append(buf, ' ')
+	buf = append(buf, []byte(leakedToken)...)
+
+	findings := ScanBytes("memory/huge-line.md", buf)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding on 4.1 MiB single line, got %d: %+v", len(findings), findings)
+	}
+	if findings[0].Path != "memory/huge-line.md" || findings[0].Line != 1 || findings[0].Rule != "github-token" {
+		t.Fatalf("unexpected finding on 4.1 MiB line: %+v", findings[0])
+	}
+	if strings.Contains(findings[0].Preview, leakedToken) {
+		t.Fatalf("preview leaked raw token: %q", findings[0].Preview)
+	}
+
+	// ScanReader must also fail closed on read error.
+	if _, err := ScanReader("memory/err.md", failingReader{}); err == nil {
+		t.Fatalf("expected ScanReader to return error on failing reader (fail-closed)")
+	}
+}
+
+func TestPrePushSecretGuardCatchesCleanedUnpushedHistoryCommits(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, devA, "handbook.md", "# Base\n")
+	if _, err := mgrA.Push(ctx, PushOptions{Message: "base"}); err != nil {
+		t.Fatal(err)
+	}
+
+	runRawGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = sanitizedGitEnv()
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Commit 1 (local, unpushed): accidentally commits a file with ghp_ token.
+	leakedToken := "ghp_" + "HistoricalSecretTokenValue0123456789"
+	writeFile(t, devA, "memory/creds.md", "# Notes\ntoken="+leakedToken+"\n")
+	runRawGit(devA, "add", "memory/creds.md")
+	runRawGit(devA, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "oops commit secret")
+	badCommitShort := runRawGit(devA, "rev-parse", "--short=7", "HEAD")
+
+	// Clean up the file in working tree (staged cleanup) -> Push MUST STILL catch Commit 1!
+	writeFile(t, devA, "memory/creds.md", "# Notes\ntoken=REDACTED\n")
+	_, err := mgrA.Push(ctx, PushOptions{Message: "cleanup in working tree"})
+	var secErr *SecretScanError
+	if !errors.As(err, &secErr) {
+		t.Fatalf("expected SecretScanError for historical unpushed commit after working-tree cleanup, got %v", err)
+	}
+	foundCommit := false
+	for _, f := range secErr.Findings {
+		if f.Path == "memory/creds.md" && f.Commit == badCommitShort {
+			foundCommit = true
+		}
+	}
+	if !foundCommit {
+		t.Fatalf("expected finding referencing commit %q, got %+v", badCommitShort, secErr.Findings)
+	}
+	if !strings.Contains(secErr.Error(), badCommitShort) {
+		t.Fatalf("expected SecretScanError.Error() to cite commit %q, got %q", badCommitShort, secErr.Error())
+	}
+
+	// Even if user makes a second local commit removing the secret, Push MUST STILL catch Commit 1!
+	runRawGit(devA, "add", "memory/creds.md")
+	runRawGit(devA, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "clean secret in later commit")
+	_, err = mgrA.Push(ctx, PushOptions{})
+	secErr = nil
+	if !errors.As(err, &secErr) {
+		t.Fatalf("expected SecretScanError for historical unpushed commit after second commit cleanup, got %v", err)
+	}
+	foundCommit = false
+	for _, f := range secErr.Findings {
+		if f.Path == "memory/creds.md" && f.Commit == badCommitShort {
+			foundCommit = true
+		}
+	}
+	if !foundCommit {
+		t.Fatalf("expected finding referencing commit %q after 2nd commit, got %+v", badCommitShort, secErr.Findings)
+	}
+
+	// Verify bare repo never received memory/creds.md.
+	pushed := bareFiles(t, bare, "main")
+	if pushed["memory/creds.md"] {
+		t.Fatalf("memory/creds.md leaked to bare repo despite secret in unpushed history!")
+	}
+
+	// Also verify initial-push case (no remote branch exists yet): commit 1 has secret, commit 2 deletes it.
+	bare2 := initBareRepo(t)
+	devFresh := t.TempDir()
+	mgrFresh := NewManager(devFresh)
+	if _, err := mgrFresh.Init(ctx, InitOptions{RemoteURL: bare2}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, devFresh, "memory/first.md", "secret="+leakedToken+"\n")
+	runRawGit(devFresh, "add", ".gitignore", "memory/first.md")
+	runRawGit(devFresh, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "initial secret")
+	firstBad := runRawGit(devFresh, "rev-parse", "--short=7", "HEAD")
+	runRawGit(devFresh, "rm", "memory/first.md")
+	runRawGit(devFresh, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "delete secret")
+
+	_, err = mgrFresh.Push(ctx, PushOptions{})
+	secErr = nil
+	if !errors.As(err, &secErr) {
+		t.Fatalf("expected SecretScanError on initial push with deleted secret in history, got %v", err)
+	}
+	if len(secErr.Findings) == 0 || secErr.Findings[0].Commit != firstBad {
+		t.Fatalf("expected finding for initial bad commit %q, got %+v", firstBad, secErr.Findings)
+	}
+}
+
+func TestSyncDryRunRefusesWithoutModifyingWorkingTree(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+	devB := t.TempDir()
+
+	writeFile(t, devA, "handbook.md", "v1\n")
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrA.Push(ctx, PushOptions{Message: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgrB := NewManager(devB)
+	if _, err := mgrB.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrB.Pull(ctx, PullOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, devB, "handbook.md", "v2 from B\n")
+	if _, err := mgrB.Push(ctx, PushOptions{Message: "v2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bidirectional Sync with DryRun=true MUST fail and MUST NOT pull v2 into Device A.
+	if _, err := mgrA.Sync(ctx, SyncOptions{DryRun: true}); err == nil {
+		t.Fatalf("expected Sync(DryRun: true) to return error")
+	}
+	if got := readFile(t, devA, "handbook.md"); got != "v1\n" {
+		t.Fatalf("Sync(DryRun: true) modified working tree! handbook.md = %q, want %q", got, "v1\n")
+	}
+}
+
+func TestInvalidBranchNameBlockedOnPushAndPull(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	// Manually point HEAD to an invalid leading-dash branch name.
+	if err := os.WriteFile(filepath.Join(devA, ".git", "HEAD"), []byte("ref: refs/heads/-evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgrA.Push(ctx, PushOptions{}); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("expected invalid branch error on Push, got %v", err)
+	}
+	if _, err := mgrA.Pull(ctx, PullOptions{}); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("expected invalid branch error on Pull, got %v", err)
+	}
+}
+
+func TestInitialPullCheckoutFailurePreservesGitignore(t *testing.T) {
+	ctx := context.Background()
+	bare := initBareRepo(t)
+	devA := t.TempDir()
+	devB := t.TempDir()
+
+	writeFile(t, devA, "handbook.md", "# Remote Handbook\n")
+	mgrA := NewManager(devA)
+	if _, err := mgrA.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrA.Push(ctx, PushOptions{Message: "init"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Device B initializes sync (writes .gitignore) and has a directory colliding with remote file `handbook.md`
+	// so `git checkout -B` fails after removing identical `.gitignore`.
+	mgrB := NewManager(devB)
+	if _, err := mgrB.Init(ctx, InitOptions{RemoteURL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(devB, "handbook.md", "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(devB, "handbook.md", "nested", "keep.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgrB.Pull(ctx, PullOptions{}); err == nil {
+		t.Fatalf("expected initial Pull checkout to fail when handbook.md is a non-empty directory")
+	}
+	gotGitignore, err := os.ReadFile(filepath.Join(devB, ".gitignore"))
+	if err != nil {
+		t.Fatalf(".gitignore was lost after failed initial checkout: %v", err)
+	}
+	if string(gotGitignore) != WhitelistGitignoreContent {
+		t.Fatalf(".gitignore content corrupted after failed initial checkout")
+	}
+}

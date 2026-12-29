@@ -72,13 +72,17 @@ func (e *NotInitializedError) Error() string {
 	return fmt.Sprintf("curia sync is not initialized in %s (run `curia sync init <remote-url>` first)", e.Home)
 }
 
-// ForbiddenTrackedError indicates forbidden/non-whitelist paths are tracked or staged in git.
+// ForbiddenTrackedError indicates forbidden/non-whitelist or symlink paths are tracked, staged, or present.
 type ForbiddenTrackedError struct {
-	Home  string
-	Paths []string
+	Home   string
+	Paths  []string
+	Reason string
 }
 
 func (e *ForbiddenTrackedError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("refusing to sync %s: %s", e.Reason, strings.Join(e.Paths, ", "))
+	}
 	return fmt.Sprintf("refusing to sync forbidden/non-whitelist tracked paths: %s", strings.Join(e.Paths, ", "))
 }
 
@@ -88,6 +92,17 @@ type SecretScanError struct {
 }
 
 func (e *SecretScanError) Error() string {
+	var commits []string
+	seen := map[string]bool{}
+	for _, f := range e.Findings {
+		if f.Commit != "" && !seen[f.Commit] {
+			seen[f.Commit] = true
+			commits = append(commits, f.Commit)
+		}
+	}
+	if len(commits) > 0 {
+		return fmt.Sprintf("pre-push secret guard blocked push: %d sensitive pattern(s) detected (in commit(s): %s)", len(e.Findings), strings.Join(commits, ", "))
+	}
 	return fmt.Sprintf("pre-push secret guard blocked commit: %d sensitive pattern(s) detected", len(e.Findings))
 }
 
@@ -398,9 +413,11 @@ func (m *Manager) conflictState(ctx context.Context) (mode string, files []strin
 	} else if _, err := os.Stat(filepath.Join(gitDir, "MERGE_HEAD")); err == nil {
 		mode = "merge"
 	}
-	if out, err := m.runGit(ctx, "diff", "--name-only", "--diff-filter=U"); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(out.stdout), "\n") {
-			if p := strings.TrimSpace(line); p != "" {
+	if out, err := m.runGit(ctx, "diff", "--name-only", "--diff-filter=U", "-z"); err == nil && out.stdout != "" {
+		seen := map[string]bool{}
+		for _, p := range strings.Split(out.stdout, "\x00") {
+			if p != "" && !seen[p] {
+				seen[p] = true
 				files = append(files, p)
 			}
 		}
@@ -455,29 +472,159 @@ func (m *Manager) trackedFiles(ctx context.Context) ([]string, error) {
 }
 
 func (m *Manager) findForbiddenTracked(ctx context.Context) ([]string, error) {
-	tracked, err := m.trackedFiles(ctx)
+	bad, _, err := m.findForbiddenTrackedDetailed(ctx)
+	return bad, err
+}
+
+func (m *Manager) findForbiddenTrackedDetailed(ctx context.Context) (paths []string, hasSymlink bool, err error) {
+	out, err := m.runGit(ctx, "ls-files", "-s", "-z")
 	if err != nil {
-		return nil, err
+		return nil, false, fmt.Errorf("inspect git index (ls-files -s): %w (%s)", err, strings.TrimSpace(out.stderr))
 	}
 	seen := map[string]bool{}
-	var bad []string
-	for _, p := range tracked {
-		if !IsAllowedPath(p) && !seen[p] {
-			seen[p] = true
-			bad = append(bad, p)
+	for _, entry := range strings.Split(out.stdout, "\x00") {
+		if entry == "" {
+			continue
 		}
-	}
-	// Also check staged paths in index (e.g. manually staged on unborn HEAD).
-	if out, err := m.runGit(ctx, "diff", "--cached", "--name-only", "-z"); err == nil && out.stdout != "" {
-		for _, p := range strings.Split(out.stdout, "\x00") {
-			if p != "" && !IsAllowedPath(p) && !seen[p] {
+		meta, p, ok := strings.Cut(entry, "\t")
+		if !ok || p == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		mode := ""
+		if len(fields) > 0 {
+			mode = fields[0]
+		}
+		isSym := mode == "120000"
+		isNonRegular := mode != "100644" && mode != "100755"
+		if isSym || isNonRegular || !IsAllowedPath(p) {
+			if isSym {
+				hasSymlink = true
+			}
+			if !seen[p] {
 				seen[p] = true
-				bad = append(bad, p)
+				paths = append(paths, p)
 			}
 		}
 	}
-	sort.Strings(bad)
-	return bad, nil
+	sort.Strings(paths)
+	return paths, hasSymlink, nil
+}
+
+func (m *Manager) checkTreeForSymlinks(ctx context.Context, ref string) error {
+	out, err := m.runGit(ctx, "ls-tree", "-r", "-z", ref)
+	if err != nil {
+		return fmt.Errorf("inspect remote tree %q for symlinks: %w (%s)", ref, err, strings.TrimSpace(out.stderr))
+	}
+	seen := map[string]bool{}
+	var symlinks []string
+	for _, entry := range strings.Split(out.stdout, "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, p, ok := strings.Cut(entry, "\t")
+		if !ok || p == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) > 0 && fields[0] == "120000" {
+			if !seen[p] {
+				seen[p] = true
+				symlinks = append(symlinks, p)
+			}
+		}
+	}
+	if len(symlinks) > 0 {
+		sort.Strings(symlinks)
+		return &ForbiddenTrackedError{
+			Home:   m.Home,
+			Paths:  symlinks,
+			Reason: "remote symlink path(s) (mode 120000)",
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkWhitelistSymlinks() error {
+	seen := map[string]bool{}
+	var symlinks []string
+	recordSymlink := func(rel string) {
+		norm := NormalizeRelPath(rel)
+		if !seen[norm] {
+			seen[norm] = true
+			symlinks = append(symlinks, norm)
+		}
+	}
+
+	// Check every whitelisted root path and all parent directories within $CURIA_HOME.
+	for _, p := range WhitelistedRootFiles {
+		parts := strings.Split(NormalizeRelPath(p), "/")
+		cur := ""
+		for _, seg := range parts {
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = cur + "/" + seg
+			}
+			fi, err := os.Lstat(filepath.Join(m.Home, filepath.FromSlash(cur)))
+			if err != nil {
+				if os.IsNotExist(err) {
+					break
+				}
+				return fmt.Errorf("lstat %s: %w", cur, err)
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				recordSymlink(cur)
+				break
+			}
+		}
+	}
+
+	// Check memory/ itself and walk every entry with os.Lstat (blocking both directory and file symlinks).
+	memDir := filepath.Join(m.Home, "memory")
+	if fi, err := os.Lstat(memDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			recordSymlink("memory")
+		} else if fi.IsDir() {
+			walkErr := filepath.WalkDir(memDir, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					return werr
+				}
+				rel, rerr := filepath.Rel(m.Home, p)
+				if rerr != nil {
+					return rerr
+				}
+				norm := NormalizeRelPath(rel)
+				lfi, lerr := os.Lstat(p)
+				if lerr != nil {
+					return lerr
+				}
+				if lfi.Mode()&os.ModeSymlink != 0 {
+					recordSymlink(norm)
+					return nil
+				}
+				if lfi.IsDir() && norm != "memory" && IsHardExcluded(norm+"/placeholder.md") {
+					return filepath.SkipDir
+				}
+				return nil
+			})
+			if walkErr != nil {
+				return fmt.Errorf("scan memory/ for symlinks: %w", walkErr)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("lstat memory: %w", err)
+	}
+
+	if len(symlinks) > 0 {
+		sort.Strings(symlinks)
+		return &ForbiddenTrackedError{
+			Home:   m.Home,
+			Paths:  symlinks,
+			Reason: "symlink path(s)",
+		}
+	}
+	return nil
 }
 
 func (m *Manager) collectWhitelistFiles() ([]FileOverview, bool, int) {
@@ -486,13 +633,33 @@ func (m *Manager) collectWhitelistFiles() ([]FileOverview, bool, int) {
 	handbookPresent := false
 	memoryCount := 0
 
+	hasSymlinkParent := func(rel string) bool {
+		parts := strings.Split(NormalizeRelPath(rel), "/")
+		cur := ""
+		for _, seg := range parts {
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = cur + "/" + seg
+			}
+			fi, err := os.Lstat(filepath.Join(m.Home, filepath.FromSlash(cur)))
+			if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+				return true
+			}
+		}
+		return false
+	}
+
 	addFile := func(rel string) {
 		rel = NormalizeRelPath(rel)
 		if seen[rel] || !IsAllowedPath(rel) || rel == ".gitignore" {
 			return
 		}
-		st, err := os.Stat(filepath.Join(m.Home, filepath.FromSlash(rel)))
-		if err != nil || st.IsDir() {
+		if hasSymlinkParent(rel) {
+			return
+		}
+		st, err := os.Lstat(filepath.Join(m.Home, filepath.FromSlash(rel)))
+		if err != nil || !st.Mode().IsRegular() {
 			return
 		}
 		seen[rel] = true
@@ -513,32 +680,42 @@ func (m *Manager) collectWhitelistFiles() ([]FileOverview, bool, int) {
 	}
 
 	memDir := filepath.Join(m.Home, "memory")
-	_ = filepath.WalkDir(memDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, rerr := filepath.Rel(m.Home, p)
-		if rerr != nil {
-			return nil
-		}
-		norm := NormalizeRelPath(rel)
-		if d.IsDir() {
-			if norm != "memory" && IsHardExcluded(norm+"/placeholder.md") {
-				return filepath.SkipDir
+	if mfi, merr := os.Lstat(memDir); merr == nil && mfi.IsDir() && mfi.Mode()&os.ModeSymlink == 0 {
+		_ = filepath.WalkDir(memDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			rel, rerr := filepath.Rel(m.Home, p)
+			if rerr != nil {
+				return nil
+			}
+			norm := NormalizeRelPath(rel)
+			if d.IsDir() {
+				if norm != "memory" && IsHardExcluded(norm+"/placeholder.md") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if IsAllowedPath(norm) {
+				addFile(norm)
 			}
 			return nil
-		}
-		if IsAllowedPath(norm) {
-			addFile(norm)
-		}
-		return nil
-	})
+		})
+	}
 
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	return files, handbookPresent, memoryCount
 }
 
 func (m *Manager) stageWhitelist(ctx context.Context) error {
+	// Security: block all symlinks under whitelisted paths and memory/ before staging.
+	if err := m.checkWhitelistSymlinks(); err != nil {
+		return err
+	}
+
 	tracked, err := m.trackedFiles(ctx)
 	if err != nil {
 		return err
@@ -554,11 +731,11 @@ func (m *Manager) stageWhitelist(ctx context.Context) error {
 
 	var pathspecs []string
 	for _, p := range WhitelistedRootFiles {
-		if _, serr := os.Stat(filepath.Join(m.Home, filepath.FromSlash(p))); serr == nil || trackedSet[p] {
+		if _, serr := os.Lstat(filepath.Join(m.Home, filepath.FromSlash(p))); serr == nil || trackedSet[p] {
 			pathspecs = append(pathspecs, p)
 		}
 	}
-	if _, serr := os.Stat(filepath.Join(m.Home, "memory")); serr == nil || hasTrackedMemory {
+	if _, serr := os.Lstat(filepath.Join(m.Home, "memory")); serr == nil || hasTrackedMemory {
 		pathspecs = append(pathspecs, "memory")
 	}
 	if len(pathspecs) == 0 {
@@ -714,8 +891,11 @@ func (m *Manager) Init(ctx context.Context, opts InitOptions) (*InitResult, erro
 			res.UpdatedRemote = true
 		}
 	} else {
-		if out, err := m.runGit(ctx, "remote", "add", "origin", remoteURL); err != nil {
-			return nil, fmt.Errorf("add origin remote: %s", strings.TrimSpace(firstNonEmpty(out.stderr, err.Error())))
+		if out, err := m.runGit(ctx, "remote", "add", "--", "origin", remoteURL); err != nil {
+			// Fallback for older git versions that don't accept `--` in `remote add`; URL is already validated not to start with `-`.
+			if out2, err2 := m.runGit(ctx, "remote", "add", "origin", remoteURL); err2 != nil {
+				return nil, fmt.Errorf("add origin remote: %s", strings.TrimSpace(firstNonEmpty(out2.stderr, out.stderr, err2.Error())))
+			}
 		}
 		res.UpdatedRemote = true
 	}
@@ -831,6 +1011,9 @@ func (m *Manager) Push(ctx context.Context, opts PushOptions) (*PushResult, erro
 		return nil, &NotInitializedError{Home: m.Home}
 	}
 	branch := m.currentBranch(ctx)
+	if err := ValidateBranchName(branch); err != nil {
+		return nil, fmt.Errorf("invalid current branch: %w", err)
+	}
 
 	if mode, conflicts := m.conflictState(ctx); mode != "" || len(conflicts) > 0 {
 		return nil, &ConflictError{Home: m.Home, Branch: branch, Mode: mode, Files: conflicts}
@@ -840,24 +1023,45 @@ func (m *Manager) Push(ctx context.Context, opts PushOptions) (*PushResult, erro
 		return nil, fmt.Errorf("ensure whitelist .gitignore: %w", err)
 	}
 
-	// Hard security check: refuse if any forbidden path is already tracked or staged.
-	if bad, err := m.findForbiddenTracked(ctx); err != nil {
+	// Hard security check: refuse if any forbidden path or symlink (mode 120000) is tracked or staged (never bypassed by --force).
+	if bad, hasSym, err := m.findForbiddenTrackedDetailed(ctx); err != nil {
 		return nil, err
 	} else if len(bad) > 0 {
-		return nil, &ForbiddenTrackedError{Home: m.Home, Paths: bad}
+		reason := ""
+		if hasSym {
+			reason = "symlink or forbidden tracked path(s)"
+		}
+		return nil, &ForbiddenTrackedError{Home: m.Home, Paths: bad, Reason: reason}
 	}
 
 	if err := m.stageWhitelist(ctx); err != nil {
 		return nil, err
 	}
 
-	// Defense-in-depth: re-verify index strictly contains allowed paths only.
-	if bad, err := m.findForbiddenTracked(ctx); err != nil {
+	// Defense-in-depth: re-verify index strictly contains regular whitelisted files only (no symlinks / forbidden paths).
+	if bad, hasSym, err := m.findForbiddenTrackedDetailed(ctx); err != nil {
 		m.unstageAll(ctx)
 		return nil, err
 	} else if len(bad) > 0 {
 		m.unstageAll(ctx)
-		return nil, &ForbiddenTrackedError{Home: m.Home, Paths: bad}
+		reason := ""
+		if hasSym {
+			reason = "symlink or forbidden tracked path(s)"
+		}
+		return nil, &ForbiddenTrackedError{Home: m.Home, Paths: bad, Reason: reason}
+	}
+
+	// Also reject unpushed commits that introduce symlinks (mode 120000) or forbidden paths (never bypassed by --force).
+	if bad, hasSym, err := m.findUnpushedForbidden(ctx, branch); err != nil {
+		m.unstageAll(ctx)
+		return nil, err
+	} else if len(bad) > 0 {
+		m.unstageAll(ctx)
+		reason := "forbidden path(s) in unpushed commit(s)"
+		if hasSym {
+			reason = "symlink path(s) (mode 120000) in unpushed commit(s)"
+		}
+		return nil, &ForbiddenTrackedError{Home: m.Home, Paths: bad, Reason: reason}
 	}
 
 	staged, err := m.stagedChanges(ctx)
@@ -865,7 +1069,7 @@ func (m *Manager) Push(ctx context.Context, opts PushOptions) (*PushResult, erro
 		return nil, err
 	}
 
-	// Pre-push secret & size scan over staged files (and any unpushed files).
+	// Pre-push secret & size scan over staged files AND all unpushed commits.
 	findings, oversized, err := m.scanPendingPush(ctx, branch, staged)
 	if err != nil {
 		m.unstageAll(ctx)
@@ -921,7 +1125,7 @@ func (m *Manager) Push(ctx context.Context, opts PushOptions) (*PushResult, erro
 		res.CommitHash = m.headHash(ctx)
 	}
 
-	pushOut, pushErr := m.runGit(ctx, "push", "-u", "origin", branch)
+	pushOut, pushErr := m.runGit(ctx, "push", "-u", "origin", "refs/heads/"+branch)
 	if pushErr != nil {
 		combined := strings.TrimSpace(pushOut.stderr + "\n" + pushOut.stdout)
 		if isNonFastForward(combined) {
@@ -940,10 +1144,106 @@ func (m *Manager) Push(ctx context.Context, opts PushOptions) (*PushResult, erro
 	return res, nil
 }
 
+type commitBlobEntry struct {
+	commitSHA string
+	shortSHA  string
+	newMode   string
+	blobSHA   string
+	path      string
+}
+
+func (m *Manager) unpushedCommitBlobs(ctx context.Context, branch string) ([]commitBlobEntry, error) {
+	if !m.hasCommits(ctx) {
+		return nil, nil
+	}
+	revRange := "HEAD"
+	if m.remoteBranchExists(ctx, branch) {
+		revRange = "refs/remotes/origin/" + branch + "..HEAD"
+	}
+	revOut, err := m.runGit(ctx, "rev-list", "--reverse", revRange)
+	if err != nil {
+		return nil, fmt.Errorf("list unpushed commits (%s): %w (%s)", revRange, err, strings.TrimSpace(revOut.stderr))
+	}
+	var commits []string
+	for _, line := range strings.Split(strings.TrimSpace(revOut.stdout), "\n") {
+		if sha := strings.TrimSpace(line); sha != "" {
+			commits = append(commits, sha)
+		}
+	}
+	if len(commits) == 0 {
+		return nil, nil
+	}
+
+	var entries []commitBlobEntry
+	for _, sha := range commits {
+		shortSHA := sha
+		if len(shortSHA) > 7 {
+			shortSHA = shortSHA[:7]
+		}
+		dtOut, err := m.runGit(ctx, "diff-tree", "-m", "--root", "-r", "--raw", "-z", "--no-commit-id", "--no-renames", "--diff-filter=ACMT", sha)
+		if err != nil {
+			return nil, fmt.Errorf("inspect unpushed commit %s: %w (%s)", shortSHA, err, strings.TrimSpace(dtOut.stderr))
+		}
+		if dtOut.stdout == "" {
+			continue
+		}
+		tokens := strings.Split(dtOut.stdout, "\x00")
+		for i := 0; i+1 < len(tokens); {
+			meta := tokens[i]
+			if meta == "" {
+				i++
+				continue
+			}
+			p := tokens[i+1]
+			i += 2
+			fields := strings.Fields(strings.TrimPrefix(meta, ":"))
+			if len(fields) < 5 {
+				continue
+			}
+			newMode := fields[1]
+			newSHA := fields[3]
+			if newMode == "000000" || newSHA == "" {
+				continue
+			}
+			entries = append(entries, commitBlobEntry{
+				commitSHA: sha,
+				shortSHA:  shortSHA,
+				newMode:   newMode,
+				blobSHA:   newSHA,
+				path:      p,
+			})
+		}
+	}
+	return entries, nil
+}
+
+func (m *Manager) findUnpushedForbidden(ctx context.Context, branch string) (paths []string, hasSymlink bool, err error) {
+	entries, err := m.unpushedCommitBlobs(ctx, branch)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := map[string]bool{}
+	for _, en := range entries {
+		isSym := en.newMode == "120000"
+		isNonRegular := en.newMode != "100644" && en.newMode != "100755"
+		if isSym || isNonRegular || !IsAllowedPath(en.path) {
+			if isSym {
+				hasSymlink = true
+			}
+			if !seen[en.path] {
+				seen[en.path] = true
+				paths = append(paths, en.path)
+			}
+		}
+	}
+	sort.Strings(paths)
+	return paths, hasSymlink, nil
+}
+
 func (m *Manager) scanPendingPush(ctx context.Context, branch string, staged []FileChange) ([]SecretFinding, []OversizedFile, error) {
 	var findings []SecretFinding
 	var oversized []OversizedFile
-	scanned := map[string]bool{}
+	scannedBlobs := map[string]bool{}
 
 	for _, ch := range staged {
 		if ch.Status == "D" || ch.Path == ".gitignore" {
@@ -953,42 +1253,42 @@ func (m *Manager) scanPendingPush(ctx context.Context, branch string, staged []F
 		if err != nil {
 			return nil, nil, fmt.Errorf("read staged %s for secret scan: %w", ch.Path, err)
 		}
-		scanned[ch.Path] = true
+		if shaOut, serr := m.runGit(ctx, "rev-parse", "--verify", ":"+ch.Path); serr == nil {
+			if blobSHA := strings.TrimSpace(shaOut.stdout); blobSHA != "" {
+				scannedBlobs[blobSHA] = true
+			}
+		}
 		if int64(len(data)) > MaxSyncedFileBytes {
 			oversized = append(oversized, OversizedFile{Path: ch.Path, Size: int64(len(data))})
 		}
 		findings = append(findings, ScanBytes(ch.Path, data)...)
 	}
 
-	// Also scan files modified in unpushed local commits ahead of origin/<branch>.
-	if m.hasCommits(ctx) {
-		var unpushedPaths []string
-		if m.remoteBranchExists(ctx, branch) {
-			if out, err := m.runGit(ctx, "diff", "--name-only", "--diff-filter=ACMR", "-z", "refs/remotes/origin/"+branch+"..HEAD"); err == nil && out.stdout != "" {
-				for _, p := range strings.Split(out.stdout, "\x00") {
-					if p != "" {
-						unpushedPaths = append(unpushedPaths, p)
-					}
-				}
-			}
-		} else {
-			if tracked, err := m.trackedFiles(ctx); err == nil {
-				unpushedPaths = tracked
-			}
+	// Scan EVERY blob introduced or modified across ALL unpushed commits (origin/<branch>..HEAD,
+	// or full HEAD history on initial push), fail-closed on any read error so secrets in earlier
+	// unpushed commits can never slip past even if cleaned up in a later commit or working tree.
+	entries, err := m.unpushedCommitBlobs(ctx, branch)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, en := range entries {
+		if en.path == ".gitignore" || en.newMode == "160000" {
+			continue
 		}
-		for _, p := range unpushedPaths {
-			if scanned[p] || p == ".gitignore" {
-				continue
-			}
-			data, err := m.runGitBytes(ctx, "show", "HEAD:"+p)
-			if err != nil {
-				continue
-			}
-			scanned[p] = true
-			if int64(len(data)) > MaxSyncedFileBytes {
-				oversized = append(oversized, OversizedFile{Path: p, Size: int64(len(data))})
-			}
-			findings = append(findings, ScanBytes(p, data)...)
+		if scannedBlobs[en.blobSHA] {
+			continue
+		}
+		data, err := m.runGitBytes(ctx, "cat-file", "blob", en.blobSHA)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read blob %s (%s at commit %s) for secret scan: %w", en.blobSHA, en.path, en.shortSHA, err)
+		}
+		scannedBlobs[en.blobSHA] = true
+		if int64(len(data)) > MaxSyncedFileBytes {
+			oversized = append(oversized, OversizedFile{Path: en.path, Size: int64(len(data))})
+		}
+		for _, f := range ScanBytes(en.path, data) {
+			f.Commit = en.shortSHA
+			findings = append(findings, f)
 		}
 	}
 
@@ -1011,6 +1311,9 @@ func (m *Manager) Pull(ctx context.Context, opts PullOptions) (*PullResult, erro
 		return nil, &NotInitializedError{Home: m.Home}
 	}
 	branch := m.currentBranch(ctx)
+	if err := ValidateBranchName(branch); err != nil {
+		return nil, fmt.Errorf("invalid current branch: %w", err)
+	}
 
 	if mode, conflicts := m.conflictState(ctx); mode != "" || len(conflicts) > 0 {
 		return nil, &ConflictError{Home: m.Home, Branch: branch, Mode: mode, Files: conflicts}
@@ -1040,6 +1343,13 @@ func (m *Manager) Pull(ctx context.Context, opts PullOptions) (*PullResult, erro
 		return res, nil
 	}
 
+	// Hard security check: inspect the fetched remote tree for symlinks (mode 120000)
+	// BEFORE checking out, rebasing, or merging any remote content into $CURIA_HOME.
+	remoteRef := "refs/remotes/origin/" + branch
+	if err := m.checkTreeForSymlinks(ctx, remoteRef); err != nil {
+		return nil, err
+	}
+
 	// Case 1: Local repo has no commits yet (e.g. second device joining sync).
 	if !m.hasCommits(ctx) {
 		if err := m.initialPullFromRemote(ctx, branch, useRebase); err != nil {
@@ -1053,28 +1363,30 @@ func (m *Manager) Pull(ctx context.Context, opts PullOptions) (*PullResult, erro
 	}
 
 	// Case 2: Normal pull on an established local repo.
+	// Integrate the exact fetched remoteRef we just audited (eliminating any TOCTOU re-fetch).
 	res.BeforeHash = m.headHash(ctx)
 
 	var pullArgs []string
 	pullArgs = append(pullArgs, m.gitIdentityArgs(ctx)...)
 	if useRebase {
-		pullArgs = append(pullArgs, "pull", "--rebase", "--autostash", "origin", branch)
+		pullArgs = append(pullArgs, "rebase", "--autostash", remoteRef)
 	} else {
-		pullArgs = append(pullArgs, "pull", "--no-rebase", "origin", branch)
+		pullArgs = append(pullArgs, "merge", remoteRef)
 	}
 
 	pullOut, pullErr := m.runGit(ctx, pullArgs...)
-	if pullErr != nil {
-		mode, conflicts := m.conflictState(ctx)
-		if mode != "" || len(conflicts) > 0 {
-			return nil, &ConflictError{
-				Home:   m.Home,
-				Branch: branch,
-				Mode:   mode,
-				Files:  conflicts,
-				Detail: strings.TrimSpace(firstNonEmpty(pullOut.stderr, pullOut.stdout)),
-			}
+	// Check conflict state unconditionally: `git rebase --autostash` / `git pull --rebase --autostash`
+	// can exit 0 even when re-applying the autostash leaves unmerged conflict entries!
+	if mode, conflicts := m.conflictState(ctx); mode != "" || len(conflicts) > 0 {
+		return nil, &ConflictError{
+			Home:   m.Home,
+			Branch: branch,
+			Mode:   mode,
+			Files:  conflicts,
+			Detail: strings.TrimSpace(firstNonEmpty(pullOut.stderr, pullOut.stdout)),
 		}
+	}
+	if pullErr != nil {
 		combined := strings.TrimSpace(pullOut.stderr + "\n" + pullOut.stdout)
 		if strings.Contains(strings.ToLower(combined), "untracked working tree files would be overwritten") {
 			return nil, &ConflictError{
@@ -1098,6 +1410,10 @@ func (m *Manager) Pull(ctx context.Context, opts PullOptions) (*PullResult, erro
 
 func (m *Manager) initialPullFromRemote(ctx context.Context, branch string, useRebase bool) error {
 	remoteRef := "refs/remotes/origin/" + branch
+	if err := m.checkTreeForSymlinks(ctx, remoteRef); err != nil {
+		return err
+	}
+
 	out, err := m.runGit(ctx, "ls-tree", "-r", "--name-only", "-z", remoteRef)
 	if err != nil {
 		return fmt.Errorf("inspect remote branch %q: %w", branch, err)
@@ -1113,6 +1429,13 @@ func (m *Manager) initialPullFromRemote(ctx context.Context, branch string, useR
 	var differingLocal []string
 	for _, rf := range remoteFiles {
 		full := filepath.Join(m.Home, filepath.FromSlash(rf))
+		fi, lerr := os.Lstat(full)
+		if lerr != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return &ForbiddenTrackedError{Home: m.Home, Paths: []string{rf}, Reason: "symlink path(s)"}
+		}
 		localBytes, rerr := os.ReadFile(full)
 		if rerr != nil {
 			continue
@@ -1131,11 +1454,33 @@ func (m *Manager) initialPullFromRemote(ctx context.Context, branch string, useR
 
 	// If no user files collide with different content, clean checkout preserves any
 	// non-overlapping local files untouched and tracks origin/<branch>.
+	// Back up any removed files (especially .gitignore) so checkout failure never loses them.
 	if len(differingLocal) == 0 {
-		for _, p := range identicalLocal {
-			_ = os.Remove(filepath.Join(m.Home, filepath.FromSlash(p)))
+		type fileBackup struct {
+			full string
+			data []byte
+			perm os.FileMode
 		}
-		if coOut, coErr := m.runGit(ctx, "checkout", "-B", branch, "--track", "origin/"+branch); coErr != nil {
+		backups := make([]fileBackup, 0, len(identicalLocal))
+		for _, p := range identicalLocal {
+			full := filepath.Join(m.Home, filepath.FromSlash(p))
+			fi, serr := os.Lstat(full)
+			if serr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			data, rerr := os.ReadFile(full)
+			if rerr != nil {
+				continue
+			}
+			backups = append(backups, fileBackup{full: full, data: data, perm: fi.Mode().Perm()})
+			_ = os.Remove(full)
+		}
+		if coOut, coErr := m.runGit(ctx, "checkout", "-B", branch, "--track", remoteRef); coErr != nil {
+			for _, bk := range backups {
+				_ = os.MkdirAll(filepath.Dir(bk.full), 0o700)
+				_ = os.WriteFile(bk.full, bk.data, bk.perm)
+			}
+			_, _ = EnsureGitignore(m.Home)
 			return fmt.Errorf("initial checkout of %q failed: %s", branch, strings.TrimSpace(firstNonEmpty(coOut.stderr, coErr.Error())))
 		}
 		return nil
@@ -1147,6 +1492,17 @@ func (m *Manager) initialPullFromRemote(ctx context.Context, branch string, useR
 	if err := m.stageWhitelist(ctx); err != nil {
 		return err
 	}
+	if bad, hasSym, err := m.findForbiddenTrackedDetailed(ctx); err != nil {
+		m.unstageAll(ctx)
+		return err
+	} else if len(bad) > 0 {
+		m.unstageAll(ctx)
+		reason := ""
+		if hasSym {
+			reason = "symlink or forbidden tracked path(s)"
+		}
+		return &ForbiddenTrackedError{Home: m.Home, Paths: bad, Reason: reason}
+	}
 	commitArgs := append(m.gitIdentityArgs(ctx), "commit", "-m",
 		fmt.Sprintf("curia sync: local state on %s before initial pull", m.hostname()))
 	if cOut, cErr := m.runGit(ctx, commitArgs...); cErr != nil {
@@ -1156,22 +1512,21 @@ func (m *Manager) initialPullFromRemote(ctx context.Context, branch string, useR
 	var integrateArgs []string
 	integrateArgs = append(integrateArgs, m.gitIdentityArgs(ctx)...)
 	if useRebase {
-		integrateArgs = append(integrateArgs, "rebase", "origin/"+branch)
+		integrateArgs = append(integrateArgs, "rebase", remoteRef)
 	} else {
-		integrateArgs = append(integrateArgs, "merge", "--allow-unrelated-histories", "origin/"+branch)
+		integrateArgs = append(integrateArgs, "merge", "--allow-unrelated-histories", remoteRef)
 	}
 	iOut, iErr := m.runGit(ctx, integrateArgs...)
-	if iErr != nil {
-		mode, conflicts := m.conflictState(ctx)
-		if mode != "" || len(conflicts) > 0 {
-			return &ConflictError{
-				Home:   m.Home,
-				Branch: branch,
-				Mode:   mode,
-				Files:  conflicts,
-				Detail: strings.TrimSpace(firstNonEmpty(iOut.stderr, iOut.stdout)),
-			}
+	if mode, conflicts := m.conflictState(ctx); mode != "" || len(conflicts) > 0 {
+		return &ConflictError{
+			Home:   m.Home,
+			Branch: branch,
+			Mode:   mode,
+			Files:  conflicts,
+			Detail: strings.TrimSpace(firstNonEmpty(iOut.stderr, iOut.stdout)),
 		}
+	}
+	if iErr != nil {
 		return fmt.Errorf("integrate remote branch %q: %s", branch, strings.TrimSpace(firstNonEmpty(iOut.stderr, iOut.stdout, iErr.Error())))
 	}
 	_, _ = m.runGit(ctx, "branch", "--set-upstream-to=origin/"+branch, branch)
@@ -1207,14 +1562,18 @@ func extractOverwrittenUntracked(msg string) []string {
 }
 
 // Sync performs bidirectional synchronization (`Pull` followed by `Push`).
+// DryRun is refused because Pull modifies the working tree; use `Push` with `DryRun: true` instead.
 func (m *Manager) Sync(ctx context.Context, opts SyncOptions) (*SyncResult, error) {
+	if opts.DryRun {
+		return nil, fmt.Errorf("--dry-run is only supported for `curia sync push --dry-run` (bidirectional sync pulls remote commits into the working tree)")
+	}
 	pullRes, err := m.Pull(ctx, PullOptions{Rebase: opts.Rebase})
 	if err != nil {
 		return &SyncResult{Pull: pullRes}, err
 	}
 	pushRes, err := m.Push(ctx, PushOptions{
 		Message: opts.Message,
-		DryRun:  opts.DryRun,
+		DryRun:  false,
 		Force:   opts.Force,
 	})
 	return &SyncResult{

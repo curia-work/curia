@@ -323,6 +323,20 @@ func runSyncBidirectional(args []string) int {
 
 	home := config.DefaultHome()
 	cfg := config.Load(home)
+
+	if pa.bools["dry-run"] {
+		err := errors.New(cfg.Tr(
+			"`--dry-run` 仅支持 `curia sync push --dry-run`（双向 `curia sync` 会先执行 pull 修改工作区，不支持 dry-run）。",
+			"--dry-run is only supported for `curia sync push --dry-run` (bidirectional `curia sync` pulls into the working tree and cannot dry-run).",
+		))
+		if pa.bools["json"] {
+			printSyncErrorJSON(err)
+			return 2
+		}
+		fmt.Fprintf(os.Stderr, "sync: %v\n", err)
+		return 2
+	}
+
 	mgr := gitsync.NewManager(home)
 
 	if !mgr.IsInitialized(context.Background()) {
@@ -483,32 +497,50 @@ func printSyncError(cfg *config.Config, prefix string, err error) {
 
 	var forbidden *gitsync.ForbiddenTrackedError
 	if errors.As(err, &forbidden) {
-		fmt.Fprintln(os.Stderr, cfg.Tr(
-			fmt.Sprintf("%s: 安全拦截——以下非白名单/敏感路径已被 Git 跟踪或暂存，拒绝推送：", prefix),
-			fmt.Sprintf("%s: security block — forbidden/non-whitelist paths are tracked or staged in git:", prefix),
-		))
+		if forbidden.Reason != "" {
+			fmt.Fprintln(os.Stderr, cfg.Tr(
+				fmt.Sprintf("%s: 安全拦截（%s）——拒绝同步以下路径：", prefix, forbidden.Reason),
+				fmt.Sprintf("%s: security block (%s) — refusing to sync:", prefix, forbidden.Reason),
+			))
+		} else {
+			fmt.Fprintln(os.Stderr, cfg.Tr(
+				fmt.Sprintf("%s: 安全拦截——以下非白名单/敏感路径已被 Git 跟踪或暂存，拒绝推送：", prefix),
+				fmt.Sprintf("%s: security block — forbidden/non-whitelist paths are tracked or staged in git:", prefix),
+			))
+		}
 		for _, p := range forbidden.Paths {
 			fmt.Fprintf(os.Stderr, "  - %s\n", p)
 		}
-		fmt.Fprintf(os.Stderr, cfg.Tr(
-			"请先取消跟踪（不会删除本地文件）：\n  git -C %s rm --cached %s\n",
-			"Untrack them first (keeps local files intact):\n  git -C %s rm --cached %s\n",
-		), forbidden.Home, strings.Join(forbidden.Paths, " "))
+		if strings.Contains(strings.ToLower(forbidden.Reason), "symlink") {
+			fmt.Fprintln(os.Stderr, cfg.Tr(
+				"符号链接（symlink / mode 120000）被永久禁止同步（即使使用 --force 也不可绕过）。请移除符号链接或改用普通文件后重试。",
+				"Symlinks (mode 120000) are permanently blocked from sync (cannot be bypassed with --force). Remove or replace the symlink(s) with regular files and retry.",
+			))
+		} else {
+			fmt.Fprintf(os.Stderr, cfg.Tr(
+				"请先取消跟踪（不会删除本地文件）：\n  git -C %s rm --cached %s\n",
+				"Untrack them first (keeps local files intact):\n  git -C %s rm --cached %s\n",
+			), forbidden.Home, strings.Join(forbidden.Paths, " "))
+		}
 		return
 	}
 
 	var secretErr *gitsync.SecretScanError
 	if errors.As(err, &secretErr) {
 		fmt.Fprintln(os.Stderr, cfg.Tr(
-			fmt.Sprintf("%s: 推送前密钥防呆检测命中 %d 处疑似敏感信息，已中止提交：", prefix, len(secretErr.Findings)),
-			fmt.Sprintf("%s: pre-push secret guard found %d potential secret(s); commit aborted:", prefix, len(secretErr.Findings)),
+			fmt.Sprintf("%s: 推送前密钥防呆检测命中 %d 处疑似敏感信息，已中止提交/推送：", prefix, len(secretErr.Findings)),
+			fmt.Sprintf("%s: pre-push secret guard found %d potential secret(s); push aborted:", prefix, len(secretErr.Findings)),
 		))
 		for _, f := range secretErr.Findings {
-			fmt.Fprintf(os.Stderr, "  - %s:%d [%s] %s\n", f.Path, f.Line, f.Rule, f.Preview)
+			if f.Commit != "" {
+				fmt.Fprintf(os.Stderr, "  - %s:%d (commit %s) [%s] %s\n", f.Path, f.Line, f.Commit, f.Rule, f.Preview)
+			} else {
+				fmt.Fprintf(os.Stderr, "  - %s:%d [%s] %s\n", f.Path, f.Line, f.Rule, f.Preview)
+			}
 		}
 		fmt.Fprintln(os.Stderr, cfg.Tr(
-			"请先清理上述敏感内容后重试；若确认是误报，可显式使用 `curia sync push --force` 跳过。",
-			"Remove the sensitive content and retry; if confirmed a false positive, pass `--force` to override.",
+			"请先清理上述敏感内容（若存在于未推送的历史提交，需改写该提交）后重试；若确认是误报，可显式使用 `curia sync push --force` 跳过。",
+			"Remove the sensitive content (and rewrite any unpushed commit containing it) and retry; if confirmed a false positive, pass `--force` to override.",
 		))
 		return
 	}
@@ -563,9 +595,9 @@ func printSyncError(cfg *config.Config, prefix string, err error) {
 			), conf.Home, conf.Home, conf.Home)
 		case "autostash":
 			fmt.Fprintf(os.Stderr, cfg.Tr(
-				"解决步骤（autostash 恢复冲突）：\n  1. 手动编辑冲突文件解决冲突标记并保存\n  2. 检查备份：git -C %s stash list（确认无误后可 git -C %s stash drop）\n",
-				"To resolve (autostash apply conflict):\n  1. Edit conflicted file(s) to resolve conflict markers\n  2. Original local diff is preserved in `git -C %s stash list` (drop with `git -C %s stash drop` once resolved)\n",
-			), conf.Home, conf.Home)
+				"解决步骤（autostash 恢复冲突）：\n  1. 手动编辑冲突文件解决冲突标记并保存\n  2. 标记冲突已解决：git -C %s add <文件>\n  3. 检查备份：git -C %s stash list（确认无误后可 git -C %s stash drop）\n",
+				"To resolve (autostash apply conflict):\n  1. Edit conflicted file(s) to resolve conflict markers\n  2. Mark resolved: git -C %s add <files>\n  3. Original local diff is preserved in `git -C %s stash list` (drop with `git -C %s stash drop` once resolved)\n",
+			), conf.Home, conf.Home, conf.Home)
 		default:
 			fmt.Fprintf(os.Stderr, cfg.Tr(
 				"本地未跟踪文件与远端同名文件冲突，请先备份/合并后重试：\n  %s\n",
@@ -593,10 +625,19 @@ func printSyncErrorJSON(err error) {
 		payload["code"] = "secret_guard"
 		payload["findings"] = secretErr.Findings
 	}
+	var sizeErr *gitsync.OversizedFileError
+	if errors.As(err, &sizeErr) {
+		payload["code"] = "oversized_file"
+		payload["files"] = sizeErr.Files
+		payload["max_bytes"] = gitsync.MaxSyncedFileBytes
+	}
 	var forbidden *gitsync.ForbiddenTrackedError
 	if errors.As(err, &forbidden) {
 		payload["code"] = "forbidden_tracked"
 		payload["paths"] = forbidden.Paths
+		if forbidden.Reason != "" {
+			payload["reason"] = forbidden.Reason
+		}
 	}
 	var conf *gitsync.ConflictError
 	if errors.As(err, &conf) {

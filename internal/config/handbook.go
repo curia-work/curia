@@ -18,10 +18,19 @@ func PersonalHandbookPath(home string) string {
 	return filepath.Join(home, PersonalHandbookFile)
 }
 
-// ReadPersonalHandbook reads `$CURIA_HOME/handbook.md` if present and non-empty.
-// Returns ("", false) when the file does not exist, cannot be read, or contains only whitespace.
+// ReadPersonalHandbook reads `$CURIA_HOME/handbook.md` if present, a regular file (never a symlink), and non-empty.
+// Returns ("", false) when the file does not exist, is a symlink or non-regular file, cannot be read,
+// or contains only whitespace.
 func ReadPersonalHandbook(home string) (string, bool) {
-	b, err := os.ReadFile(PersonalHandbookPath(home))
+	p := PersonalHandbookPath(home)
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return "", false
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return "", false
 	}
