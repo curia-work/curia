@@ -109,6 +109,7 @@ export interface SessionSummary {
   branch?: string;
   worktree_name?: string;
   host?: string; // non-empty when mounted via `--host` tmux -CC
+  host_alias?: string;
   discuss?: boolean;
   delegated_by?: string;
   children?: string[];
@@ -846,6 +847,7 @@ export interface InteractiveShellSession {
   id: string;
   title: string;
   shell_name: string;
+  shell?: string;
   cwd: string;
   host?: string;
   host_alias?: string;

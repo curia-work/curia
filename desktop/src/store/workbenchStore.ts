@@ -1755,6 +1755,7 @@ interface WorkbenchState {
     serverId?: string;
     cwd?: string;
     host?: string;
+    hostAlias?: string;
     title?: string;
     cols?: number;
     rows?: number;
@@ -3355,14 +3356,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ((daemonHome && sessionDir === daemonHome) ||
           /(?:^|\/)\.curia$/.test(sessionDir)),
     );
+    const resolvedHost =
+      opts?.host !== undefined ? opts.host : sessionMeta?.host || '';
+    const resolvedHostAlias =
+      opts?.hostAlias !== undefined
+        ? opts.hostAlias
+        : opts?.host !== undefined
+          ? ''
+          : sessionMeta?.host_alias || '';
+    const isRemoteSession = Boolean(resolvedHost || resolvedHostAlias);
     const resolvedCwd =
       opts?.cwd !== undefined
         ? opts.cwd
-        : isSecretarySession || !sessionDir || isCuriaStateDir
+        : isSecretarySession || !sessionDir || (!isRemoteSession && isCuriaStateDir)
           ? ''
           : sessionMeta?.dir || '';
-    const resolvedHost =
-      opts?.host !== undefined ? opts.host : sessionMeta?.host || '';
 
     const reqGen = singleActiveConnectionGen;
     set({ creatingShell: true });
@@ -3370,6 +3378,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const resp = await client.createShell({
         cwd: resolvedCwd || undefined,
         host: resolvedHost || undefined,
+        host_alias: resolvedHostAlias || undefined,
         title: opts?.title,
         cols: opts?.cols ?? 120,
         rows: opts?.rows ?? 36,
@@ -3381,15 +3390,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }
         return null;
       }
+      const shellBinary = sh.shell_name || sh.shell || (sh.remote || sh.host || sh.host_alias ? 'ssh' : 'shell');
       const tab: ShellTabItem = {
         id: sh.id,
         serverId: targetServerId,
-        title: sh.title || sh.shell_name || sh.id,
-        shellName: sh.shell_name || 'shell',
-        cwd: sh.cwd || resolvedCwd,
+        title: sh.title || shellBinary || sh.id,
+        shellName: shellBinary,
+        cwd: sh.cwd !== undefined ? sh.cwd : resolvedCwd,
         host: sh.host || resolvedHost,
-        hostAlias: sh.host_alias || '',
-        remote: Boolean(sh.remote || sh.host),
+        hostAlias: sh.host_alias || resolvedHostAlias,
+        remote: Boolean(sh.remote || sh.host || sh.host_alias),
         alive: sh.alive !== false,
         exitCode: typeof sh.exit_code === 'number' ? sh.exit_code : null,
       };

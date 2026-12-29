@@ -194,3 +194,126 @@ func TestSnapshotAndAttachNoBoundaryDuplicates(t *testing.T) {
 		t.Fatalf("expected all 120 distinct lines without drops, got %d", len(seen))
 	}
 }
+
+func TestFormatShellTitleRemoteAndLocal(t *testing.T) {
+	cases := []struct {
+		name      string
+		shellName string
+		cwd       string
+		host      string
+		hostAlias string
+		want      string
+	}{
+		{
+			name:      "remote direct user@host with dir keeps user@host and remote leaf",
+			shellName: "ssh",
+			cwd:       "/home/dev/scholarpedia-bilingual",
+			host:      "dev@51.161.160.169",
+			want:      "ssh · dev@51.161.160.169:scholarpedia-bilingual",
+		},
+		{
+			name:      "remote alias takes precedence over host target",
+			shellName: "ssh",
+			cwd:       "/home/dev/curia/",
+			host:      "gce-dev",
+			hostAlias: "gce",
+			want:      "ssh · gce:curia",
+		},
+		{
+			name:      "remote host without alias uses host target",
+			shellName: "ssh",
+			cwd:       "/home/dev/curia",
+			host:      "gce-dev",
+			want:      "ssh · gce-dev:curia",
+		},
+		{
+			name:      "remote host with empty cwd omits directory suffix",
+			shellName: "ssh",
+			cwd:       "",
+			host:      "dev@51.161.160.169",
+			want:      "ssh · dev@51.161.160.169",
+		},
+		{
+			name:      "remote host with root cwd",
+			shellName: "ssh",
+			cwd:       "/",
+			host:      "gce-dev",
+			want:      "ssh · gce-dev:/",
+		},
+		{
+			name:      "local shell with dir",
+			shellName: "zsh",
+			cwd:       "/home/mr/github/curia",
+			want:      "zsh · curia",
+		},
+		{
+			name:      "local shell with root",
+			shellName: "bash",
+			cwd:       "/",
+			want:      "bash · /",
+		},
+		{
+			name:      "local shell with empty cwd",
+			shellName: "",
+			cwd:       "",
+			want:      "shell",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatShellTitle(tc.shellName, tc.cwd, tc.host, tc.hostAlias); got != tc.want {
+				t.Fatalf("FormatShellTitle(%q, %q, %q, %q) = %q, want %q",
+					tc.shellName, tc.cwd, tc.host, tc.hostAlias, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestShellManagerRemoteRequiresCmdAndPreservesRemoteCWD(t *testing.T) {
+	mgr := NewShellManager(4)
+	defer mgr.ShutdownAll()
+
+	// Defense-in-depth: a remote shell without explicit Cmd must NEVER silently spawn a local shell.
+	if _, err := mgr.Create(CreateShellOptions{
+		Host: "dev@51.161.160.169",
+		CWD:  "/nonexistent/remote/scholarpedia-bilingual",
+	}); err == nil {
+		t.Fatal("expected error when creating remote shell without explicit Cmd")
+	}
+
+	// With explicit Cmd, remote CWD must be preserved verbatim (never rewritten to local $HOME).
+	remoteDir := "/nonexistent/remote/scholarpedia-bilingual"
+	sh, err := mgr.Create(CreateShellOptions{
+		Host:   "dev@51.161.160.169",
+		CWD:    remoteDir,
+		Remote: true,
+		Cols:   80,
+		Rows:   24,
+		Cmd:    []string{"/bin/sh", "-c", "sleep 2"},
+	})
+	if err != nil {
+		t.Fatalf("Create remote shell: %v", err)
+	}
+	defer func() { _ = mgr.Delete(sh.ID) }()
+
+	if !sh.Remote {
+		t.Fatal("expected sh.Remote == true")
+	}
+	if sh.CWD != remoteDir {
+		t.Fatalf("expected remote CWD %q preserved verbatim, got %q", remoteDir, sh.CWD)
+	}
+	if sh.Title != "sh · dev@51.161.160.169:scholarpedia-bilingual" {
+		t.Fatalf("unexpected remote shell title: %q", sh.Title)
+	}
+	m := sh.ToMap()
+	if m["remote"] != true {
+		t.Fatalf("ToMap remote = %v, want true", m["remote"])
+	}
+	if m["shell_name"] != "sh" || m["shell"] != "sh" {
+		t.Fatalf("ToMap shell/shell_name mismatch: %+v", m)
+	}
+	if m["cwd"] != remoteDir {
+		t.Fatalf("ToMap cwd = %v, want %q", m["cwd"], remoteDir)
+	}
+}

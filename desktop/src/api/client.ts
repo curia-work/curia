@@ -644,6 +644,8 @@ export function normalizeDaemonState(
         ...(pendingDialog ? { pending_dialog: true } : {}),
         dir,
         repo_name: inferRepoName(dir),
+        ...(w.host ? { host: String(w.host) } : {}),
+        ...(w.host_alias ? { host_alias: String(w.host_alias) } : {}),
         discuss: Boolean(w.discuss),
         delegated_by: String(w.delegated_by || ''),
         has_pty: Boolean(w.has_pty),

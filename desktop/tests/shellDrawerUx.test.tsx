@@ -485,33 +485,145 @@ describe('Unified Bottom Terminal Drawer (Plan A: Pinned Session PTY Tab 0 + On-
     expect(tab1Record.disposed).toBe(true);
   });
 
-  it('passes active session remote host and cwd when creating a shell on a --host worker', async () => {
+  it('passes active session remote host, host_alias, and cwd when creating a shell on a --host worker, and keeps local secretary/worker shells local', async () => {
     await useWorkbenchStore.getState().enterDemoMode();
     const state = useWorkbenchStore.getState();
     const serverId = state.selectedServerId;
     const remoteSession = state.servers[serverId]?.state?.sessions.find((s) => Boolean(s.host));
     expect(remoteSession).toBeTruthy();
 
-    await act(async () => {
-      await useWorkbenchStore.getState().selectSession(serverId, remoteSession!.name);
+    // Inject an aliased remote worker and a direct user@host remote worker with empty dir
+    act(() => {
+      useWorkbenchStore.setState((cur) => {
+        const entry = cur.servers[serverId];
+        if (!entry?.state) return cur;
+        return {
+          servers: {
+            ...cur.servers,
+            [serverId]: {
+              ...entry,
+              state: {
+                ...entry.state,
+                sessions: [
+                  ...entry.state.sessions,
+                  {
+                    name: 'scholarpedia',
+                    role: 'worker',
+                    engine: 'agy',
+                    status: 'running',
+                    dir: '/home/dev/scholarpedia-bilingual',
+                    host: 'dev@51.161.160.169',
+                  },
+                  {
+                    name: 'gce-alias-worker',
+                    role: 'worker',
+                    engine: 'claude',
+                    status: 'running',
+                    dir: '/home/dev/curia',
+                    host: 'gce-dev',
+                    host_alias: 'gce',
+                  },
+                  {
+                    name: 'remote-no-dir',
+                    role: 'worker',
+                    engine: 'claude',
+                    status: 'running',
+                    dir: '',
+                    host: 'dev@51.161.160.169',
+                  },
+                ],
+              },
+            },
+          },
+        };
+      });
     });
 
     const client = getDaemonClient(serverId)!;
     const createSpy = vi.spyOn(client, 'createShell');
 
+    // 1. Direct user@host remote worker with remote cwd
     await act(async () => {
+      await useWorkbenchStore.getState().selectSession(serverId, 'scholarpedia');
       await useWorkbenchStore.getState().createShellTab();
     });
-
-    expect(createSpy).toHaveBeenCalledWith(
+    expect(createSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        cwd: remoteSession!.dir,
-        host: remoteSession!.host,
+        cwd: '/home/dev/scholarpedia-bilingual',
+        host: 'dev@51.161.160.169',
+        host_alias: undefined,
       }),
     );
-    const createdTab = useWorkbenchStore.getState().shellTabs[0];
-    expect(createdTab.remote).toBe(true);
-    expect(createdTab.host).toBe(remoteSession!.host);
+    const directTab = useWorkbenchStore.getState().shellTabs.at(-1)!;
+    expect(directTab.remote).toBe(true);
+    expect(directTab.shellName).toBe('ssh');
+    expect(directTab.host).toBe('dev@51.161.160.169');
+    expect(directTab.title).toBe('ssh · dev@51.161.160.169:scholarpedia-bilingual');
+
+    // 2. Aliased remote worker passes both host and host_alias
+    await act(async () => {
+      await useWorkbenchStore.getState().selectSession(serverId, 'gce-alias-worker');
+      await useWorkbenchStore.getState().createShellTab();
+    });
+    expect(createSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd: '/home/dev/curia',
+        host: 'gce-dev',
+        host_alias: 'gce',
+      }),
+    );
+    const aliasTab = useWorkbenchStore.getState().shellTabs.at(-1)!;
+    expect(aliasTab.remote).toBe(true);
+    expect(aliasTab.host).toBe('gce-dev');
+    expect(aliasTab.hostAlias).toBe('gce');
+    expect(aliasTab.title).toBe('ssh · gce:curia');
+
+    // 3. Remote worker with empty dir does NOT leak local home/username into title or cwd
+    await act(async () => {
+      await useWorkbenchStore.getState().selectSession(serverId, 'remote-no-dir');
+      await useWorkbenchStore.getState().createShellTab();
+    });
+    const noDirTab = useWorkbenchStore.getState().shellTabs.at(-1)!;
+    expect(noDirTab.remote).toBe(true);
+    expect(noDirTab.cwd).toBe('');
+    expect(noDirTab.title).toBe('ssh · dev@51.161.160.169');
+
+    // 4. Local secretary opens a local shell with empty cwd (falls back to local $HOME on backend)
+    await act(async () => {
+      await useWorkbenchStore.getState().selectSession(serverId, 'secretary');
+      await useWorkbenchStore.getState().createShellTab();
+    });
+    expect(createSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd: undefined,
+        host: undefined,
+        host_alias: undefined,
+      }),
+    );
+    const secTab = useWorkbenchStore.getState().shellTabs.at(-1)!;
+    expect(secTab.remote).toBe(false);
+    expect(secTab.host).toBe('');
+
+    // 5. Local worker opens a local shell in its own working directory
+    const localWorker = useWorkbenchStore
+      .getState()
+      .servers[serverId]?.state?.sessions.find((s) => s.role === 'worker' && !s.host && Boolean(s.dir));
+    expect(localWorker).toBeTruthy();
+    await act(async () => {
+      await useWorkbenchStore.getState().selectSession(serverId, localWorker!.name);
+      await useWorkbenchStore.getState().createShellTab();
+    });
+    expect(createSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd: localWorker!.dir,
+        host: undefined,
+        host_alias: undefined,
+      }),
+    );
+    const localTab = useWorkbenchStore.getState().shellTabs.at(-1)!;
+    expect(localTab.remote).toBe(false);
+    expect(localTab.host).toBe('');
+    expect(localTab.cwd).toBe(localWorker!.dir);
   });
 
   it('supports Ctrl+Shift+C / Ctrl+Shift+V clipboard copy/paste on OS shell tabs and keeps dark scrollbar CSS in Light theme', async () => {

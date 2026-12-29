@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -181,21 +182,26 @@ func ResolveDefaultShell() []string {
 	}
 }
 
-func formatShellTitle(shellName, cwd, host, hostAlias string) string {
+// FormatShellTitle builds a concise tab title for a local or remote interactive shell.
+// Remote shells display `<shell> · <host_alias|host>[:<remote_dir_leaf>]` without
+// consulting the local filesystem (so a missing remote path never falls back to local $HOME).
+func FormatShellTitle(shellName, cwd, host, hostAlias string) string {
 	label := strings.TrimSpace(shellName)
 	if label == "" {
 		label = "shell"
 	}
-	if host != "" {
-		hl := strings.TrimSpace(hostAlias)
-		if hl == "" {
-			hl = strings.TrimSpace(host)
-			if i := strings.IndexByte(hl, '@'); i >= 0 {
-				hl = hl[i+1:]
+	hl := strings.TrimSpace(hostAlias)
+	if hl == "" {
+		hl = strings.TrimSpace(host)
+	}
+	if hl != "" {
+		trimmedCWD := strings.TrimSpace(cwd)
+		if trimmedCWD != "" {
+			clean := strings.TrimRight(trimmedCWD, "/")
+			if clean == "" {
+				return fmt.Sprintf("%s · %s:/", label, hl)
 			}
-		}
-		if cwd != "" {
-			if leaf := filepath.Base(strings.TrimRight(cwd, "/")); leaf != "" && leaf != "." {
+			if leaf := path.Base(clean); leaf != "" && leaf != "." {
 				return fmt.Sprintf("%s · %s:%s", label, hl, leaf)
 			}
 		}
@@ -211,6 +217,10 @@ func formatShellTitle(shellName, cwd, host, hostAlias string) string {
 		}
 	}
 	return label
+}
+
+func formatShellTitle(shellName, cwd, host, hostAlias string) string {
+	return FormatShellTitle(shellName, cwd, host, hostAlias)
 }
 
 func randHex(nBytes int) string {
@@ -809,6 +819,7 @@ type ShellSession struct {
 	CWD       string
 	Host      string
 	HostAlias string
+	Remote    bool
 	PTY       *Session
 	CreatedAt string
 }
@@ -827,9 +838,11 @@ func (sh *ShellSession) ToMap() map[string]any {
 		"id":         sh.ID,
 		"title":      sh.Title,
 		"shell":      sh.Shell,
+		"shell_name": sh.Shell,
 		"cwd":        sh.CWD,
 		"host":       sh.Host,
 		"host_alias": sh.HostAlias,
+		"remote":     sh.Remote,
 		"cols":       cols,
 		"rows":       rows,
 		"pid":        pid,
@@ -844,10 +857,11 @@ type CreateShellOptions struct {
 	CWD       string
 	Host      string
 	HostAlias string
+	Remote    bool
 	Title     string
 	Cols      int
 	Rows      int
-	Cmd       []string // optional override for tests
+	Cmd       []string // explicit command (required for remote SSH shells; optional override for tests)
 }
 
 // ShellManager manages standalone interactive OS shells (max 32 active shells).
@@ -883,23 +897,41 @@ func (m *ShellManager) Create(opts CreateShellOptions) (*ShellSession, error) {
 	}
 	m.mu.Unlock()
 
-	cwd := ResolveLocalCWD(opts.CWD)
+	host := strings.TrimSpace(opts.Host)
+	hostAlias := strings.TrimSpace(opts.HostAlias)
+	isRemote := opts.Remote || host != "" || hostAlias != ""
+
+	var (
+		spawnCWD   string
+		displayCWD string
+	)
+	if isRemote {
+		spawnCWD = ResolveLocalHome()
+		displayCWD = strings.TrimSpace(opts.CWD)
+	} else {
+		spawnCWD = ResolveLocalCWD(opts.CWD)
+		displayCWD = spawnCWD
+	}
+
 	cmd := opts.Cmd
 	if len(cmd) == 0 {
+		if isRemote {
+			return nil, errors.New("remote shell command is required")
+		}
 		cmd = ResolveDefaultShell()
 	}
 	shellName := filepath.Base(cmd[0])
 	title := strings.TrimSpace(opts.Title)
 	if title == "" {
-		title = formatShellTitle(shellName, cwd, opts.Host, opts.HostAlias)
+		title = FormatShellTitle(shellName, displayCWD, host, hostAlias)
 	}
 	id := "sh-" + randHex(6)
 	sess, err := StartSession(SpawnOptions{
 		ID:   id,
 		Name: title,
 		Cmd:  cmd,
-		CWD:  cwd,
-		Env:  BuildCleanShellEnv(cwd, nil),
+		CWD:  spawnCWD,
+		Env:  BuildCleanShellEnv(spawnCWD, nil),
 		Cols: opts.Cols,
 		Rows: opts.Rows,
 	})
@@ -910,9 +942,10 @@ func (m *ShellManager) Create(opts CreateShellOptions) (*ShellSession, error) {
 		ID:        id,
 		Title:     title,
 		Shell:     shellName,
-		CWD:       cwd,
-		Host:      opts.Host,
-		HostAlias: opts.HostAlias,
+		CWD:       displayCWD,
+		Host:      host,
+		HostAlias: hostAlias,
+		Remote:    isRemote,
 		PTY:       sess,
 		CreatedAt: sess.CreatedAt,
 	}

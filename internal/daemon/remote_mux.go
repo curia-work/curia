@@ -16,10 +16,12 @@ import (
 )
 
 type resolvedRemoteTarget struct {
+	Alias        string
 	Target       string
 	IdentityFile string
 	Port         int
 	TmuxSession  string
+	SSHOptions   []string
 }
 
 func resolveRemoteTargetSpec(hostSpec string, cfg *config.Config) (resolvedRemoteTarget, error) {
@@ -34,6 +36,7 @@ func resolveRemoteTargetSpec(hostSpec string, cfg *config.Config) (resolvedRemot
 	if cfg != nil && cfg.Raw != nil {
 		if hostsMap, ok := cfg.Raw["hosts"].(map[string]any); ok {
 			if rawEntry, found := hostsMap[raw]; found {
+				rt.Alias = raw
 				switch v := rawEntry.(type) {
 				case string:
 					if s := strings.TrimSpace(v); s != "" {
@@ -66,6 +69,24 @@ func resolveRemoteTargetSpec(hostSpec string, cfg *config.Config) (resolvedRemot
 					case string:
 						if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n > 0 {
 							rt.Port = n
+						}
+					}
+					switch opts := v["ssh_options"].(type) {
+					case []any:
+						for _, o := range opts {
+							if s, ok := o.(string); ok && strings.TrimSpace(s) != "" {
+								rt.SSHOptions = append(rt.SSHOptions, strings.TrimSpace(s))
+							}
+						}
+					case []string:
+						for _, s := range opts {
+							if strings.TrimSpace(s) != "" {
+								rt.SSHOptions = append(rt.SSHOptions, strings.TrimSpace(s))
+							}
+						}
+					case string:
+						if strings.TrimSpace(opts) != "" {
+							rt.SSHOptions = append(rt.SSHOptions, strings.TrimSpace(opts))
 						}
 					}
 				}
