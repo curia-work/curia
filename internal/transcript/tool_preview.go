@@ -20,13 +20,15 @@ const (
 )
 
 var (
-	redactAuthHeaderRe  = regexp.MustCompile(`(?i)(Authorization\s*:\s*)(Bearer|Basic|Token)(\s+)\S+`)
-	redactBearerRe      = regexp.MustCompile(`(?i)\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	redactCurlUserRe    = regexp.MustCompile(`(?i)(^|\s)(-u|--user)(?:\s+|=)(?:'[^']*:[^']*'|"[^"]*:[^"]*"|[^\s'"]+:[^\s'"]+)`)
-	redactSensitiveKVRe = regexp.MustCompile(`(?i)(^|[\s;&|?(])([A-Za-z0-9_]*(?:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|AUTH_KEY|ACCESS_KEY|PRIVATE_KEY|COOKIE)[A-Za-z0-9_]*)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;&|'")]+)`)
-	redactFlagSecretRe  = regexp.MustCompile(`(?i)(--(?:token|api-key|apikey|secret|password|passwd|auth-token|access-token|bearer))(?:\s+|=)(?:'[^']*'|"[^"]*"|[^\s;&|'"]+)`)
-	redactKnownKeyRe    = regexp.MustCompile(`(?:\bsk-[A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9_]{12,}|\bgithub_pat_[A-Za-z0-9_]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bxox[baprs]-[0-9A-Za-z-]{10,})`)
-	redactURLCredsRe    = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
+	redactQuotedSingleHeaderRe = regexp.MustCompile(`(?i)(')(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?|(?:X-API-Key|Private-Token|Cookie)\s*:\s*)[^']+(')`)
+	redactQuotedDoubleHeaderRe = regexp.MustCompile(`(?i)(")(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?|(?:X-API-Key|Private-Token|Cookie)\s*:\s*)[^"]+(")`)
+	redactHeaderRe             = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?|(?:X-API-Key|Private-Token|Cookie)\s*:\s*)(?:'[^']*'|"[^"]*"|[^\s;'"]+)`)
+	redactBearerRe             = regexp.MustCompile(`(?i)\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	redactCurlUserRe           = regexp.MustCompile(`(?i)(^|\s)(-u|--user)(?:\s+|=)(?:'[^':]*:(?:[^'/]|/[^'/])[^']*'|"[^":]*:(?:[^"/]|/[^"/])[^"]*"|[^\s'":]+:(?:[^/\s'"]|/[^/\s'"])[^\s'"]*)`)
+	redactSensitiveKVRe        = regexp.MustCompile(`(?i)(^|[\s;&|?(])([A-Za-z0-9_]*(?:TOKEN|SECRET|API_?KEY|PASSWORD|PASSWD|AUTH_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SECRET_?KEY|COOKIE)(?:_?(?:VALUE|VAL))?)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;&|'")]+)`)
+	redactFlagSecretRe         = regexp.MustCompile(`(?i)(--(?:token|api-key|apikey|secret|password|passwd|auth-token|access-token|private-token|bearer|cookie))(?:\s+|=)(?:'[^']*'|"[^"]*"|[^\s;&|'"]+)`)
+	redactKnownKeyRe           = regexp.MustCompile(`(?:\bsk-[A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9_]{12,}|\bgithub_pat_[A-Za-z0-9_]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bxox[baprs]-[0-9A-Za-z-]{10,})`)
+	redactURLCredsRe           = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@'"]*):([^/\s@'"]+)@`)
 )
 
 // ToolPreview carries normalized, redacted display metadata extracted from a tool invocation.
@@ -39,13 +41,15 @@ type ToolPreview struct {
 }
 
 // RedactSensitiveCommand collapses whitespace to a single line and masks common credentials
-// (Authorization headers, Bearer tokens, TOKEN/SECRET/PASSWORD env vars, API keys, URL creds).
+// (Authorization/X-API-Key/Private-Token/Cookie headers, Bearer tokens, TOKEN/SECRET/PASSWORD env vars, API keys, URL creds).
 func RedactSensitiveCommand(raw string) string {
 	s := collapseSpaces(raw)
 	if s == "" {
 		return ""
 	}
-	s = redactAuthHeaderRe.ReplaceAllString(s, `${1}${2}${3}[REDACTED]`)
+	s = redactQuotedSingleHeaderRe.ReplaceAllString(s, `${1}${2}[REDACTED]${3}`)
+	s = redactQuotedDoubleHeaderRe.ReplaceAllString(s, `${1}${2}[REDACTED]${3}`)
+	s = redactHeaderRe.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = redactBearerRe.ReplaceAllString(s, `${1}${2}[REDACTED]`)
 	s = redactCurlUserRe.ReplaceAllString(s, `${1}${2} [REDACTED]`)
 	s = redactSensitiveKVRe.ReplaceAllString(s, `${1}${2}${3}[REDACTED]`)

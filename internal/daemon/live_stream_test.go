@@ -826,6 +826,13 @@ func TestDaemonLiveStream_StreamsRunningToolPreviewAndClearsOnPersist(t *testing
 		cmd, _ := first["command"].(string)
 		status, _ := first["status"].(string)
 		if first["name"] == "run_command" && status == "RUNNING" && strings.Contains(cmd, "TOKEN=[REDACTED]") && !strings.Contains(cmd, "secret123456") {
+			if first["args"] != nil {
+				t.Fatalf("expected WS live_stream_tools[0].args to be nil, got %#v", first["args"])
+			}
+			wsJSON, _ := json.Marshal(ev)
+			if strings.Contains(string(wsJSON), "secret123456") {
+				t.Fatalf("plaintext secret leaked in WS live_stream.updated JSON: %s", string(wsJSON))
+			}
 			gotLiveTool = true
 			break
 		}
@@ -834,11 +841,19 @@ func TestDaemonLiveStream_StreamsRunningToolPreviewAndClearsOnPersist(t *testing
 		t.Fatalf("timed out waiting for live_stream.updated with redacted RUNNING tool preview")
 	}
 
-	// GET /turns while still running returns the live_stream_tools snapshot.
+	// GET /turns while still running returns the live_stream_tools snapshot without raw args or plaintext secrets.
 	midBody := fetchTurnsJSON(t, d, "secretary")
 	midTools, _ := midBody["live_stream_tools"].([]any)
 	if len(midTools) != 1 {
 		t.Fatalf("expected 1 live_stream_tool on mid-stream /turns, got %+v", midBody["live_stream_tools"])
+	}
+	midFirst, _ := midTools[0].(map[string]any)
+	if midFirst["args"] != nil {
+		t.Fatalf("expected HTTP GET /turns live_stream_tools[0].args to be nil, got %#v", midFirst["args"])
+	}
+	midBodyJSON, _ := json.Marshal(midBody)
+	if strings.Contains(string(midBodyJSON), "secret123456") {
+		t.Fatalf("plaintext secret leaked in HTTP GET /turns JSON: %s", string(midBodyJSON))
 	}
 
 	// Now persist PLANNER_RESPONSE (with rich toolSummary + CommandLine) + final reply to transcript.jsonl.

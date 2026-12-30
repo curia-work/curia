@@ -348,4 +348,103 @@ describe('Tool call preview cards (purpose + concise command/path + live running
     );
     expect(hdr.text).toBe('Check git status · Edit file src/App.tsx');
   });
+
+  it('redacts non-HTTP URL creds, X-API-Key/Private-Token/Cookie headers preserving closing quotes, and avoids false positives on MAX_TOKENS/COOKIE_SAMESITE', () => {
+    const urlCases: Array<[string, string, string]> = [
+      [
+        'psql postgres://admin:pgpass123@db.internal:5432/app',
+        'psql postgres://[REDACTED]@db.internal:5432/app',
+        'pgpass123',
+      ],
+      [
+        'psql "postgresql://admin:pgs3cr3t@db.internal:5432/prod?sslmode=require"',
+        'psql "postgresql://[REDACTED]@db.internal:5432/prod?sslmode=require"',
+        'pgs3cr3t',
+      ],
+      [
+        'redis-cli -u redis://default:rpass99@127.0.0.1:6379/0',
+        'redis-cli -u redis://[REDACTED]@127.0.0.1:6379/0',
+        'rpass99',
+      ],
+      [
+        'redis-cli -u rediss://:emptyuserpw@cache.internal:6380/1',
+        'redis-cli -u rediss://[REDACTED]@cache.internal:6380/1',
+        'emptyuserpw',
+      ],
+      [
+        'mysql mysql://root:mysqlpw@127.0.0.1:3306/prod',
+        'mysql mysql://[REDACTED]@127.0.0.1:3306/prod',
+        'mysqlpw',
+      ],
+      [
+        'mongosh mongodb://app:mongopw@10.0.0.5:27017/db',
+        'mongosh mongodb://[REDACTED]@10.0.0.5:27017/db',
+        'mongopw',
+      ],
+      [
+        "mongosh 'mongodb+srv://app:srvpw99@cluster0.example.net/db'",
+        "mongosh 'mongodb+srv://[REDACTED]@cluster0.example.net/db'",
+        'srvpw99',
+      ],
+      [
+        'amqp-consume --url amqp://guest:amqppw@mq.internal:5672/',
+        'amqp-consume --url amqp://[REDACTED]@mq.internal:5672/',
+        'amqppw',
+      ],
+      [
+        'amqp-consume --url amqps://mq_user:amqpspw@mq.internal:5671/vhost',
+        'amqp-consume --url amqps://[REDACTED]@mq.internal:5671/vhost',
+        'amqpspw',
+      ],
+    ];
+    for (const [raw, want, secret] of urlCases) {
+      const got = redactSensitiveText(raw);
+      expect(got).not.toContain(secret);
+      expect(got).toBe(want);
+    }
+
+    const headerRaw =
+      `curl -sS -H 'Authorization: Bearer eyJ.tok123' -H "X-API-Key: api_key_val_9" -H 'Private-Token: glpat-secret123456' -H 'Cookie: session_id=sid999; csrf=tok888' -H "Cookie: sid=dbl777; pref=1" https://api.example.com`;
+    const headerRedacted = redactSensitiveText(headerRaw);
+    for (const secret of [
+      'eyJ.tok123',
+      'api_key_val_9',
+      'glpat-secret123456',
+      'sid999',
+      'tok888',
+      'dbl777',
+    ]) {
+      expect(headerRedacted).not.toContain(secret);
+    }
+    expect(headerRedacted).toBe(
+      `curl -sS -H 'Authorization: Bearer [REDACTED]' -H "X-API-Key: [REDACTED]" -H 'Private-Token: [REDACTED]' -H 'Cookie: [REDACTED]' -H "Cookie: [REDACTED]" https://api.example.com`,
+    );
+
+    const unquotedHeaders = redactSensitiveText(
+      'http GET https://api.example.com X-API-Key:rawkey123 Private-Token:ptsecret9 Cookie:sid=unq777',
+    );
+    expect(unquotedHeaders).toBe(
+      'http GET https://api.example.com X-API-Key:[REDACTED] Private-Token:[REDACTED] Cookie:[REDACTED]',
+    );
+
+    const kvRaw =
+      'MAX_TOKENS=4096 OUTPUT_TOKENS=8192 COOKIE_SAMESITE=lax COOKIE_SECURE=true TOKEN_LIMIT=2048 PASSWORD_MIN_LENGTH=12 GITHUB_TOKEN=ghp_secret1234567890 SESSION_COOKIE=sess_secret_val API_KEY=ak_live_999 ./run.sh';
+    const kvRedacted = redactSensitiveText(kvRaw);
+    for (const keep of [
+      'MAX_TOKENS=4096',
+      'OUTPUT_TOKENS=8192',
+      'COOKIE_SAMESITE=lax',
+      'COOKIE_SECURE=true',
+      'TOKEN_LIMIT=2048',
+      'PASSWORD_MIN_LENGTH=12',
+    ]) {
+      expect(kvRedacted).toContain(keep);
+    }
+    for (const secret of ['ghp_secret1234567890', 'sess_secret_val', 'ak_live_999']) {
+      expect(kvRedacted).not.toContain(secret);
+    }
+    expect(kvRedacted).toContain('GITHUB_TOKEN=[REDACTED]');
+    expect(kvRedacted).toContain('SESSION_COOKIE=[REDACTED]');
+    expect(kvRedacted).toContain('API_KEY=[REDACTED]');
+  });
 });

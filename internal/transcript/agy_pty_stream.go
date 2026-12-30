@@ -1395,7 +1395,7 @@ func parseAgyLiveToolLine(line string) (ToolCall, bool) {
 	}
 	return ToolCall{
 		Name:       toolName,
-		Args:       args,
+		Args:       nil, // Never expose raw unredacted PTY args over WS/HTTP JSON; preview fields carry sanitized metadata.
 		Purpose:    preview.Purpose,
 		Summary:    preview.Summary,
 		Command:    preview.Command,

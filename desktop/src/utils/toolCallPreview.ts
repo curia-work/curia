@@ -129,18 +129,23 @@ const CANONICAL_PURPOSE_TO_I18N_KEY: Record<string, string> = {
   'manage task': 'stream.toolActionManageTask',
 };
 
-const REDACT_AUTH_HEADER_RE =
-  /(Authorization\s*:\s*)(Bearer|Basic|Token)(\s+)\S+/gi;
+const REDACT_QUOTED_SINGLE_HEADER_RE =
+  /(')(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?|(?:X-API-Key|Private-Token|Cookie)\s*:\s*)[^']+(')/gi;
+const REDACT_QUOTED_DOUBLE_HEADER_RE =
+  /(")(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?|(?:X-API-Key|Private-Token|Cookie)\s*:\s*)[^"]+(")/gi;
+const REDACT_HEADER_RE =
+  /\b(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?|(?:X-API-Key|Private-Token|Cookie)\s*:\s*)(?:'[^']*'|"[^"]*"|[^\s;'"]+)/gi;
 const REDACT_BEARER_RE = /\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 const REDACT_CURL_USER_RE =
-  /(^|\s)(-u|--user)(?:\s+|=)(?:'[^']*:[^']*'|"[^"]*:[^"]*"|[^\s'"]+:[^\s'"]+)/gi;
+  /(^|\s)(-u|--user)(?:\s+|=)(?:'[^':]*:(?:[^'/]|\/[^'/])[^']*'|"[^":]*:(?:[^"/]|\/[^"/])[^"]*"|[^\s'":]+:(?:[^/\s'"]|\/[^/\s'"])[^\s'"]*)/gi;
 const REDACT_SENSITIVE_KV_RE =
-  /(^|[\s;&|?(])([A-Za-z0-9_]*(?:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|AUTH_KEY|ACCESS_KEY|PRIVATE_KEY|COOKIE)[A-Za-z0-9_]*)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;&|'")]+)/gi;
+  /(^|[\s;&|?(])([A-Za-z0-9_]*(?:TOKEN|SECRET|API_?KEY|PASSWORD|PASSWD|AUTH_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SECRET_?KEY|COOKIE)(?:_?(?:VALUE|VAL))?)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;&|'")]+)/gi;
 const REDACT_FLAG_SECRET_RE =
-  /(--(?:token|api-key|apikey|secret|password|passwd|auth-token|access-token|bearer))(?:\s+|=)(?:'[^']*'|"[^"]*"|[^\s;&|'"]+)/gi;
+  /(--(?:token|api-key|apikey|secret|password|passwd|auth-token|access-token|private-token|bearer|cookie))(?:\s+|=)(?:'[^']*'|"[^"]*"|[^\s;&|'"]+)/gi;
 const REDACT_KNOWN_KEY_RE =
-  /(?:\bsk-[A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9_]{12,}|\bgithub_pat_[A-Za-z0-9_]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bxox[baprs]-[0-9A-Za-z-]{10,})/g;
-const REDACT_URL_CREDS_RE = /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/g;
+  /(?:\bsk-[A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9_]{12,}|\bgithub_pat_[A-Za-z0-9_]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bxox[baprs]-[0-9A-Za-z-]{10,})/g;
+const REDACT_URL_CREDS_RE =
+  /([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^/\s:@'"]*):([^/\s@'"]+)@/g;
 
 export function canonicalToolBaseName(name: string): string {
   const n = String(name || '').trim().toLowerCase();
@@ -210,7 +215,9 @@ export function redactSensitiveText(raw: string): string {
   const s = collapseInlineWhitespace(raw);
   if (!s) return '';
   return s
-    .replace(REDACT_AUTH_HEADER_RE, '$1$2$3[REDACTED]')
+    .replace(REDACT_QUOTED_SINGLE_HEADER_RE, '$1$2[REDACTED]$3')
+    .replace(REDACT_QUOTED_DOUBLE_HEADER_RE, '$1$2[REDACTED]$3')
+    .replace(REDACT_HEADER_RE, '$1[REDACTED]')
     .replace(REDACT_BEARER_RE, '$1$2[REDACTED]')
     .replace(REDACT_CURL_USER_RE, '$1$2 [REDACTED]')
     .replace(REDACT_SENSITIVE_KV_RE, '$1$2$3[REDACTED]')

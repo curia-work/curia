@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +67,121 @@ func TestBuildToolPreview_ShellAndRedactionAndTruncation(t *testing.T) {
 		}
 		if strings.Count(clean, "[REDACTED]") < 3 {
 			t.Fatalf("expected all 3 secrets redacted, got %q", clean)
+		}
+	})
+
+	t.Run("redacts non-HTTP connection string credentials across database and queue schemes", func(t *testing.T) {
+		cases := []struct {
+			raw    string
+			want   string
+			secret string
+		}{
+			{
+				raw:    "psql postgres://admin:pgpass123@db.internal:5432/app",
+				want:   "psql postgres://[REDACTED]@db.internal:5432/app",
+				secret: "pgpass123",
+			},
+			{
+				raw:    `psql "postgresql://admin:pgs3cr3t@db.internal:5432/prod?sslmode=require"`,
+				want:   `psql "postgresql://[REDACTED]@db.internal:5432/prod?sslmode=require"`,
+				secret: "pgs3cr3t",
+			},
+			{
+				raw:    "redis-cli -u redis://default:rpass99@127.0.0.1:6379/0",
+				want:   "redis-cli -u redis://[REDACTED]@127.0.0.1:6379/0",
+				secret: "rpass99",
+			},
+			{
+				raw:    "redis-cli -u rediss://:emptyuserpw@cache.internal:6380/1",
+				want:   "redis-cli -u rediss://[REDACTED]@cache.internal:6380/1",
+				secret: "emptyuserpw",
+			},
+			{
+				raw:    "mysql mysql://root:mysqlpw@127.0.0.1:3306/prod",
+				want:   "mysql mysql://[REDACTED]@127.0.0.1:3306/prod",
+				secret: "mysqlpw",
+			},
+			{
+				raw:    "mongosh mongodb://app:mongopw@10.0.0.5:27017/db",
+				want:   "mongosh mongodb://[REDACTED]@10.0.0.5:27017/db",
+				secret: "mongopw",
+			},
+			{
+				raw:    "mongosh 'mongodb+srv://app:srvpw99@cluster0.example.net/db'",
+				want:   "mongosh 'mongodb+srv://[REDACTED]@cluster0.example.net/db'",
+				secret: "srvpw99",
+			},
+			{
+				raw:    "amqp-consume --url amqp://guest:amqppw@mq.internal:5672/",
+				want:   "amqp-consume --url amqp://[REDACTED]@mq.internal:5672/",
+				secret: "amqppw",
+			},
+			{
+				raw:    "amqp-consume --url amqps://mq_user:amqpspw@mq.internal:5671/vhost",
+				want:   "amqp-consume --url amqps://[REDACTED]@mq.internal:5671/vhost",
+				secret: "amqpspw",
+			},
+		}
+		for _, tc := range cases {
+			got := RedactSensitiveCommand(tc.raw)
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("secret %q leaked in %q (raw=%q)", tc.secret, got, tc.raw)
+			}
+			if got != tc.want {
+				t.Fatalf("RedactSensitiveCommand(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("redacts Authorization, X-API-Key, Private-Token, and Cookie headers while preserving closing quotes", func(t *testing.T) {
+		raw := `curl -sS -H 'Authorization: Bearer eyJ.tok123' -H "X-API-Key: api_key_val_9" -H 'Private-Token: glpat-secret123456' -H 'Cookie: session_id=sid999; csrf=tok888' -H "Cookie: sid=dbl777; pref=1" https://api.example.com`
+		got := RedactSensitiveCommand(raw)
+		for _, leaked := range []string{"eyJ.tok123", "api_key_val_9", "glpat-secret123456", "sid999", "tok888", "dbl777"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("header secret %q leaked into %q", leaked, got)
+			}
+		}
+		want := `curl -sS -H 'Authorization: Bearer [REDACTED]' -H "X-API-Key: [REDACTED]" -H 'Private-Token: [REDACTED]' -H 'Cookie: [REDACTED]' -H "Cookie: [REDACTED]" https://api.example.com`
+		if got != want {
+			t.Fatalf("header redaction mismatch:\n got: %q\nwant: %q", got, want)
+		}
+
+		// Unquoted header variants
+		unquoted := RedactSensitiveCommand("http GET https://api.example.com X-API-Key:rawkey123 Private-Token:ptsecret9 Cookie:sid=unq777")
+		for _, leaked := range []string{"rawkey123", "ptsecret9", "unq777"} {
+			if strings.Contains(unquoted, leaked) {
+				t.Fatalf("unquoted header secret %q leaked into %q", leaked, unquoted)
+			}
+		}
+		if unquoted != "http GET https://api.example.com X-API-Key:[REDACTED] Private-Token:[REDACTED] Cookie:[REDACTED]" {
+			t.Fatalf("unexpected unquoted header redaction: %q", unquoted)
+		}
+	})
+
+	t.Run("preserves non-credential config keys like MAX_TOKENS and COOKIE_SAMESITE while redacting real credential keys", func(t *testing.T) {
+		raw := "MAX_TOKENS=4096 OUTPUT_TOKENS=8192 COOKIE_SAMESITE=lax COOKIE_SECURE=true TOKEN_LIMIT=2048 PASSWORD_MIN_LENGTH=12 GITHUB_TOKEN=ghp_secret1234567890 SESSION_COOKIE=sess_secret_val API_KEY=ak_live_999 ./run.sh"
+		got := RedactSensitiveCommand(raw)
+		for _, keep := range []string{
+			"MAX_TOKENS=4096",
+			"OUTPUT_TOKENS=8192",
+			"COOKIE_SAMESITE=lax",
+			"COOKIE_SECURE=true",
+			"TOKEN_LIMIT=2048",
+			"PASSWORD_MIN_LENGTH=12",
+		} {
+			if !strings.Contains(got, keep) {
+				t.Fatalf("non-credential config %q was falsely redacted in %q", keep, got)
+			}
+		}
+		for _, leaked := range []string{"ghp_secret1234567890", "sess_secret_val", "ak_live_999"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("real secret %q leaked into %q", leaked, got)
+			}
+		}
+		for _, wantRedacted := range []string{"GITHUB_TOKEN=[REDACTED]", "SESSION_COOKIE=[REDACTED]", "API_KEY=[REDACTED]"} {
+			if !strings.Contains(got, wantRedacted) {
+				t.Fatalf("expected %q in %q", wantRedacted, got)
+			}
 		}
 	})
 }
@@ -260,6 +376,19 @@ func TestExtractAgyLiveStreamTools_RunningPreviewRedactionAndDedup(t *testing.T)
 	if utf8.RuneCountInString(tools[1].Command) > MaxToolCommandRunes {
 		t.Fatalf("expected live stream command truncated <= %d runes, got %d", MaxToolCommandRunes, utf8.RuneCountInString(tools[1].Command))
 	}
+	// P1-1 regression: live PTY tool calls must never expose raw unredacted Args or leak secrets in JSON.
+	for i, tc := range tools {
+		if tc.Args != nil {
+			t.Fatalf("expected live tool[%d].Args to be nil to prevent raw PTY credential leaks, got %#v", i, tc.Args)
+		}
+	}
+	rawJSON, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatalf("json.Marshal(tools): %v", err)
+	}
+	if strings.Contains(string(rawJSON), "topsecret999") {
+		t.Fatalf("plaintext secret leaked into marshaled live tool JSON: %s", string(rawJSON))
+	}
 
 	// Deduplicating against persisted transcript tool drops the persisted read_file while keeping the still-running command.
 	deduped := DeduplicateAgyLiveStreamTools(tools, []ToolCall{
@@ -267,5 +396,49 @@ func TestExtractAgyLiveStreamTools_RunningPreviewRedactionAndDedup(t *testing.T)
 	})
 	if len(deduped) != 1 || deduped[0].Name != "run_command" {
 		t.Fatalf("expected only unpersisted running tool after dedup, got %+v", deduped)
+	}
+}
+
+func TestExtractAgyLiveStreamTools_ZeroPlaintextCredentialLeakAcrossArgsAndPreview(t *testing.T) {
+	screen := strings.Join([]string{
+		"> 检查数据库与 API 状态",
+		"● Ran (psql postgres://dbadmin:pg_secret_42@db.internal:5432/prod -c 'select 1')",
+		"  ⎿  1 row",
+		"● Ran (curl -H 'X-API-Key: xkey_secret_99' -H 'Private-Token: pt_secret_88' -H 'Cookie: sid=cook_secret_77; a=b' https://api.example.com)",
+		"  ⎿  Running...",
+		"● WebFetch(https://svcuser:web_secret_66@internal.example.com/status)",
+		"  ⎿  Running...",
+		"⣾ Running command...",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel",
+	}, "\n")
+
+	tools := ExtractAgyLiveStreamToolsWithOptions(screen, AgyLiveStreamOptions{
+		LastUserText: "检查数据库与 API 状态",
+	})
+	if len(tools) != 3 {
+		t.Fatalf("expected 3 live tools, got %d: %+v", len(tools), tools)
+	}
+	secrets := []string{"pg_secret_42", "xkey_secret_99", "pt_secret_88", "cook_secret_77", "web_secret_66"}
+	for i, tc := range tools {
+		if tc.Args != nil {
+			t.Fatalf("expected tools[%d].Args == nil, got %#v", i, tc.Args)
+		}
+		for _, sec := range secrets {
+			if strings.Contains(tc.Command, sec) || strings.Contains(tc.Detail, sec) || strings.Contains(tc.Summary, sec) || strings.Contains(tc.Purpose, sec) {
+				t.Fatalf("secret %q leaked into live tool[%d]: %+v", sec, i, tc)
+			}
+		}
+	}
+	rawJSON, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatalf("json.Marshal(tools): %v", err)
+	}
+	for _, sec := range secrets {
+		if strings.Contains(string(rawJSON), sec) {
+			t.Fatalf("secret %q leaked into serialized live tool JSON: %s", sec, string(rawJSON))
+		}
 	}
 }
