@@ -600,11 +600,20 @@ func (d *Daemon) reconcileRemoteHosts(ctx context.Context) {
 		}
 	}
 
-	// Close any HostMux that no longer has active workers.
+	// Close any HostMux that no longer has active workers, unless a `remote.sync`
+	// call (e.g. `curia spawn`/`curia wake`) is actively holding it open.
+	now := time.Now()
 	for _, hk := range d.RemoteMux.Keys() {
-		if _, keep := groups[hk]; !keep {
-			d.RemoteMux.Remove(hk)
+		if _, keep := groups[hk]; keep {
+			continue
 		}
+		if exp, held := d.remoteSyncHold[hk]; held {
+			if now.Before(exp) {
+				continue
+			}
+			delete(d.remoteSyncHold, hk)
+		}
+		d.RemoteMux.Remove(hk)
 	}
 }
 
@@ -638,28 +647,43 @@ func (d *Daemon) handleRemoteSync(ctx context.Context, params map[string]any) (m
 	}
 
 	if revoke {
+		d.remoteReconcileMu.Lock()
 		mux, err := d.ensureHostMux(rt, remoteBin)
-		if err == nil && mux != nil && workerName != "" {
-			mux.Auth().RevokeWorker(workerName)
+		if err == nil && mux != nil {
+			if workerName != "" {
+				mux.Auth().RevokeWorker(workerName)
+			}
+			if d.remoteSyncHold != nil {
+				delete(d.remoteSyncHold, mux.HostKey())
+			}
 		}
-		d.triggerRemoteReconcile()
+		d.remoteReconcileMu.Unlock()
+		d.reconcileRemoteHosts(ctx)
 		return map[string]any{"ok": true, "revoked": workerName}, nil
 	}
 
+	d.remoteReconcileMu.Lock()
 	mux, err := d.ensureHostMux(rt, remoteBin)
 	if err != nil {
+		d.remoteReconcileMu.Unlock()
 		return nil, fmt.Errorf("init remote host mux %q: %w", rt.Target, err)
 	}
+	if d.remoteSyncHold == nil {
+		d.remoteSyncHold = map[string]time.Time{}
+	}
+	d.remoteSyncHold[mux.HostKey()] = time.Now().Add(30 * time.Second)
 	if workerName != "" {
 		if token == "" {
 			token = d.readWorkerBridgeToken(workerName)
 		}
 		if token != "" {
 			if err := mux.Auth().RegisterWorker(workerName, token); err != nil {
+				d.remoteReconcileMu.Unlock()
 				return nil, fmt.Errorf("register worker %q: %w", workerName, err)
 			}
 		}
 	}
+	d.remoteReconcileMu.Unlock()
 	if err := mux.Connect(ctx); err != nil {
 		return nil, fmt.Errorf("connect remote host %q: %w", rt.Target, err)
 	}

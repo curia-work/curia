@@ -91,6 +91,9 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 		orphanWin    string
 		orphanHost   string
 		manualCmd    string
+		wasRemote    bool
+		remoteKilled bool
+		origWindow   string
 	)
 
 	if w, ok := reg.Workers[resolvedName]; ok && w != nil {
@@ -107,6 +110,8 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 		sid = w.String("session")
 		cwd = w.String("dir")
 		isRemote := w.String("host") != ""
+		wasRemote = isRemote
+		origWindow = strings.TrimSpace(w.String("window"))
 		rt := m.runtimeCtxFor(cfg)
 		hasConv := sid != "" && (isRemote || ag.ConversationExists(rt, sid))
 		if !hasConv {
@@ -165,19 +170,22 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 		if m.PTYHost != nil {
 			_ = m.PTYHost.Kill(name)
 		}
-		if win := strings.TrimSpace(w.String("window")); win != "" {
+		if win := origWindow; win != "" {
 			if isRemote {
+				// Close local mirror tab before killing the remote window when not forced,
+				// so a local tmux refusal never kills the remote window or deletes remote files
+				// while leaving registry.json unchanged.
+				lTabErr := m.CloseRemoteViewTabErr(w, cfg)
+				if lTabErr != nil && !opts.Force {
+					kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, nil, lTabErr)
+					return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "shelve", name, oWin, oHost, kErr, mCmd))
+				}
 				opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				rKillErr := m.remoteKillWindow(opCtx, w, cfg)
-				lTabErr := m.CloseRemoteViewTabErr(w, cfg)
-				if rKillErr == nil {
-					m.remoteCleanupFiles(opCtx, w, name, cfg)
-				} else if opts.Force {
-					if hc, herr := remoteHostFromWorker(w, cfg); herr == nil {
-						m.notifyDaemonRemoteSync(name, hc, "", "", true)
-					}
-				}
 				cancel()
+				if rKillErr == nil {
+					remoteKilled = true
+				}
 				if rKillErr != nil || lTabErr != nil {
 					kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, rKillErr, lTabErr)
 					if !opts.Force {
@@ -337,6 +345,16 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+
+	if wasRemote {
+		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if remoteKilled || origWindow == "" {
+			m.remoteCleanupFiles(opCtx, entry, name, cfg)
+		} else if hc, herr := remoteHostFromWorker(entry, cfg); herr == nil {
+			m.notifyDaemonRemoteSync(name, hc, "", "", true)
+		}
+		cancel()
 	}
 
 	m.SettleRename(name)

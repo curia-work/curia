@@ -237,9 +237,13 @@ func (m *Manager) Close(ctx context.Context, opts CloseOptions) (*CloseResult, e
 	sock := firstNonEmpty(w.String("tmux_socket"), m.Tmux.Socket, cfg.TmuxSocket)
 	if win := strings.TrimSpace(w.String("window")); win != "" {
 		if isRemote {
+			lTabErr := m.CloseRemoteViewTabErr(w, cfg)
+			if lTabErr != nil && !opts.Force {
+				kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, nil, lTabErr)
+				return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "close", name, oWin, oHost, kErr, mCmd))
+			}
 			opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			rKillErr := m.remoteKillWindow(opCtx, w, cfg)
-			lTabErr := m.CloseRemoteViewTabErr(w, cfg)
 			cancel()
 			if rKillErr == nil {
 				remoteKilled = true
@@ -398,14 +402,27 @@ func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 
 	if strings.TrimSpace(opts.Name) == "" {
 		groups := m.AllLeftovers(true)
-		orphanMap, warnings := m.scanOrphanTmuxWindows(context.Background(), cfg, callerPane, "")
+		orphanMap, warnings, localScanErrs := m.scanOrphanTmuxWindows(context.Background(), cfg, callerPane, "")
+		var scanErrs []string
+		if opts.Kill {
+			scanErrs = append(scanErrs, localScanErrs...)
+		} else {
+			for _, e := range localScanErrs {
+				warnings = append(warnings, "warning: "+e)
+			}
+		}
 		groups = mergeOrphanTmuxGroups(groups, orphanMap)
 
 		if len(groups) == 0 {
+			msg := cfg.Tr("没有发现残留", "no leftovers found")
+			if len(scanErrs) > 0 {
+				msg = cfg.Tr("无法完成孤儿 tmux 窗口扫描（未清理）", "could not complete orphan tmux window scan (nothing killed)")
+			}
 			return &LeftoversResult{
 				Groups:   nil,
 				Warnings: warnings,
-				Message:  cfg.Tr("没有发现残留", "no leftovers found"),
+				Errors:   scanErrs,
+				Message:  msg,
 			}, nil
 		}
 
@@ -450,11 +467,12 @@ func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 			}
 		}
 
+		allErrs := append(scanErrs, killErrs...)
 		return &LeftoversResult{
 			Groups:   groups,
 			Stopped:  stopped,
 			Warnings: warnings,
-			Errors:   killErrs,
+			Errors:   allErrs,
 			Message:  strings.Join(parts, "\n"),
 		}, nil
 	}
@@ -463,17 +481,30 @@ func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 	w, _ := m.Registry.Lookup(name, false)
 	found := m.WorkerLeftovers(name, w, true)
 	var warnings []string
+	var scanErrs []string
 	if w == nil {
-		orphanMap, wWarn := m.scanOrphanTmuxWindows(context.Background(), cfg, callerPane, name)
+		orphanMap, wWarn, lErrs := m.scanOrphanTmuxWindows(context.Background(), cfg, callerPane, name)
 		warnings = append(warnings, wWarn...)
+		if opts.Kill {
+			scanErrs = append(scanErrs, lErrs...)
+		} else {
+			for _, e := range lErrs {
+				warnings = append(warnings, "warning: "+e)
+			}
+		}
 		for _, items := range orphanMap {
 			found = append(found, items...)
 		}
 	}
 	if len(found) == 0 {
+		msg := cfg.Tr(fmt.Sprintf("%s 没有留下在跑的进程、容器或孤儿窗口", name), fmt.Sprintf("%s left nothing running", name))
+		if len(scanErrs) > 0 {
+			msg = cfg.Tr(fmt.Sprintf("%s 无法完成孤儿 tmux 窗口扫描（未清理）", name), fmt.Sprintf("%s could not complete orphan tmux window scan (nothing killed)", name))
+		}
 		return &LeftoversResult{
 			Warnings: warnings,
-			Message:  cfg.Tr(fmt.Sprintf("%s 没有留下在跑的进程、容器或孤儿窗口", name), fmt.Sprintf("%s left nothing running", name)),
+			Errors:   scanErrs,
+			Message:  msg,
 		}, nil
 	}
 
@@ -518,11 +549,12 @@ func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 		}
 		lines = append(lines, cfg.Tr("已停掉：", "stopped: ")+stoppedStr+tail)
 	}
+	allErrs := append(scanErrs, killErrs...)
 	return &LeftoversResult{
 		Groups:   []LeftoversGroup{{Worker: name, Items: found}},
 		Stopped:  stopped,
 		Warnings: warnings,
-		Errors:   killErrs,
+		Errors:   allErrs,
 		Message:  strings.Join(lines, "\n"),
 	}, nil
 }

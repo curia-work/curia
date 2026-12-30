@@ -14,6 +14,10 @@ import (
 
 var reqCounter uint64
 
+// ErrDial indicates that establishing the UDS connection to the daemon failed
+// before any request was transmitted, so callers may safely fall back locally.
+var ErrDial = errors.New("uds dial failed")
+
 // Client talks to the Curia UDS Control Server over NDJSON.
 type Client struct {
 	SocketPath string
@@ -41,7 +45,7 @@ func (c *Client) CallContext(ctx context.Context, method string, params map[stri
 	dialer := &net.Dialer{Timeout: DialTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", c.SocketPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrDial, err)
 	}
 	defer conn.Close()
 

@@ -122,6 +122,7 @@ type Daemon struct {
 	controlSock              string
 	remoteReconcileMu        sync.Mutex
 	remoteReconcileCh        chan struct{}
+	remoteSyncHold           map[string]time.Time
 	remoteViewRestoreMu      sync.Mutex
 	remoteViewRestoreAt      map[string]time.Time
 	remoteViewPendingMu      sync.Mutex

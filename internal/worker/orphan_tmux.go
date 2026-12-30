@@ -230,14 +230,6 @@ func orphanWorkerKeyFromLocalWindowName(wname string) string {
 	return ""
 }
 
-func isGenericShellName(wname string) bool {
-	switch strings.ToLower(strings.TrimSpace(wname)) {
-	case "bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh", "tmux":
-		return true
-	}
-	return false
-}
-
 func hasRemoteViewStartCmd(cmds []string) bool {
 	for _, c := range cmds {
 		if strings.Contains(c, "remote-view") {
@@ -269,13 +261,14 @@ func sliceContains(xs []string, target string) bool {
 	return false
 }
 
-func (m *Manager) scanOrphanTmuxWindows(ctx context.Context, cfg *config.Config, callerPane, nameFilter string) (map[string][]Leftover, []string) {
+func (m *Manager) scanOrphanTmuxWindows(ctx context.Context, cfg *config.Config, callerPane, nameFilter string) (map[string][]Leftover, []string, []string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	prot := m.buildRegisteredProtectionSet(cfg)
 	out := map[string][]Leftover{}
 	var warnings []string
+	var localScanErrs []string
 
 	// 1. Scan local tmux session (e.g. "curia"), strictly protecting secretary (%0) and registered workers.
 	sock := firstNonEmpty(m.Tmux.Socket, cfg.TmuxSocket)
@@ -283,7 +276,7 @@ func (m *Manager) scanOrphanTmuxWindows(ctx context.Context, cfg *config.Config,
 	if sess != "" {
 		details, err := m.Tmux.ListSessionWindowDetails(sock, sess)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("warning: could not inspect local tmux session %q: %v", sess, err))
+			localScanErrs = append(localScanErrs, fmt.Sprintf("could not inspect local tmux session %q: %v", sess, err))
 		} else {
 			for _, wd := range details {
 				if callerPane != "" && sliceContains(wd.PaneIDs, callerPane) {
@@ -297,7 +290,11 @@ func (m *Manager) scanOrphanTmuxWindows(ctx context.Context, cfg *config.Config,
 					continue
 				}
 				sure := true
-				if wd.AutoRenameOn && isGenericShellName(wd.Name) && !wd.HasSidebar && !wd.AllDead &&
+				// Curia worker windows always disable automatic-rename (via NewWindow/RenameWindow).
+				// Any live window still using automatic-rename without Curia markers (e.g. a user
+				// opening a window with Ctrl-b c and running vim/htop/ssh/tail) must be treated as
+				// unsure so `curia leftovers --kill` never kills user windows.
+				if wd.AutoRenameOn && !wd.HasSidebar && !wd.AllDead &&
 					!hasRemoteViewStartCmd(wd.StartCommands) && !m.hasKnownWorkerDir(wKey) {
 					sure = false
 				}
@@ -409,7 +406,7 @@ func (m *Manager) scanOrphanTmuxWindows(ctx context.Context, cfg *config.Config,
 		}
 	}
 
-	return out, warnings
+	return out, warnings, localScanErrs
 }
 
 func mergeOrphanTmuxGroups(existing []LeftoversGroup, orphanMap map[string][]Leftover) []LeftoversGroup {

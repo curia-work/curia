@@ -3,15 +3,20 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/daemon"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/tmuxcc"
+	"github.com/curia-work/curia/internal/uds"
 	"github.com/curia-work/curia/internal/worker"
 )
 
@@ -203,5 +208,74 @@ func TestCLICloseProxiesThroughDaemonUDSBypassingCallerSandbox(t *testing.T) {
 	}
 	if w, _ := registry.New(home).Lookup("w-no-daemon", false); w != nil {
 		t.Fatalf("expected w-no-daemon removed from registry under --force")
+	}
+
+	// 3. With daemon stopped, sandboxed `curia leftovers --kill` MUST exit non-zero when tmux scan returns Permission denied!
+	_, errOut, code = runSandboxedCLI("leftovers", "--kill")
+	if code == 0 {
+		t.Fatalf("expected sandboxed fallback `curia leftovers --kill` to exit non-zero on tmux Permission denied, got 0")
+	}
+	if !strings.Contains(errOut, "Permission denied") {
+		t.Fatalf("expected Permission denied on stderr for sandboxed leftovers --kill, got %q", errOut)
+	}
+}
+
+func TestTryUDSWithTimeoutFallsBackOnlyOnDialFailure(t *testing.T) {
+	// 1. Stale/unlistening socket file -> dial fails with uds.ErrDial -> falls back (nil, false).
+	staleHome, err := os.MkdirTemp("/tmp", "curia-uds-stale-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(staleHome) })
+	staleSock := config.ControlSocketPath(staleHome)
+	ln1, err := net.Listen("unix", staleSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close listener and re-create a dead socket or leave a non-listening socket file:
+	// unlinkOnClose removes it on Go Close, so bind a dummy file that cannot be dialed.
+	_ = ln1.Close()
+	if err := os.WriteFile(staleSock, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if resp, ok := tryUDSWithTimeout(staleHome, "worker.close", map[string]any{"name": "x"}, 200*time.Millisecond); ok || resp != nil {
+		t.Fatalf("expected dial failure to fall back with (nil, false), got ok=%v resp=%+v", ok, resp)
+	}
+
+	// 2. Live UDS listener accepts connection and stalls past timeout -> MUST NOT fall back locally!
+	liveHome, err := os.MkdirTemp("/tmp", "curia-uds-live-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(liveHome) })
+	liveSock := config.ControlSocketPath(liveHome)
+	ln2, err := net.Listen("unix", liveSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+
+	go func() {
+		for {
+			c, err := ln2.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	resp, ok := tryUDSWithTimeout(liveHome, "worker.close", map[string]any{"name": "x"}, 150*time.Millisecond)
+	if !ok || resp == nil {
+		t.Fatalf("expected post-connect timeout to return (resp, true) and NOT fall back locally, got ok=%v resp=%+v", ok, resp)
+	}
+	if resp.Error == nil || resp.Error.Code != uds.ErrTimeout {
+		t.Fatalf("expected TIMEOUT RPC error on post-connect deadline, got %+v", resp)
+	}
+	if resp.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit code on post-connect timeout, got %+v", resp)
 	}
 }

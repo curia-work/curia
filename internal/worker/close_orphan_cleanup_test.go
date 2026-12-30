@@ -452,3 +452,334 @@ func TestLeftoversDetectsAndKillsLocalAndRemoteOrphanWindowsSafely(t *testing.T)
 		}
 	}
 }
+
+func TestLeftoversProtectsUserAutoRenameWindowsFromKill(t *testing.T) {
+	// Part 1: Deterministic check for user windows (vim, htop, ssh, tail) with automatic-rename=1.
+	t.Run("auto-rename-non-shell-names-marked-unsure", func(t *testing.T) {
+		home := t.TempDir()
+		cfgBytes, _ := json.MarshalIndent(map[string]any{
+			"language":     "en",
+			"tmux_session": "curia",
+		}, "", "  ")
+		if err := os.WriteFile(filepath.Join(home, "config.json"), append(cfgBytes, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		killedLog := filepath.Join(t.TempDir(), "killed.log")
+		binDir := t.TempDir()
+		fakeTmux := filepath.Join(binDir, "tmux")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "list-panes" ]; then
+  printf '%%s\n' \
+    '@0|secretary|%%0|0|secretary||0|claude' \
+    '@10|vim|%%10|0|||1|bash' \
+    '@11|htop|%%11|0|||1|bash' \
+    '@12|ssh|%%12|0|||1|bash' \
+    '@13|tail|%%13|0|||1|bash' \
+    '@14|orphan-worker|%%14|0|||0|codex'
+  exit 0
+fi
+if [ "$1" = "kill-window" ]; then
+  echo "$*" >> %q
+  exit 0
+fi
+exit 0
+`, killedLog)
+		if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := NewManager(Options{Home: home, TmuxSession: "curia", Sleep: func(time.Duration) {}})
+		defer mgr.Shutdown()
+		mgr.Tmux.TmuxBin = fakeTmux
+
+		scanRes, err := mgr.Leftovers(LeftoversOptions{})
+		if err != nil {
+			t.Fatalf("Leftovers scan failed: %v", err)
+		}
+		byID := map[string]Leftover{}
+		for _, g := range scanRes.Groups {
+			for _, it := range g.Items {
+				if it.Kind == "tmux" {
+					byID[it.ID] = it
+				}
+			}
+		}
+		for _, id := range []string{"@10", "@11", "@12", "@13"} {
+			it, ok := byID[id]
+			if !ok {
+				t.Fatalf("expected user auto-rename window %s in scan output, got %+v", id, byID)
+			}
+			if it.Sure {
+				t.Fatalf("user auto-rename window %s (%s) MUST have Sure=false to prevent --kill, got %+v", id, it.WindowName, it)
+			}
+		}
+		if orphan, ok := byID["@14"]; !ok || !orphan.Sure {
+			t.Fatalf("expected orphan-worker @14 with automatic-rename=0 to have Sure=true, got %+v", orphan)
+		}
+
+		killRes, err := mgr.Leftovers(LeftoversOptions{Kill: true})
+		if err != nil {
+			t.Fatalf("Leftovers --kill failed: %v", err)
+		}
+		if len(killRes.Errors) > 0 {
+			t.Fatalf("unexpected kill errors: %v", killRes.Errors)
+		}
+		killedBytes, _ := os.ReadFile(killedLog)
+		killedText := string(killedBytes)
+		if !strings.Contains(killedText, "@14") {
+			t.Fatalf("expected orphan-worker @14 to be killed, killed log: %q", killedText)
+		}
+		for _, protectedID := range []string{"@10", "@11", "@12", "@13"} {
+			if strings.Contains(killedText, protectedID) {
+				t.Fatalf("FATAL: user auto-rename window %s was killed! log: %q", protectedID, killedText)
+			}
+		}
+	})
+
+	// Part 2: Real tmux session verification (Ctrl-b c style new-window without -n keeps automatic-rename on).
+	t.Run("real-tmux-manual-window-untouched-by-kill", func(t *testing.T) {
+		if _, err := exec.LookPath("tmux"); err != nil {
+			t.Skip("tmux required")
+		}
+		home := t.TempDir()
+		tmuxTmp, err := os.MkdirTemp("/tmp", "curia-userwin-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmuxTmp) })
+
+		sock := fmt.Sprintf("cuw-%d", os.Getpid())
+		sess := "curia"
+		t.Cleanup(func() {
+			_ = tmuxcc.KillIsolatedServer(tmuxTmp, sock, sess)
+		})
+		t.Setenv("TMUX_TMPDIR", tmuxTmp)
+		t.Setenv("TMUX", "")
+		t.Setenv("TMUX_PANE", "")
+
+		runTmux := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("tmux", append([]string{"-L", sock}, args...)...)
+			cmd.Env = tmuxcc.IsolatedEnv(tmuxTmp)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("tmux %v failed: %v (%s)", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		secOut := runTmux("new-session", "-d", "-s", sess, "-n", "secretary", "-P", "-F", "#{window_id} #{pane_id}", "sleep", "60")
+		secPane := strings.Fields(secOut)[1]
+		runTmux("set-option", "-p", "-t", secPane, "@curia-role", "secretary")
+
+		// Manual user window (no -n -> automatic-rename stays on, window name becomes "sleep", not a generic shell).
+		userWin := runTmux("new-window", "-d", "-t", "="+sess+":", "-P", "-F", "#{window_id}", "sleep", "60")
+		// Genuine orphan worker window (named with -n -> automatic-rename off).
+		orphanWin := runTmux("new-window", "-d", "-t", "="+sess+":", "-n", "orphan-real", "-P", "-F", "#{window_id}", "sleep", "60")
+
+		cfgBytes, _ := json.MarshalIndent(map[string]any{
+			"language":     "en",
+			"tmux_socket":  sock,
+			"tmux_session": sess,
+		}, "", "  ")
+		if err := os.WriteFile(filepath.Join(home, "config.json"), append(cfgBytes, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := NewManager(Options{Home: home, TmuxSocket: sock, TmuxSession: sess, TmuxTmpDir: tmuxTmp, Sleep: func(time.Duration) {}})
+		defer mgr.Shutdown()
+
+		killRes, err := mgr.Leftovers(LeftoversOptions{Kill: true})
+		if err != nil || len(killRes.Errors) > 0 {
+			t.Fatalf("Leftovers --kill failed: err=%v errs=%v", err, killRes.Errors)
+		}
+		alive := mgr.Tmux.AliveWindows(sock, sess)
+		if !alive[userWin] {
+			t.Fatalf("FATAL: user auto-rename window %s was killed by leftovers --kill!", userWin)
+		}
+		if alive[orphanWin] {
+			t.Fatalf("expected orphan window %s to be killed", orphanWin)
+		}
+	})
+}
+
+func TestRemoteShelveLocalTabFailurePreservesRemoteConsistency(t *testing.T) {
+	home := t.TempDir()
+	cfgBytes, _ := json.MarshalIndent(map[string]any{
+		"language":     "en",
+		"tmux_session": "curia",
+		"hosts": map[string]any{
+			"gce-dev": map[string]any{
+				"target":       "dev@10.0.0.2",
+				"tmux_session": "curia-remote",
+			},
+		},
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), append(cfgBytes, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeTmux := writeFakeFailingTmux(t, "error connecting to /tmp/tmux-1000/default (Permission denied)")
+	var (
+		remoteKillCalls    int
+		remoteCleanupCalls int
+		remoteKillErr      error
+		regStatusOnCleanup string
+	)
+
+	var mgr *Manager
+	mgr = NewManager(Options{
+		Home:  home,
+		Sleep: func(time.Duration) {},
+		RemoteKillWindowFn: func(_ context.Context, _ RemoteHostConfig, _ string) error {
+			remoteKillCalls++
+			return remoteKillErr
+		},
+		RemoteCleanupFn: func(_ context.Context, _ RemoteHostConfig, name string) error {
+			remoteCleanupCalls++
+			if w, _ := mgr.Registry.Lookup(name, false); w != nil {
+				regStatusOnCleanup = w.String("status")
+			}
+			return nil
+		},
+	})
+	defer mgr.Shutdown()
+	mgr.Tmux.TmuxBin = fakeTmux
+
+	seedRemote := func(name, win, localWin string) {
+		if err := mgr.Registry.Update(func(r *registry.Registry) error {
+			r.Workers[name] = registry.Worker{
+				"name":           name,
+				"agent":          "agy",
+				"model":          "gemini-3",
+				"dir":            "/home/dev/repo",
+				"status":         "DONE",
+				"session":        "rem-sid-1",
+				"host":           "dev@10.0.0.2",
+				"host_alias":     "gce-dev",
+				"remote_session": "curia-remote",
+				"window":         win,
+				"local_window":   localWin,
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Non-force remote shelve where local mirror tab kill fails (Permission denied):
+	//    MUST fail without killing remote window, without deleting remote files, and without mutating registry.
+	seedRemote("rem-shelve-ltab", "@12", "@5")
+	if _, err := mgr.Shelve(context.Background(), ShelveOptions{Name: "rem-shelve-ltab"}); err == nil {
+		t.Fatalf("expected non-force remote Shelve to fail when local mirror tab kill fails")
+	} else if !strings.Contains(err.Error(), "@5") || !strings.Contains(err.Error(), "Permission denied") {
+		t.Fatalf("expected error referencing @5 and Permission denied, got: %v", err)
+	}
+	if remoteKillCalls != 0 {
+		t.Fatalf("expected remoteKillWindow NOT called when non-force local mirror tab close failed, got %d calls", remoteKillCalls)
+	}
+	if remoteCleanupCalls != 0 {
+		t.Fatalf("expected remoteCleanupFiles NOT called when non-force Shelve refused registry update, got %d calls", remoteCleanupCalls)
+	}
+	if w, _ := mgr.Registry.Lookup("rem-shelve-ltab", false); w == nil || w.String("status") != "DONE" || w.String("window") != "@12" {
+		t.Fatalf("expected registry entry completely unchanged after refusal, got %+v", w)
+	}
+
+	// 2. Force remote shelve where local mirror tab kill fails but remote window kill succeeds:
+	//    MUST commit SHELVED to registry BEFORE calling remoteCleanupFiles, and warn about @5.
+	res, err := mgr.Shelve(context.Background(), ShelveOptions{Name: "rem-shelve-ltab", Force: true})
+	if err != nil {
+		t.Fatalf("remote Shelve --force failed unexpectedly: %v", err)
+	}
+	if !res.WindowKillFailed || res.OrphanWindow != "@5" {
+		t.Fatalf("expected WindowKillFailed=true and OrphanWindow=@5, got %+v", res)
+	}
+	if remoteKillCalls != 1 || remoteCleanupCalls != 1 {
+		t.Fatalf("expected 1 remote kill and 1 remote cleanup under --force, got kill=%d cleanup=%d", remoteKillCalls, remoteCleanupCalls)
+	}
+	if regStatusOnCleanup != "SHELVED" {
+		t.Fatalf("expected registry status to already be SHELVED when remoteCleanupFiles ran, got %q", regStatusOnCleanup)
+	}
+	if w, _ := mgr.Registry.Lookup("rem-shelve-ltab", false); w == nil || w.String("status") != "SHELVED" {
+		t.Fatalf("expected worker marked SHELVED after --force, got %+v", w)
+	}
+
+	// 3. Non-force remote shelve where local_window is empty and remoteKillWindow fails:
+	//    MUST fail without calling remoteCleanupFiles or modifying registry.
+	remoteKillCalls = 0
+	remoteCleanupCalls = 0
+	remoteKillErr = errors.New("ssh dial failed: connection refused")
+	seedRemote("rem-shelve-rfail", "@13", "")
+	if _, err := mgr.Shelve(context.Background(), ShelveOptions{Name: "rem-shelve-rfail"}); err == nil {
+		t.Fatalf("expected non-force remote Shelve to fail when remote kill fails")
+	}
+	if remoteCleanupCalls != 0 {
+		t.Fatalf("expected remoteCleanupFiles NOT called when remote kill failed, got %d", remoteCleanupCalls)
+	}
+	if w, _ := mgr.Registry.Lookup("rem-shelve-rfail", false); w == nil || w.String("status") != "DONE" {
+		t.Fatalf("expected registry entry preserved, got %+v", w)
+	}
+}
+
+func TestLeftoversKillReturnsErrorWhenTmuxPermissionDenied(t *testing.T) {
+	home := t.TempDir()
+	cfgBytes, _ := json.MarshalIndent(map[string]any{
+		"language":     "en",
+		"tmux_session": "curia",
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), append(cfgBytes, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeTmux := writeFakeFailingTmux(t, "error connecting to /tmp/tmux-1000/default (Permission denied)")
+	mgr := NewManager(Options{Home: home, TmuxSession: "curia", Sleep: func(time.Duration) {}})
+	defer mgr.Shutdown()
+	mgr.Tmux.TmuxBin = fakeTmux
+
+	// 1. Read-only scan (Kill: false): emits warning, Errors remains empty.
+	scanRes, err := mgr.Leftovers(LeftoversOptions{Kill: false})
+	if err != nil {
+		t.Fatalf("Leftovers scan returned unexpected error: %v", err)
+	}
+	if len(scanRes.Warnings) == 0 || !strings.Contains(scanRes.Warnings[0], "Permission denied") {
+		t.Fatalf("expected Permission denied warning in read-only scan, got warnings=%v", scanRes.Warnings)
+	}
+	if len(scanRes.Errors) != 0 {
+		t.Fatalf("expected 0 errors in read-only scan, got %v", scanRes.Errors)
+	}
+
+	// 2. `leftovers --kill`: MUST report error (non-zero exit code) instead of silent 0!
+	killRes, err := mgr.Leftovers(LeftoversOptions{Kill: true})
+	if err != nil {
+		t.Fatalf("Leftovers --kill returned unexpected error: %v", err)
+	}
+	if len(killRes.Errors) == 0 || !strings.Contains(killRes.Errors[0], "Permission denied") {
+		t.Fatalf("expected Permission denied in Leftovers --kill Errors, got res=%+v", killRes)
+	}
+
+	// 3. `leftovers <unregistered-name> --kill`: MUST also report error when tmux scan fails!
+	namedKillRes, err := mgr.Leftovers(LeftoversOptions{Name: "ghost-worker", Kill: true})
+	if err != nil {
+		t.Fatalf("Leftovers ghost-worker --kill returned unexpected error: %v", err)
+	}
+	if len(namedKillRes.Errors) == 0 || !strings.Contains(namedKillRes.Errors[0], "Permission denied") {
+		t.Fatalf("expected Permission denied in named Leftovers --kill Errors, got res=%+v", namedKillRes)
+	}
+
+	// 4. Genuine missing tmux server (tmux 3.4+ "error connecting to ... (No such file or directory)")
+	//    with TMUX unset MUST be treated as no server running (0 errors), while with TMUX pointing at
+	//    the same socket MUST be treated as sandbox-hidden error!
+	t.Setenv("TMUX", "")
+	noSrvTmux := writeFakeFailingTmux(t, "error connecting to /tmp/tmux-1000/default (No such file or directory)")
+	mgr.Tmux.TmuxBin = noSrvTmux
+	cleanRes, err := mgr.Leftovers(LeftoversOptions{Kill: true})
+	if err != nil || len(cleanRes.Errors) != 0 {
+		t.Fatalf("expected 0 errors when no tmux server exists and TMUX is unset, got err=%v res=%+v", err, cleanRes)
+	}
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,99999,0")
+	hiddenRes, err := mgr.Leftovers(LeftoversOptions{Kill: true})
+	if err != nil || len(hiddenRes.Errors) == 0 {
+		t.Fatalf("expected error when TMUX env points to socket hidden by sandbox, got err=%v res=%+v", err, hiddenRes)
+	}
+}

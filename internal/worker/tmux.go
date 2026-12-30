@@ -486,7 +486,6 @@ func isLocalTmuxTargetGone(sock string, err error) bool {
 	if strings.Contains(low, "permission denied") ||
 		strings.Contains(low, "operation not permitted") ||
 		strings.Contains(low, "connection refused") ||
-		strings.Contains(low, "error connecting to") ||
 		strings.Contains(low, "failed to connect to server") ||
 		strings.Contains(low, "executable file not found") {
 		return false
@@ -496,9 +495,13 @@ func isLocalTmuxTargetGone(sock string, err error) bool {
 		strings.Contains(low, "can't find pane") {
 		return true
 	}
-	if strings.Contains(low, "no server running") {
+	// tmux <=3.3 reports "no server running on <sock>"; tmux 3.4+ reports
+	// "error connecting to <sock> (No such file or directory)" when no server exists.
+	noServer := strings.Contains(low, "no server running") ||
+		(strings.Contains(low, "error connecting to") && strings.Contains(low, "no such file or directory"))
+	if noServer {
 		// If TMUX env points at this socket (e.g. sandboxed secretary running inside tmux
-		// where /tmp/tmux-<uid> is hidden by the sandbox), "no server running" is NOT
+		// where /tmp/tmux-<uid> is hidden by the sandbox), missing socket is NOT
 		// confirmation that the window is gone.
 		if tmuxEnv := strings.TrimSpace(os.Getenv("TMUX")); tmuxEnv != "" {
 			envSockPath, _, _ := strings.Cut(tmuxEnv, ",")
@@ -508,13 +511,20 @@ func isLocalTmuxTargetGone(sock string, err error) bool {
 				return false
 			}
 		}
+		var sockPath string
 		if idx := strings.Index(low, "no server running on "); idx >= 0 {
 			rest := strings.TrimSpace(err.Error()[idx+len("no server running on "):])
-			rest = strings.TrimRight(rest, ").\n\r ")
-			if rest != "" {
-				if _, statErr := os.Stat(filepath.Dir(rest)); statErr != nil && errors.Is(statErr, os.ErrPermission) {
-					return false
-				}
+			sockPath = strings.TrimRight(rest, ").\n\r ")
+		} else if idx := strings.Index(low, "error connecting to "); idx >= 0 {
+			rest := strings.TrimSpace(err.Error()[idx+len("error connecting to "):])
+			if pIdx := strings.Index(rest, " ("); pIdx >= 0 {
+				rest = rest[:pIdx]
+			}
+			sockPath = strings.TrimSpace(rest)
+		}
+		if sockPath != "" {
+			if _, statErr := os.Stat(filepath.Dir(sockPath)); statErr != nil && errors.Is(statErr, os.ErrPermission) {
+				return false
 			}
 		}
 		return true

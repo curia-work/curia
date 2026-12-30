@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -277,8 +278,10 @@ func tryUDS(home, method string, params map[string]any) (*uds.Response, bool) {
 }
 
 // tryUDSWithTimeout attempts a UDS RPC call with an explicit timeout (for operations that
-// may perform tmux or SSH calls inside the unsandboxed daemon). Returns (nil, false) if
-// daemon.sock is absent/unreachable or if the running daemon does not support method yet.
+// may perform tmux or SSH calls inside the unsandboxed daemon). Returns (nil, false) ONLY
+// when daemon.sock is absent/unreachable (dial failure) or when the running daemon does not
+// support method yet. Post-connect errors (such as execution timeout) return an error
+// response with ok=true so the caller does not duplicate side-effecting operations locally.
 func tryUDSWithTimeout(home, method string, params map[string]any, timeout time.Duration) (*uds.Response, bool) {
 	sock := config.ControlSocketPath(home)
 	if _, err := os.Stat(sock); err != nil {
@@ -288,7 +291,20 @@ func tryUDSWithTimeout(home, method string, params map[string]any, timeout time.
 	defer cancel()
 	resp, err := uds.NewClient(sock).CallContext(ctx, method, params, uds.DefaultContext())
 	if err != nil {
-		return nil, false
+		if errors.Is(err, uds.ErrDial) {
+			return nil, false
+		}
+		code := uds.ErrInternalError
+		if errors.Is(err, context.DeadlineExceeded) {
+			code = uds.ErrTimeout
+		}
+		return &uds.Response{
+			Error: &uds.RPCError{
+				Code:    code,
+				Message: fmt.Sprintf("daemon UDS %s failed after connecting (not falling back to local execution): %v", method, err),
+			},
+			ExitCode: 1,
+		}, true
 	}
 	if resp.Error != nil && resp.Error.Code == uds.ErrMethodNotFound {
 		return nil, false
