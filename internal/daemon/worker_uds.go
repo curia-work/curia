@@ -2,7 +2,10 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +15,179 @@ import (
 	"github.com/curia-work/curia/internal/worker"
 	"golang.org/x/crypto/ssh"
 )
+
+// handleUDSWorkerSpawn executes `curia spawn` inside the unsandboxed daemon process via UDS
+// so callers running inside a restricted sandbox (blocked /tmp/tmux-*, agy oauth token, or ~/.ssh/*)
+// can reliably spawn local and remote workers without double-running.
+func (d *Daemon) handleUDSWorkerSpawn(ctx context.Context, params map[string]any) (map[string]any, int, error) {
+	name := strings.TrimSpace(strVal(params, "name"))
+	if name == "" {
+		return nil, 1, fmt.Errorf("spawn: worker name is required")
+	}
+	callerCwd := strings.TrimSpace(strVal(params, "caller_cwd"))
+	host := strings.TrimSpace(strVal(params, "host"))
+	dir := strings.TrimSpace(strVal(params, "dir"))
+	if host == "" {
+		dir = resolveCallerRelativePath(dir, callerCwd)
+	}
+	briefFiles := strSliceVal(params, "brief_files")
+	for i, bf := range briefFiles {
+		briefFiles[i] = resolveCallerRelativePath(bf, callerCwd)
+	}
+
+	agentName := strings.TrimSpace(strVal(params, "agent"))
+	if agentName == "" {
+		agentName = strings.TrimSpace(strVal(params, "engine"))
+	}
+	forWorker := strings.TrimSpace(strVal(params, "for"))
+	if forWorker == "" {
+		forWorker = strings.TrimSpace(strVal(params, "for_worker"))
+	}
+	budgetUSD := floatVal(params, "budget")
+	if budgetUSD == 0 {
+		budgetUSD = floatVal(params, "budget_usd")
+	}
+
+	mgr := d.workerManager()
+	defer mgr.Shutdown()
+
+	res, err := mgr.Spawn(ctx, worker.SpawnOptions{
+		Name:       name,
+		Task:       strVal(params, "task"),
+		BriefFiles: briefFiles,
+		Dir:        dir,
+		Host:       host,
+		Model:      strVal(params, "model"),
+		Agent:      agentName,
+		Discuss:    boolVal(params, "discuss", false),
+		ForWorker:  forWorker,
+		BudgetUSD:  budgetUSD,
+		Effort:     strVal(params, "effort"),
+		NoWait:     boolVal(params, "no_wait", false),
+	})
+	if err != nil {
+		return nil, 1, err
+	}
+
+	d.clearRemoteInspectorCache(res.Name)
+	d.broadcastStateAsync(true, "worker.spawn", false)
+
+	return map[string]any{
+		"ok":     true,
+		"stdout": res.Message + "\n",
+		"result": res,
+	}, 0, nil
+}
+
+// handleUDSWorkerWake executes `curia wake` inside the unsandboxed daemon process via UDS.
+func (d *Daemon) handleUDSWorkerWake(ctx context.Context, params map[string]any) (map[string]any, int, error) {
+	name := strings.TrimSpace(strVal(params, "name"))
+	if name == "" {
+		return nil, 1, fmt.Errorf("wake: worker name is required")
+	}
+	callerCwd := strings.TrimSpace(strVal(params, "caller_cwd"))
+	briefPath := resolveCallerRelativePath(strings.TrimSpace(strVal(params, "brief_path")), callerCwd)
+	useBrief := boolVal(params, "brief", false) || briefPath != ""
+
+	mgr := d.workerManager()
+	defer mgr.Shutdown()
+
+	dir := d.resolveWakeDir(mgr, name, strVal(params, "dir"), callerCwd)
+
+	res, err := mgr.Wake(ctx, worker.WakeOptions{
+		Name:        name,
+		Model:       strVal(params, "model"),
+		Dir:         dir,
+		UseBrief:    useBrief,
+		BriefPath:   briefPath,
+		Effort:      strVal(params, "effort"),
+		Instruction: strVal(params, "instruction"),
+		Quiet:       boolVal(params, "quiet", false),
+		NoWait:      boolVal(params, "no_wait", false),
+	})
+	if err != nil {
+		return nil, 1, err
+	}
+
+	d.clearRemoteInspectorCache(res.Name)
+	d.broadcastStateAsync(true, "worker.woken", false)
+
+	return map[string]any{
+		"ok":     true,
+		"stdout": res.Message + "\n",
+		"result": res,
+	}, 0, nil
+}
+
+func (d *Daemon) resolveWakeDir(mgr *worker.Manager, name, dir, callerCwd string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || callerCwd == "" {
+		return dir
+	}
+	resolvedName := mgr.ResolveName(name)
+	if w, err := d.Registry.Lookup(resolvedName, false); err == nil && w != nil && strings.TrimSpace(w.String("host")) != "" {
+		return dir
+	}
+	return resolveCallerRelativePath(dir, callerCwd)
+}
+
+func resolveCallerRelativePath(p, callerCwd string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" || callerCwd == "" {
+		return p
+	}
+	if filepath.IsAbs(trimmed) || trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		return trimmed
+	}
+	return filepath.Join(callerCwd, trimmed)
+}
+
+func strSliceVal(m map[string]any, key string) []string {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case []string:
+		out := make([]string, len(v))
+		copy(out, v)
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func floatVal(m map[string]any, key string) float64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f
+		}
+	}
+	return 0
+}
 
 // handleUDSWorkerClose executes `curia close` inside the unsandboxed daemon process via UDS
 // so callers running inside a restricted sandbox (blocked /tmp/tmux-* or ~/.ssh/*) still

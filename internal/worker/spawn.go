@@ -211,6 +211,9 @@ func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, e
 
 	var result *SpawnResult
 	err = m.withSpawnLock(name, func() error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		reg, err := m.Registry.Read()
 		if err != nil {
 			return err
@@ -281,6 +284,9 @@ func (m *Manager) resolveSpawnAgentAndModel(cfg *config.Config, opts SpawnOption
 func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, task, summaryTask string, opts SpawnOptions) (*SpawnResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	ag, model, err := m.resolveSpawnAgentAndModel(cfg, opts)

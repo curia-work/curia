@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,17 @@ func readStdinIfPiped() string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+func resolveCLIRelativePath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" || filepath.IsAbs(trimmed) || trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		return p
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		return abs
+	}
+	return p
 }
 
 // ---------- spawn ----------
@@ -76,15 +88,46 @@ func runSpawn(args []string) int {
 		task = readStdinIfPiped()
 	}
 
-	mgr := newWorkerManager(config.DefaultHome())
+	home := config.DefaultHome()
+	host := pa.values["host"]
+	dir := pa.values["dir"]
+	if strings.TrimSpace(host) == "" {
+		dir = resolveCLIRelativePath(dir)
+	}
+	var briefFiles []string
+	if len(pa.multi["brief-file"]) > 0 {
+		briefFiles = make([]string, len(pa.multi["brief-file"]))
+		for i, bf := range pa.multi["brief-file"] {
+			briefFiles[i] = resolveCLIRelativePath(bf)
+		}
+	}
+
+	if resp, ok := tryUDSWithTimeout(home, "worker.spawn", map[string]any{
+		"name":        pa.pos[0],
+		"task":        task,
+		"brief_files": briefFiles,
+		"dir":         dir,
+		"host":        host,
+		"model":       pa.values["model"],
+		"agent":       pa.values["agent"],
+		"discuss":     pa.bools["discuss"],
+		"for":         pa.values["for"],
+		"budget":      budgetUSD,
+		"effort":      pa.values["effort"],
+		"no_wait":     pa.bools["no-wait"],
+	}, 95*time.Second); ok {
+		return emitUDSResult(resp)
+	}
+
+	mgr := newWorkerManager(home)
 	defer mgr.Shutdown()
 
 	res, err := mgr.Spawn(context.Background(), worker.SpawnOptions{
 		Name:       pa.pos[0],
 		Task:       task,
-		BriefFiles: pa.multi["brief-file"],
-		Dir:        pa.values["dir"],
-		Host:       pa.values["host"],
+		BriefFiles: briefFiles,
+		Dir:        dir,
+		Host:       host,
 		Model:      pa.values["model"],
 		Agent:      pa.values["agent"],
 		Discuss:    pa.bools["discuss"],
@@ -229,7 +272,23 @@ func runWake(args []string) int {
 		instruction = readStdinIfPiped()
 	}
 
-	mgr := newWorkerManager(config.DefaultHome())
+	home := config.DefaultHome()
+	resolvedBriefPath := resolveCLIRelativePath(briefPath)
+	if resp, ok := tryUDSWithTimeout(home, "worker.wake", map[string]any{
+		"name":        pa.pos[0],
+		"model":       pa.values["model"],
+		"dir":         pa.values["dir"],
+		"brief":       useBrief,
+		"brief_path":  resolvedBriefPath,
+		"effort":      pa.values["effort"],
+		"instruction": instruction,
+		"quiet":       pa.bools["quiet"],
+		"no_wait":     pa.bools["no-wait"],
+	}, 95*time.Second); ok {
+		return emitUDSResult(resp)
+	}
+
+	mgr := newWorkerManager(home)
 	defer mgr.Shutdown()
 
 	res, err := mgr.Wake(context.Background(), worker.WakeOptions{
@@ -237,7 +296,7 @@ func runWake(args []string) int {
 		Model:       pa.values["model"],
 		Dir:         pa.values["dir"],
 		UseBrief:    useBrief,
-		BriefPath:   briefPath,
+		BriefPath:   resolvedBriefPath,
 		Effort:      pa.values["effort"],
 		Instruction: instruction,
 		Quiet:       pa.bools["quiet"],
