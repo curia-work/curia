@@ -37,6 +37,7 @@ import { ComposerBar, formatCompactModelChip } from './ComposerBar';
 import { ContextUsagePopover } from './ContextUsagePopover';
 import { GitDiffView } from './GitDiffView';
 import { PermissionBanner } from './PermissionBanner';
+import { useHasSidebarPluginWidgets } from './PluginWidgets';
 import { ReportView } from './ReportView';
 import {
   hasWorkerInspectorDetails,
@@ -204,7 +205,9 @@ export const MainWorkspace: React.FC = React.memo(() => {
 
   const serverSessions = serverEntry?.state?.sessions ?? EMPTY_SESSIONS;
   const isDrilledIn = navStack.length > 1;
+  const hasSidebarPluginWidgets = useHasSidebarPluginWidgets();
   const canShowRightInspector =
+    hasSidebarPluginWidgets ||
     isSecretaryActiveSession(activeSessionName, sessionMeta) ||
     hasWorkerInspectorDetails(inspector, {
       activeSessionName,

@@ -44,7 +44,7 @@ import {
 } from '../utils/naturalReminder';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import { extractDecisionCardChoices } from '../utils/choiceExtractor';
-import { PluginSidebarWidgets } from './PluginWidgets';
+import { PluginSidebarWidgets, useHasSidebarPluginWidgets } from './PluginWidgets';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
   InspectorGoal,
@@ -803,7 +803,8 @@ export const RightInspector: React.FC = React.memo(() => {
     }
   };
 
-  if (!isSecretaryWindow && !hasWorkerDetails) {
+  const hasSidebarPluginWidgets = useHasSidebarPluginWidgets();
+  if (!isSecretaryWindow && !hasWorkerDetails && !hasSidebarPluginWidgets) {
     return null;
   }
 

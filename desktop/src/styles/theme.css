@@ -7749,6 +7749,12 @@ button {
   }
 }
 
+.spin,
+.is-spinning {
+  contain: layout style paint;
+  animation: bootstrap-spin 1s steps(12, end) infinite;
+}
+
 .bootstrap-overlay .spin {
   contain: layout style paint;
   animation: bootstrap-spin 1s steps(12, end) infinite;
@@ -8027,6 +8033,8 @@ button {
     animation: none;
   }
 
+  .spin,
+  .is-spinning,
   .pending-outgoing-status-icon.is-spinning {
     animation: none;
   }
@@ -8095,6 +8103,8 @@ button {
 [data-window-hidden='true'] .thinking-dot,
 [data-window-hidden='true'] .live-stream-cursor,
 [data-window-hidden='true'] .pending-outgoing-status-icon.is-spinning,
+[data-window-hidden='true'] .spin,
+[data-window-hidden='true'] .is-spinning,
 [data-window-hidden='true'] .composer-voice-pulse-dot,
 [data-window-hidden='true'] .bootstrap-overlay .spin,
 [data-window-hidden='true'] .reminder-parse-preview.loading .spin,
@@ -8104,6 +8114,8 @@ button {
 .animations-paused *::after,
 .animations-paused .thinking-dot,
 .animations-paused .pending-outgoing-status-icon.is-spinning,
+.animations-paused .spin,
+.animations-paused .is-spinning,
 .animations-paused .composer-voice-pulse-dot,
 .animations-paused .bootstrap-overlay .spin,
 .animations-paused .reminder-parse-preview.loading .spin,

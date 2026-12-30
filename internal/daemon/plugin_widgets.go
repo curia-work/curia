@@ -155,12 +155,7 @@ func (h *pluginWidgetHub) ListSnapshots(ctx context.Context, slotFilter string, 
 				ent = &widgetCacheEntry{}
 				h.cache[key] = ent
 			}
-			widgetCircuitOpen := !ent.circuitOpenUntil.IsZero() && now.Before(ent.circuitOpenUntil)
-			circuitOpen := pluginCircuit.Open || widgetCircuitOpen
-			circuitUntil := ent.circuitOpenUntil
-			if pluginCircuit.Open && pluginCircuit.OpenUntil.After(circuitUntil) {
-				circuitUntil = pluginCircuit.OpenUntil
-			}
+			circuitOpen, circuitUntil := effectiveCircuitStateLocked(ent, now, pluginCircuit)
 
 			needsRefresh := false
 			if !circuitOpen && !h.stopped && ent.inflight == nil {
@@ -254,16 +249,19 @@ func (h *pluginWidgetHub) RefreshNow(ctx context.Context, pluginName, widgetID s
 		case <-h.ctx.Done():
 			return nil, false, &ConflictError{Msg: "daemon shutting down"}
 		}
+		afterPluginCircuit := mgr.CircuitStatus(rec.Plugin.Name)
 		h.mu.Lock()
-		snap := h.buildSnapshotLocked(rec, spec, ent, h.nowTime(), false, time.Time{})
+		afterNow := h.nowTime()
+		circuitOpen, circuitUntil := effectiveCircuitStateLocked(ent, afterNow, afterPluginCircuit)
+		snap := h.buildSnapshotLocked(rec, spec, ent, afterNow, circuitOpen, circuitUntil)
 		h.mu.Unlock()
 		return &snap, false, nil
 	}
 
 	// Rate limit rapid manual refreshes when a recent result/attempt just finished.
 	if h.minManualInterval > 0 && !ent.lastAttemptAt.IsZero() && now.Sub(ent.lastAttemptAt) < h.minManualInterval {
-		widgetCircuitOpen := !ent.circuitOpenUntil.IsZero() && now.Before(ent.circuitOpenUntil)
-		snap := h.buildSnapshotLocked(rec, spec, ent, now, widgetCircuitOpen, ent.circuitOpenUntil)
+		circuitOpen, circuitUntil := effectiveCircuitStateLocked(ent, now, pluginCircuit)
+		snap := h.buildSnapshotLocked(rec, spec, ent, now, circuitOpen, circuitUntil)
 		h.mu.Unlock()
 		return &snap, true, nil
 	}
@@ -283,10 +281,11 @@ func (h *pluginWidgetHub) RefreshNow(ctx context.Context, pluginName, widgetID s
 		return nil, false, &ConflictError{Msg: "daemon shutting down"}
 	}
 
+	afterPluginCircuit := mgr.CircuitStatus(rec.Plugin.Name)
 	h.mu.Lock()
 	afterNow := h.nowTime()
-	widgetCircuitOpen := !ent.circuitOpenUntil.IsZero() && afterNow.Before(ent.circuitOpenUntil)
-	snap := h.buildSnapshotLocked(rec, spec, ent, afterNow, widgetCircuitOpen, ent.circuitOpenUntil)
+	circuitOpen, circuitUntil := effectiveCircuitStateLocked(ent, afterNow, afterPluginCircuit)
+	snap := h.buildSnapshotLocked(rec, spec, ent, afterNow, circuitOpen, circuitUntil)
 	h.mu.Unlock()
 	return &snap, false, nil
 }
@@ -358,6 +357,23 @@ func (h *pluginWidgetHub) pruneCache(activeKeys map[string]bool) {
 		}
 		delete(h.cache, k)
 	}
+}
+
+func effectiveCircuitStateLocked(
+	ent *widgetCacheEntry,
+	now time.Time,
+	pluginCircuit plugins.CircuitState,
+) (bool, time.Time) {
+	widgetCircuitOpen := ent != nil && !ent.circuitOpenUntil.IsZero() && now.Before(ent.circuitOpenUntil)
+	circuitOpen := pluginCircuit.Open || widgetCircuitOpen
+	var circuitUntil time.Time
+	if widgetCircuitOpen {
+		circuitUntil = ent.circuitOpenUntil
+	}
+	if pluginCircuit.Open && pluginCircuit.OpenUntil.After(circuitUntil) {
+		circuitUntil = pluginCircuit.OpenUntil
+	}
+	return circuitOpen, circuitUntil
 }
 
 func (h *pluginWidgetHub) buildSnapshotLocked(

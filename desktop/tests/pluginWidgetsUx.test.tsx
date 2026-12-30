@@ -1,10 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../src/App';
+import { MainWorkspace } from '../src/components/MainWorkspace';
 import {
   PluginSidebarWidgets,
   PluginStatusbarWidgets,
   usePluginWidgetsStore,
 } from '../src/components/PluginWidgets';
+import { useI18nStore } from '../src/i18n';
 import { useWorkbenchStore } from '../src/store/workbenchStore';
 import type { PluginWidgetEntry } from '../src/types/protocol';
 
@@ -81,6 +84,8 @@ describe('Declarative Plugin UI Widgets (Sidebar + Statusbar)', () => {
 
   afterEach(() => {
     usePluginWidgetsStore.getState().resetPluginWidgets();
+    useI18nStore.getState().resetI18nState();
+    delete window.desktopBridge;
     vi.restoreAllMocks();
   });
 
@@ -143,5 +148,88 @@ describe('Declarative Plugin UI Widgets (Sidebar + Statusbar)', () => {
     expect(
       screen.queryByTestId('plugin-widget-popover-host-load-remote-hosts'),
     ).not.toBeInTheDocument();
+  });
+
+  it('keeps right inspector expand button and avoids duplicate Web mode more menu for inspector-empty worker when sidebar plugin widget exists', () => {
+    // Non-Electron Web mode (no window.desktopBridge)
+    delete window.desktopBridge;
+    useI18nStore.getState().setLocale('en');
+
+    // Worker session with NO worker inspector details (no goal/steps/timeline/subtasks/meta)
+    useWorkbenchStore.setState({
+      mode: 'live',
+      activeServerId: 'local',
+      selectedServerId: 'local',
+      activeSessionName: 'worker-empty',
+      serverOrder: ['local'],
+      leftSidebarOpen: true,
+      rightInspectorOpen: false,
+      navStack: [{ serverId: 'local', sessionName: 'worker-empty' }],
+      inspectorCache: {},
+      turnsCache: {},
+      servers: {
+        local: {
+          profile: {
+            id: 'local',
+            name: 'Local Daemon',
+            kind: 'local',
+            url: 'http://127.0.0.1:17830',
+            token: 'test-token',
+          },
+          connectionStatus: 'connected',
+          state: {
+            server: { host: 'local', pid: 1 },
+            sessions: [
+              {
+                name: 'worker-empty',
+                role: 'worker',
+                engine: 'claude',
+                status: 'running',
+                dir: '/tmp/repo',
+                repo_name: 'curia',
+              },
+            ],
+            reports: [],
+            pending_decisions: [],
+            reminders: [],
+          } as never,
+        },
+      },
+    });
+
+    // 1. Without sidebar plugin widgets, expand button is hidden for inspector-empty worker.
+    const { rerender, unmount } = render(<MainWorkspace />);
+    expect(screen.queryByRole('button', { name: 'Expand right inspector' })).not.toBeInTheDocument();
+
+    // 2. With a sidebar plugin widget and rightInspectorOpen=false, expand button MUST appear
+    //    and clicking it re-opens the right inspector.
+    act(() => {
+      usePluginWidgetsStore.getState().setWidgetsForServer('local', [SAMPLE_HOST_WIDGET]);
+    });
+    rerender(<MainWorkspace />);
+    const expandBtn = screen.getByRole('button', { name: 'Expand right inspector' });
+    expect(expandBtn).toBeInTheDocument();
+    fireEvent.click(expandBtn);
+    expect(useWorkbenchStore.getState().rightInspectorOpen).toBe(true);
+    unmount();
+
+    // 3. In Web mode with rightInspectorOpen=true and sidebar plugin widget present,
+    //    App renders RightInspector (which hosts the "⋮" menu) and MainWorkspace must NOT
+    //    render a duplicate "⋮" SessionMoreMenu button.
+    vi.spyOn(useWorkbenchStore.getState(), 'bootstrap').mockResolvedValue();
+    render(<App />);
+    expect(screen.getByTestId('plugin-widget-sidebar-host-load-remote-hosts')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'More & Settings' })).toHaveLength(1);
+
+    // 4. Collapsing the right inspector in Web mode moves the single "⋮" menu back to
+    //    MainWorkspace and reveals the expand button so the user can reopen the plugin sidebar.
+    act(() => {
+      useWorkbenchStore.getState().toggleRightInspector();
+    });
+    expect(
+      screen.queryByTestId('plugin-widget-sidebar-host-load-remote-hosts'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Expand right inspector' })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'More & Settings' })).toHaveLength(1);
   });
 });
