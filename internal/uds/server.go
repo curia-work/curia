@@ -48,6 +48,7 @@ type Server struct {
 	OnWorkerShelve          func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 	OnWorkerLeftovers       func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 	OnWatcherChange         func(owner string, active bool)
+	OnSecretaryStart        func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 
 	startedAt time.Time
 	ln        net.Listener
@@ -325,6 +326,7 @@ func (s *Server) dispatchUnary(req Request) Response {
 				"worker.close",
 				"worker.shelve",
 				"worker.leftovers",
+				"secretary.start",
 			},
 		}, 0)
 
@@ -610,6 +612,24 @@ func (s *Server) dispatchUnary(req Request) Response {
 		}
 		opCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		res, code, err := s.OnWorkerLeftovers(opCtx, p)
+		cancel()
+		if err != nil {
+			if code == 0 {
+				code = 1
+			}
+			return errResponse(req.ID, errCodeFor(err), err.Error(), code)
+		}
+		if res == nil {
+			res = map[string]any{"ok": code == 0}
+		}
+		return okResponse(req.ID, res, code)
+
+	case "secretary.start":
+		if s.OnSecretaryStart == nil {
+			return errResponse(req.ID, ErrMethodNotFound, "secretary.start not supported on this UDS server", 1)
+		}
+		opCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		res, code, err := s.OnSecretaryStart(opCtx, p)
 		cancel()
 		if err != nil {
 			if code == 0 {

@@ -27,6 +27,7 @@ type eventSubscriber struct {
 	ws      *WSConn
 	sendCh  chan WSEventEnvelope
 	lastSeq int64
+	reset   bool
 	mu      sync.Mutex
 	closed  bool
 }
@@ -262,16 +263,34 @@ func (h *EventHub) BroadcastStateUpdated(snap map[string]any, urgent bool, reaso
 	return true
 }
 
-// Subscribe atomically snapshots current seq and any replay events with seq > *sinceID,
+// Subscribe atomically snapshots current seq and any replay events with seq > effectiveSince,
 // registers the subscriber, and returns (sub, curSeq, replay, unsubscribe).
+// When *sinceID > curSeq (e.g. daemon restarted and seq reset to 0), sub.lastSeq is reset to 0
+// and sub.reset is set to true so subsequent new events are never silently dropped and the
+// client is signaled to reset its cursor and perform a full sync.
 func (h *EventHub) Subscribe(ws *WSConn, sinceID *int64) (*eventSubscriber, int64, []WSEventEnvelope, func()) {
 	h.mu.Lock()
 	curSeq := h.seq
 	var replay []WSEventEnvelope
+	lastSeq := int64(0)
+	reset := false
 	if sinceID != nil {
-		for _, ev := range h.history {
-			if ev.Seq > *sinceID {
-				replay = append(replay, ev)
+		if *sinceID > curSeq {
+			reset = true
+			lastSeq = 0
+			for _, ev := range h.history {
+				if ev.Seq > 0 {
+					replay = append(replay, ev)
+				}
+			}
+		} else {
+			if *sinceID > 0 {
+				lastSeq = *sinceID
+			}
+			for _, ev := range h.history {
+				if ev.Seq > lastSeq {
+					replay = append(replay, ev)
+				}
 			}
 		}
 	}
@@ -280,10 +299,8 @@ func (h *EventHub) Subscribe(ws *WSConn, sinceID *int64) (*eventSubscriber, int6
 		id:      h.nextSubID,
 		ws:      ws,
 		sendCh:  make(chan WSEventEnvelope, 256),
-		lastSeq: 0,
-	}
-	if sinceID != nil {
-		sub.lastSeq = *sinceID
+		lastSeq: lastSeq,
+		reset:   reset,
 	}
 	h.subs[sub.id] = sub
 	h.mu.Unlock()

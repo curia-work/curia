@@ -96,9 +96,10 @@ type Daemon struct {
 	Home      string
 	Host      string
 	Port      int
-	Token     string
-	TokenFile string
-	StartedAt time.Time
+	Token      string
+	TokenFile  string
+	StartedAt  time.Time
+	InstanceID string
 
 	Providers   EngineProviders
 	Queue       *queue.Store
@@ -155,6 +156,7 @@ type Daemon struct {
 	remotePaneBackoff   map[string]time.Time
 
 	secStartMu          sync.Mutex
+	secStartUDSMu       sync.Mutex
 	secStarting         bool
 	secStartGen         uint64
 	secStartRequestedAt time.Time
@@ -276,6 +278,7 @@ func New(opts Options) (*Daemon, error) {
 		Port:        port,
 		Token:       token,
 		TokenFile:   filepath.Join(home, "daemon.token"),
+		InstanceID:  newDaemonInstanceID(),
 		Queue:       qStore,
 		Registry:    regStore,
 		UMB:         umbStore,
@@ -1158,6 +1161,7 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 			d.UDS.OnRemoteSync = d.handleRemoteSync
 			d.UDS.OnRemoteSyncAttachments = d.handleRemoteSyncAttachments
 		}
+		d.UDS.OnSecretaryStart = d.handleUDSSecretaryStart
 		if err := d.UDS.Start(); err != nil {
 			d.cleanupOnStartFailure()
 			return fmt.Errorf("start UDS control server: %w", err)

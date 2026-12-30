@@ -100,11 +100,21 @@ func (d *Daemon) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Send hello frame first.
+	helloPayload := map[string]any{
+		"daemon":  d.URL(),
+		"version": DaemonAPIVersion,
+	}
+	if d.InstanceID != "" {
+		helloPayload["daemon_instance_id"] = d.InstanceID
+	}
+	if sub.reset {
+		helloPayload["reset"] = true
+	}
 	hello := WSEventEnvelope{
 		ID:      curSeq,
 		Seq:     curSeq,
 		Type:    "hello",
-		Payload: map[string]any{"daemon": d.URL(), "version": DaemonAPIVersion},
+		Payload: helloPayload,
 		At:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := ws.WriteJSON(hello); err != nil {
@@ -112,10 +122,7 @@ func (d *Daemon) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Send buffered replay events in strictly ascending seq order.
-	lastSent := int64(0)
-	if sinceID != nil {
-		lastSent = *sinceID
-	}
+	lastSent := sub.lastSeq
 	for _, ev := range replay {
 		if ev.Seq <= lastSent {
 			continue

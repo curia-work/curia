@@ -682,6 +682,12 @@ const turnsSyncInFlight = new Set<string>();
 const turnsSyncPending = new Set<string>();
 const turnsFetchSeqBySession = new Map<string, number>();
 const turnsFullFetchSeqBySession = new Map<string, number>();
+const daemonInstanceIdByServer = new Map<string, string>();
+const serverResyncInFlight = new Set<string>();
+const serverResyncPending = new Set<string>();
+
+export const LOCAL_DAEMON_RECOVERY_DISCONNECT_THRESHOLD = 3;
+export const LOCAL_DAEMON_RECOVERY_COOLDOWN_MS = 10_000;
 
 function nextTurnsFetchSeq(key: string): number {
   const next = (turnsFetchSeqBySession.get(key) ?? 0) + 1;
@@ -2527,6 +2533,7 @@ interface WorkbenchState {
   fetchInsights: (serverId: string) => Promise<InsightsResponse>;
   runSimulation: (serverId: string, req: SimRunRequest) => Promise<SimRunResponse>;
   handleWsEvent: (serverId: string, event: WsEventMessage) => void;
+  resyncServerState: (serverId: string) => Promise<void>;
   refreshActiveSession: () => Promise<void>;
   syncActiveSessionTurns: (serverId?: string, sessionName?: string) => Promise<void>;
 }
@@ -2550,7 +2557,145 @@ function cleanupActiveConnection(): number {
   turnsSyncPending.clear();
   turnsFetchSeqBySession.clear();
   turnsFullFetchSeqBySession.clear();
+  daemonInstanceIdByServer.clear();
+  serverResyncInFlight.clear();
+  serverResyncPending.clear();
   return singleActiveConnectionGen;
+}
+
+function subscribeActiveServerEvents(
+  profile: ServerProfile,
+  client: DaemonClient,
+  myGen: number,
+): () => void {
+  let hasConnectedOnce = false;
+  let hadDisconnect = false;
+  let consecutiveDisconnects = 0;
+  let localRecoveryInFlight = false;
+  let lastLocalRecoveryAt = 0;
+
+  return client.subscribeEvents(
+    (ev) => {
+      if (singleActiveConnectionGen !== myGen) return;
+      useWorkbenchStore.getState().handleWsEvent(profile.id, ev);
+    },
+    (connected) => {
+      if (singleActiveConnectionGen !== myGen) return;
+      if (!connected) {
+        hadDisconnect = true;
+        consecutiveDisconnects += 1;
+        clearPendingDialogNotificationsForServer(profile.id);
+      } else {
+        const shouldResync = hasConnectedOnce || hadDisconnect;
+        hasConnectedOnce = true;
+        hadDisconnect = false;
+        consecutiveDisconnects = 0;
+        if (shouldResync) {
+          void useWorkbenchStore.getState().resyncServerState(profile.id);
+        }
+      }
+
+      useWorkbenchStore.setState((s) => {
+        const cur = s.servers[profile.id];
+        if (!cur) return s;
+        const nextTurnsCache = connected
+          ? s.turnsCache
+          : clearLiveStreamTextForServer(s.turnsCache, profile.id);
+        const nextLocalBootstrap =
+          connected &&
+          s.localBootstrap &&
+          (s.localBootstrap.phase === 'ready' || s.localBootstrap.phase === 'error')
+            ? null
+            : s.localBootstrap;
+        return {
+          servers: {
+            ...s.servers,
+            [profile.id]: {
+              ...cur,
+              connectionStatus: connected ? 'connected' : 'disconnected',
+            },
+          },
+          ...(nextTurnsCache !== s.turnsCache
+            ? { turnsCache: nextTurnsCache }
+            : {}),
+          ...(nextLocalBootstrap !== s.localBootstrap
+            ? { localBootstrap: nextLocalBootstrap }
+            : {}),
+        };
+      });
+
+      if (!connected) {
+        const curProfile =
+          useWorkbenchStore.getState().servers[profile.id]?.profile ?? profile;
+        const bridge = getDesktopBridge();
+        const canAutoRecoverLocal =
+          curProfile.kind === 'local' &&
+          bridge.isElectron &&
+          typeof bridge.bootstrapLocal === 'function';
+        if (
+          canAutoRecoverLocal &&
+          consecutiveDisconnects >= LOCAL_DAEMON_RECOVERY_DISCONNECT_THRESHOLD &&
+          !localRecoveryInFlight
+        ) {
+          const now = Date.now();
+          if (
+            lastLocalRecoveryAt === 0 ||
+            now - lastLocalRecoveryAt >= LOCAL_DAEMON_RECOVERY_COOLDOWN_MS
+          ) {
+            localRecoveryInFlight = true;
+            lastLocalRecoveryAt = now;
+            void bridge
+              .bootstrapLocal!()
+              .then((bootRes) => {
+                if (singleActiveConnectionGen !== myGen) return;
+                if (bootRes && (bootRes.phase === 'ready' || bootRes.daemonRunning)) {
+                  consecutiveDisconnects = 0;
+                  const nextUrl = (bootRes.daemonUrl || '').replace(/\/+$/, '');
+                  const nextWsUrl = nextUrl ? nextUrl.replace(/^http/i, 'ws') : '';
+                  const nextToken = bootRes.token || '';
+                  useWorkbenchStore.setState((s) => {
+                    const cur = s.servers[profile.id];
+                    if (!cur) return s;
+                    const updatedProfile: ServerProfile = {
+                      ...cur.profile,
+                      ...(nextUrl ? { url: nextUrl } : {}),
+                      ...(nextToken ? { token: nextToken } : {}),
+                    };
+                    return {
+                      localBootstrap:
+                        s.localBootstrap && s.localBootstrap.phase === 'ready'
+                          ? null
+                          : s.localBootstrap,
+                      savedProfiles: upsertProfileList(s.savedProfiles, updatedProfile),
+                      servers: {
+                        ...s.servers,
+                        [profile.id]: {
+                          ...cur,
+                          profile: updatedProfile,
+                          ...(nextUrl ? { localUrl: nextUrl } : {}),
+                          ...(nextWsUrl ? { wsBaseUrl: nextWsUrl } : {}),
+                          ...(nextToken ? { token: nextToken } : {}),
+                        },
+                      },
+                    };
+                  });
+                  client.reconnectNow?.({
+                    ...(nextUrl ? { baseUrl: nextUrl, wsBaseUrl: nextWsUrl } : {}),
+                    ...(nextToken ? { token: nextToken } : {}),
+                  });
+                }
+              })
+              .catch(() => {
+                // Keep backoff reconnect loop running; next cooldown window will retry.
+              })
+              .finally(() => {
+                localRecoveryInFlight = false;
+              });
+          }
+        }
+      }
+    },
+  );
 }
 
 const EMPTY_PER_SERVER_STATE = {
@@ -3175,37 +3320,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const myGen = cleanupActiveConnection();
       singleActiveClient = client;
       singleActiveServerId = targetProfile.id;
-      singleActiveWsUnsub = client.subscribeEvents(
-        (ev) => {
-          if (singleActiveConnectionGen !== myGen) return;
-          get().handleWsEvent(targetProfile.id, ev);
-        },
-        (connected) => {
-          if (singleActiveConnectionGen !== myGen) return;
-          if (!connected) {
-            clearPendingDialogNotificationsForServer(targetProfile.id);
-          }
-          set((s) => {
-            const cur = s.servers[targetProfile.id];
-            if (!cur) return s;
-            const nextTurnsCache = connected
-              ? s.turnsCache
-              : clearLiveStreamTextForServer(s.turnsCache, targetProfile.id);
-            return {
-              servers: {
-                ...s.servers,
-                [targetProfile.id]: {
-                  ...cur,
-                  connectionStatus: connected ? 'connected' : 'disconnected',
-                },
-              },
-              ...(nextTurnsCache !== s.turnsCache
-                ? { turnsCache: nextTurnsCache }
-                : {}),
-            };
-          });
-        },
-      );
+      singleActiveWsUnsub = subscribeActiveServerEvents(targetProfile, client, myGen);
 
       const resolvedProfile: ServerProfile =
         targetProfile.kind === 'local'
@@ -3453,37 +3568,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
       singleActiveClient = client;
       singleActiveServerId = connectProfile.id;
-      singleActiveWsUnsub = client.subscribeEvents(
-        (ev) => {
-          if (singleActiveConnectionGen !== myGen) return;
-          get().handleWsEvent(connectProfile.id, ev);
-        },
-        (connected) => {
-          if (singleActiveConnectionGen !== myGen) return;
-          if (!connected) {
-            clearPendingDialogNotificationsForServer(connectProfile.id);
-          }
-          set((s) => {
-            const cur = s.servers[connectProfile.id];
-            if (!cur) return s;
-            const nextTurnsCache = connected
-              ? s.turnsCache
-              : clearLiveStreamTextForServer(s.turnsCache, connectProfile.id);
-            return {
-              servers: {
-                ...s.servers,
-                [connectProfile.id]: {
-                  ...cur,
-                  connectionStatus: connected ? 'connected' : 'disconnected',
-                },
-              },
-              ...(nextTurnsCache !== s.turnsCache
-                ? { turnsCache: nextTurnsCache }
-                : {}),
-            };
-          });
-        },
-      );
+      singleActiveWsUnsub = subscribeActiveServerEvents(connectProfile, client, myGen);
 
       const resolvedProfile: ServerProfile =
         connectProfile.kind === 'local'
@@ -6224,6 +6309,120 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  async resyncServerState(serverId) {
+    const client = getDaemonClient(serverId);
+    if (!client) return;
+    if (serverResyncInFlight.has(serverId)) {
+      serverResyncPending.add(serverId);
+      return;
+    }
+
+    serverResyncInFlight.add(serverId);
+    const reqGen = singleActiveConnectionGen;
+    try {
+      const freshState = await client.getState();
+      if (singleActiveConnectionGen !== reqGen) return;
+
+      const normalizedState: DaemonState = {
+        ...freshState,
+        ...(Array.isArray(freshState.sessions)
+          ? { sessions: freshState.sessions.map(normalizeSessionStatus) }
+          : {}),
+        decisions: normalizeDecisionList(freshState.decisions),
+      };
+
+      set((s) => {
+        const entry = s.servers[serverId];
+        if (!entry) return s;
+        const reconciledState = reconcileDaemonState(entry.state, normalizedState);
+        let nextInspectorCache = s.inspectorCache;
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        const sessions = reconciledState.sessions ?? [];
+        for (const sess of sessions) {
+          const skey = sessionCacheKey(serverId, sess.name);
+          nextPendingReplyBySession = reconcilePendingReplyForSessionSummary(
+            nextPendingReplyBySession,
+            skey,
+            sess,
+            s.turnsCache[skey]?.tui_state?.status,
+          );
+          if (sess.role === 'secretary' || sess.name === 'secretary') continue;
+          const existingInsp = s.inspectorCache[skey];
+          if (!existingInsp) continue;
+          const derivedChildren = sessions
+            .filter((cand) => cand.delegated_by === sess.name)
+            .map((cand) => ({
+              name: cand.name,
+              status: cand.status,
+              engine: cand.engine,
+              summary: cand.summary,
+              ...(cand.host ? { host: cand.host } : {}),
+              ...(cand.children && cand.children.length > 0
+                ? { children_count: cand.children.length }
+                : {}),
+            }));
+          if (
+            (derivedChildren.length > 0 || existingInsp.children.length > 0) &&
+            !areWorkerChildrenEqual(existingInsp.children, derivedChildren)
+          ) {
+            if (nextInspectorCache === s.inspectorCache) {
+              nextInspectorCache = { ...s.inspectorCache };
+            }
+            nextInspectorCache[skey] = {
+              ...existingInsp,
+              children: derivedChildren,
+            };
+          }
+        }
+        const nextLocalBootstrap =
+          s.localBootstrap &&
+          (s.localBootstrap.phase === 'ready' || s.localBootstrap.phase === 'error')
+            ? null
+            : s.localBootstrap;
+        if (
+          reconciledState === entry.state &&
+          nextInspectorCache === s.inspectorCache &&
+          nextPendingReplyBySession === s.pendingReplyBySession &&
+          nextLocalBootstrap === s.localBootstrap
+        ) {
+          return s;
+        }
+        return {
+          servers:
+            reconciledState === entry.state
+              ? s.servers
+              : {
+                  ...s.servers,
+                  [serverId]: { ...entry, state: reconciledState },
+                },
+          inspectorCache: nextInspectorCache,
+          pendingReplyBySession: nextPendingReplyBySession,
+          ...(nextLocalBootstrap !== s.localBootstrap
+            ? { localBootstrap: nextLocalBootstrap }
+            : {}),
+        };
+      });
+
+      const live = get();
+      if (
+        singleActiveConnectionGen === reqGen &&
+        live.selectedServerId === serverId &&
+        live.activeSessionName
+      ) {
+        await get().syncActiveSessionTurns(serverId, live.activeSessionName);
+      }
+    } catch {
+      // ignore transient reconnect sync errors; next reconnect/event will retry
+    } finally {
+      if (singleActiveConnectionGen === reqGen) {
+        serverResyncInFlight.delete(serverId);
+        if (serverResyncPending.delete(serverId)) {
+          void get().resyncServerState(serverId);
+        }
+      }
+    }
+  },
+
   handleWsEvent(serverId, event) {
     // Ignore stale events from disconnected/non-active servers
     const live = get();
@@ -6237,6 +6436,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const sessionName = event.session || String(payload.session || '');
+
+    if (event.type === 'hello') {
+      const incomingInstanceId =
+        typeof payload.daemon_instance_id === 'string'
+          ? payload.daemon_instance_id.trim()
+          : '';
+      const isReset = payload.reset === true;
+      const prevInstanceId = daemonInstanceIdByServer.get(serverId) || '';
+      const instanceChanged = Boolean(
+        prevInstanceId &&
+          incomingInstanceId &&
+          incomingInstanceId !== prevInstanceId,
+      );
+      if (incomingInstanceId) {
+        daemonInstanceIdByServer.set(serverId, incomingInstanceId);
+      }
+      if (isReset || instanceChanged) {
+        void get().resyncServerState(serverId);
+      }
+      return;
+    }
 
     if (event.type === 'plugin.widgets.updated') {
       notifyPluginWidgetsUpdated(serverId);

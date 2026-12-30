@@ -162,8 +162,11 @@ func runGoDaemonWithLabel(cmdName string, args []string) int {
 			fmt.Fprintf(os.Stderr, "%s init error: %v\n", cmdName, err)
 			return 1
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		defer signal.Stop(sigCh)
 		if err := d.Start(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "%s start error: %v\n", cmdName, err)
 			return 1
@@ -180,7 +183,9 @@ func runGoDaemonWithLabel(cmdName string, args []string) int {
 		} else {
 			fmt.Fprintf(os.Stdout, "curia %s listening on %s (pid=%d, uds=%s, runtime=go)\n", cmdName, d.URL(), os.Getpid(), d.ControlSock())
 		}
-		<-ctx.Done()
+		sig := <-sigCh
+		logDaemonSignalExit(home, cmdName, sig)
+		cancel()
 		_ = d.Stop()
 		return 0
 
@@ -416,6 +421,40 @@ func stopGoDaemon(cmdName, home string, jsonOut, quiet bool) int {
 		}
 	}
 	return 0
+}
+
+func formatSignalName(sig os.Signal) string {
+	switch sig {
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	default:
+		if sig == nil {
+			return "UNKNOWN"
+		}
+		return sig.String()
+	}
+}
+
+func logDaemonSignalExit(home, cmdName string, sig os.Signal) {
+	sigName := formatSignalName(sig)
+	line := fmt.Sprintf("%s curia %s exiting on signal %s (pid=%d)\n",
+		time.Now().UTC().Format(time.RFC3339), cmdName, sigName, os.Getpid())
+	logPath := filepath.Join(home, "daemon.log")
+	if err := os.MkdirAll(home, 0o700); err == nil {
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			_, _ = f.WriteString(line)
+			logStat, lErr := f.Stat()
+			_ = f.Close()
+			if errStat, eErr := os.Stderr.Stat(); eErr == nil && lErr == nil && os.SameFile(errStat, logStat) {
+				return
+			}
+		}
+	}
+	fmt.Fprint(os.Stderr, line)
 }
 
 func checkDaemonHealth(baseURL string) bool {
