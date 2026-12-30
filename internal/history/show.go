@@ -4,14 +4,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
-const showTaskSummaryMaxRunes = 200
+const (
+	showTaskSummaryMaxRunes = 200
+	// MaxShowFileBytes bounds the maximum history archive size `Show` will read (16 MiB).
+	MaxShowFileBytes int64 = 16 * 1024 * 1024
+)
+
+var (
+	errHistoryUnsafe         = errors.New("unsafe history file")
+	errHistoryTooLarge       = errors.New("history file too large")
+	errHistoryIsDir          = errors.New("history path is a directory")
+	errHistoryForbiddenIndex = errors.New("INDEX.md is not a history record")
+)
 
 // ShowOptions configures Store.Show / FormatShow.
 type ShowOptions struct {
@@ -29,16 +42,21 @@ type ShowResult struct {
 	HadProcessSection   bool
 }
 
-// Show resolves a history file reference (absolute path, path relative to <home>/history,
-// or worker name / filename suffix matching the latest archive) and formats it according to opts.
+// Show resolves a history file reference (path strictly inside <home>/history,
+// path relative to <home>/history, or worker name / filename suffix matching the latest archive),
+// reads it safely via os.OpenRoot + O_NOFOLLOW|O_NONBLOCK, and formats it according to opts.
 func (s *Store) Show(ref string, opts ShowOptions) (*ShowResult, error) {
 	absPath, relPath, err := s.ResolveFile(ref)
 	if err != nil {
 		return nil, err
 	}
-	rawBytes, err := os.ReadFile(absPath)
+	_, realHistDir, err := s.realHistoryDir()
 	if err != nil {
-		return nil, err
+		return nil, s.errNotFound(strings.TrimSpace(ref))
+	}
+	rawBytes, err := readSafeHistoryFile(realHistDir, relPath)
+	if err != nil {
+		return nil, s.formatHistoryOpenErr(strings.TrimSpace(ref), err)
 	}
 	rendered, omitted, hadProcess := s.FormatShow(string(rawBytes), opts)
 	return &ShowResult{
@@ -50,7 +68,10 @@ func (s *Store) Show(ref string, opts ShowOptions) (*ShowResult, error) {
 	}, nil
 }
 
-// ResolveFile resolves a path, history-relative path, or worker/suffix name to an archive file.
+// ResolveFile resolves a path strictly inside <home>/history/, a history-relative path,
+// or a worker/suffix name to a safe, regular archive file inside <home>/history/.
+// Cwd-relative paths outside <home>/history/, symlinks, INDEX.md, non-regular files,
+// and oversized files are rejected.
 func (s *Store) ResolveFile(ref string) (string, string, error) {
 	trimmed := strings.TrimSpace(ref)
 	if trimmed == "" {
@@ -59,38 +80,75 @@ func (s *Store) ResolveFile(ref string) (string, string, error) {
 			"history show: path or worker name is required",
 		))
 	}
-
-	histDir := filepath.Clean(s.HistoryDir())
-	relOf := func(abs string) string {
-		if rel, err := filepath.Rel(histDir, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return filepath.ToSlash(rel)
-		}
-		return filepath.Base(abs)
+	if strings.ContainsRune(trimmed, 0) {
+		return "", "", errors.New(s.tr(
+			"history show: 无效路径",
+			"history show: invalid path",
+		))
 	}
 
-	// 1. Direct file path (absolute, ~/..., or cwd-relative).
+	absHistDir, realHistDir, dirErr := s.realHistoryDir()
 	expanded := expandUserHome(trimmed)
-	if fi, err := os.Stat(expanded); err == nil && !fi.IsDir() {
-		abs, aerr := filepath.Abs(expanded)
-		if aerr != nil {
-			abs = expanded
-		}
-		return abs, relOf(abs), nil
-	}
 
-	// 2. Relative path under <home>/history/ (e.g. 2026-12/2026-12-30-foo.md or without .md).
-	if !filepath.IsAbs(expanded) {
-		candidates := []string{trimmed}
-		if !strings.HasSuffix(strings.ToLower(trimmed), ".md") {
-			candidates = append(candidates, trimmed+".md")
+	// 1. Explicit absolute path (including ~/...): must reside strictly inside <home>/history/.
+	if filepath.IsAbs(expanded) {
+		if dirErr != nil {
+			return "", "", s.errOutsideHistory(trimmed)
+		}
+		cleanAbs := filepath.Clean(expanded)
+		rel, ok := relWithinHistory(cleanAbs, absHistDir, realHistDir)
+		if !ok {
+			return "", "", s.errOutsideHistory(trimmed)
+		}
+		if strings.EqualFold(filepath.Base(rel), "INDEX.md") {
+			return "", "", s.errForbiddenIndex(trimmed)
+		}
+		candidates := []string{rel}
+		if !strings.HasSuffix(strings.ToLower(rel), ".md") && !strings.EqualFold(filepath.Base(rel+".md"), "INDEX.md") {
+			candidates = append(candidates, rel+".md")
 		}
 		for _, cand := range candidates {
-			joined := filepath.Clean(filepath.Join(histDir, filepath.FromSlash(cand)))
-			if strings.HasPrefix(joined, histDir+string(os.PathSeparator)) {
-				if fi, err := os.Stat(joined); err == nil && !fi.IsDir() {
-					return joined, relOf(joined), nil
-				}
+			f, _, err := openSafeHistoryFile(realHistDir, cand)
+			if err == nil {
+				_ = f.Close()
+				return filepath.Join(realHistDir, filepath.FromSlash(cand)), cand, nil
 			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", "", s.formatHistoryOpenErr(trimmed, err)
+			}
+		}
+		return "", "", s.errNotFound(trimmed)
+	}
+
+	// Reject explicit relative path traversal or INDEX.md references before any lookup.
+	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
+	if cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+		return "", "", s.errOutsideHistory(trimmed)
+	}
+	if strings.EqualFold(filepath.Base(cleanRel), "INDEX.md") {
+		return "", "", s.errForbiddenIndex(trimmed)
+	}
+	if dirErr != nil {
+		return "", "", s.errNotFound(trimmed)
+	}
+
+	// 2. Relative path strictly under <home>/history/ (e.g. 2026-12/2026-12-30-foo.md or without .md).
+	// Never reads cwd-relative files.
+	if cleanRel != "." {
+		candidates := []string{cleanRel}
+		if !strings.HasSuffix(strings.ToLower(cleanRel), ".md") && !strings.EqualFold(filepath.Base(cleanRel+".md"), "INDEX.md") {
+			candidates = append(candidates, cleanRel+".md")
+		}
+		for _, cand := range candidates {
+			f, _, err := openSafeHistoryFile(realHistDir, cand)
+			if err == nil {
+				_ = f.Close()
+				return filepath.Join(realHistDir, filepath.FromSlash(cand)), cand, nil
+			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, errHistoryIsDir) || errors.Is(err, errHistoryForbiddenIndex) {
+				continue
+			}
+			return "", "", s.formatHistoryOpenErr(trimmed, err)
 		}
 	}
 
@@ -100,39 +158,52 @@ func (s *Store) ResolveFile(ref string) (string, string, error) {
 	bestPrio := 99
 	bestPath := ""
 	bestRel := ""
+	rejectedPrio := 99
+	var rejectedErr error
 
-	consider := func(prio int, absPath, rel string) {
+	consider := func(prio int, rel string) {
 		if prio >= bestPrio {
 			return
 		}
-		if fi, err := os.Stat(absPath); err == nil && !fi.IsDir() {
+		normRel, _, verr := validateHistoryRel(rel)
+		if verr != nil {
+			return
+		}
+		f, _, err := openSafeHistoryFile(realHistDir, normRel)
+		if err == nil {
+			_ = f.Close()
 			bestPrio = prio
-			bestPath = absPath
-			bestRel = rel
+			bestPath = filepath.Join(realHistDir, filepath.FromSlash(normRel))
+			bestRel = normRel
+			return
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errHistoryIsDir) && prio < rejectedPrio {
+			rejectedPrio = prio
+			rejectedErr = err
 		}
 	}
 
 	if entries, err := s.LoadEntries(""); err == nil && len(entries) > 0 {
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := entries[i]
-			abs := filepath.Clean(filepath.Join(histDir, filepath.FromSlash(e.Rel)))
-			if !strings.HasPrefix(abs, histDir+string(os.PathSeparator)) {
+			normRel, _, verr := validateHistoryRel(e.Rel)
+			if verr != nil {
 				continue
 			}
-			relLow := strings.ToLower(e.Rel)
-			baseLow := strings.ToLower(filepath.Base(e.Rel))
+			relLow := strings.ToLower(normRel)
+			baseLow := strings.ToLower(filepath.Base(normRel))
 			baseNoExt := strings.TrimSuffix(baseLow, ".md")
 			workerLow := strings.ToLower(e.Worker)
 
 			switch {
 			case relLow == lowRef || relLow == lowRef+".md" || baseLow == lowRef || baseNoExt == lowRefNoExt:
-				consider(1, abs, e.Rel)
+				consider(1, normRel)
 			case workerLow != "" && workerLow == lowRefNoExt:
-				consider(2, abs, e.Rel)
+				consider(2, normRel)
 			case strings.HasSuffix(baseNoExt, "-"+lowRefNoExt) || strings.HasSuffix(relLow, lowRef):
-				consider(3, abs, e.Rel)
+				consider(3, normRel)
 			case (workerLow != "" && strings.Contains(workerLow, lowRefNoExt)) || strings.Contains(baseNoExt, lowRefNoExt):
-				consider(4, abs, e.Rel)
+				consider(4, normRel)
 			}
 			if bestPrio == 1 {
 				break
@@ -144,38 +215,44 @@ func (s *Store) ResolveFile(ref string) (string, string, error) {
 	}
 
 	// 4. Fallback disk scan under <home>/history/YYYY-MM/*.md (and <home>/history/*.md), newest first.
-	var diskFiles []string
-	if dirEntries, err := os.ReadDir(histDir); err == nil {
+	var diskRels []string
+	if dirEntries, err := os.ReadDir(realHistDir); err == nil {
 		for _, de := range dirEntries {
 			name := de.Name()
+			if de.Type()&os.ModeSymlink != 0 {
+				continue
+			}
 			if de.IsDir() && MonthDirRe.MatchString(name) {
-				if matches, gerr := filepath.Glob(filepath.Join(histDir, name, "*.md")); gerr == nil {
-					for _, p := range matches {
-						if filepath.Base(p) != "INDEX.md" {
-							diskFiles = append(diskFiles, p)
+				if subEntries, serr := os.ReadDir(filepath.Join(realHistDir, name)); serr == nil {
+					for _, sde := range subEntries {
+						sname := sde.Name()
+						if sde.IsDir() {
+							continue
+						}
+						if strings.HasSuffix(strings.ToLower(sname), ".md") && !strings.EqualFold(sname, "INDEX.md") {
+							diskRels = append(diskRels, name+"/"+sname)
 						}
 					}
 				}
-			} else if !de.IsDir() && strings.HasSuffix(strings.ToLower(name), ".md") && name != "INDEX.md" {
-				diskFiles = append(diskFiles, filepath.Join(histDir, name))
+			} else if !de.IsDir() && strings.HasSuffix(strings.ToLower(name), ".md") && !strings.EqualFold(name, "INDEX.md") {
+				diskRels = append(diskRels, name)
 			}
 		}
 	}
-	sort.Slice(diskFiles, func(i, j int) bool {
-		return diskFiles[i] > diskFiles[j]
+	sort.Slice(diskRels, func(i, j int) bool {
+		return diskRels[i] > diskRels[j]
 	})
-	for _, p := range diskFiles {
-		rel := relOf(p)
+	for _, rel := range diskRels {
 		relLow := strings.ToLower(rel)
-		baseLow := strings.ToLower(filepath.Base(p))
+		baseLow := strings.ToLower(filepath.Base(rel))
 		baseNoExt := strings.TrimSuffix(baseLow, ".md")
 		switch {
 		case relLow == lowRef || relLow == lowRef+".md" || baseLow == lowRef || baseNoExt == lowRefNoExt:
-			consider(1, p, rel)
+			consider(1, rel)
 		case strings.HasSuffix(baseNoExt, "-"+lowRefNoExt) || strings.HasSuffix(relLow, lowRef):
-			consider(3, p, rel)
+			consider(3, rel)
 		case strings.Contains(baseNoExt, lowRefNoExt):
-			consider(4, p, rel)
+			consider(4, rel)
 		}
 		if bestPrio == 1 {
 			break
@@ -184,11 +261,198 @@ func (s *Store) ResolveFile(ref string) (string, string, error) {
 	if bestPath != "" {
 		return bestPath, bestRel, nil
 	}
+	if rejectedErr != nil {
+		return "", "", s.formatHistoryOpenErr(trimmed, rejectedErr)
+	}
 
-	return "", "", errors.New(s.tr(
-		fmt.Sprintf("未找到匹配的历史记录：%s", trimmed),
-		fmt.Sprintf("history record not found: %s", trimmed),
+	return "", "", s.errNotFound(trimmed)
+}
+
+func (s *Store) realHistoryDir() (string, string, error) {
+	histDir := filepath.Clean(s.HistoryDir())
+	absHistDir, err := filepath.Abs(histDir)
+	if err != nil {
+		absHistDir = histDir
+	}
+	realHistDir, err := filepath.EvalSymlinks(absHistDir)
+	if err != nil {
+		return absHistDir, "", err
+	}
+	return absHistDir, realHistDir, nil
+}
+
+func relWithinHistory(cleanAbs, absHistDir, realHistDir string) (string, bool) {
+	candidates := []string{absHistDir}
+	if realHistDir != "" && realHistDir != absHistDir {
+		candidates = append(candidates, realHistDir)
+	}
+	for _, base := range candidates {
+		rel, err := filepath.Rel(base, cleanAbs)
+		if err != nil {
+			continue
+		}
+		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		return filepath.ToSlash(rel), true
+	}
+	return "", false
+}
+
+func validateHistoryRel(relSlash string) (string, []string, error) {
+	if strings.ContainsRune(relSlash, 0) || strings.TrimSpace(relSlash) == "" {
+		return "", nil, fmt.Errorf("%w: empty or invalid relative path", errHistoryUnsafe)
+	}
+	if filepath.IsAbs(relSlash) {
+		return "", nil, fmt.Errorf("%w: absolute path not allowed", errHistoryUnsafe)
+	}
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relSlash)))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", nil, fmt.Errorf("%w: path escapes history directory", errHistoryUnsafe)
+	}
+	parts := strings.Split(clean, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return "", nil, fmt.Errorf("%w: invalid path segment %q", errHistoryUnsafe, p)
+		}
+	}
+	if strings.EqualFold(parts[len(parts)-1], "INDEX.md") {
+		return "", nil, errHistoryForbiddenIndex
+	}
+	return clean, parts, nil
+}
+
+// openSafeHistoryFile opens relSlash strictly inside realHistDir using os.OpenRoot,
+// rejecting symlinks at every intermediate directory segment and on the leaf file
+// (O_NOFOLLOW|O_NONBLOCK), refusing INDEX.md, non-regular files (e.g. FIFO/device),
+// and files exceeding MaxShowFileBytes.
+func openSafeHistoryFile(realHistDir, relSlash string) (*os.File, os.FileInfo, error) {
+	clean, parts, err := validateHistoryRel(relSlash)
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := os.OpenRoot(realHistDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+
+	curRoot := root
+	var openedRoots []*os.Root
+	defer func() {
+		for i := len(openedRoots) - 1; i >= 0; i-- {
+			_ = openedRoots[i].Close()
+		}
+	}()
+	for _, part := range parts[:len(parts)-1] {
+		lfi, lerr := curRoot.Lstat(part)
+		if lerr != nil {
+			return nil, nil, lerr
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, fmt.Errorf("%w: symlink directory %q rejected", errHistoryUnsafe, part)
+		}
+		if !lfi.IsDir() {
+			return nil, nil, fmt.Errorf("%w: %q is not a directory", errHistoryUnsafe, part)
+		}
+		nextRoot, oerr := curRoot.OpenRoot(part)
+		if oerr != nil {
+			return nil, nil, oerr
+		}
+		openedRoots = append(openedRoots, nextRoot)
+		curRoot = nextRoot
+	}
+
+	fileName := parts[len(parts)-1]
+	f, err := curRoot.OpenFile(fileName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, nil, fmt.Errorf("%w: symlink %q rejected", errHistoryUnsafe, clean)
+		}
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if fi.IsDir() {
+		_ = f.Close()
+		return nil, nil, errHistoryIsDir
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %q is not a regular file", errHistoryUnsafe, clean)
+	}
+	if fi.Size() > MaxShowFileBytes {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %q exceeds maximum size of %d bytes", errHistoryTooLarge, clean, MaxShowFileBytes)
+	}
+	return f, fi, nil
+}
+
+func readSafeHistoryFile(realHistDir, relSlash string) ([]byte, error) {
+	f, _, err := openSafeHistoryFile(realHistDir, relSlash)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxShowFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > MaxShowFileBytes {
+		return nil, fmt.Errorf("%w: %q exceeds maximum size of %d bytes", errHistoryTooLarge, relSlash, MaxShowFileBytes)
+	}
+	return data, nil
+}
+
+func (s *Store) errOutsideHistory(ref string) error {
+	return errors.New(s.tr(
+		fmt.Sprintf("history show: 拒绝读取历史目录之外的路径：%s", ref),
+		fmt.Sprintf("history show: path is outside history directory: %s", ref),
 	))
+}
+
+func (s *Store) errForbiddenIndex(ref string) error {
+	return errors.New(s.tr(
+		fmt.Sprintf("history show: 拒绝读取索引文件：%s", ref),
+		fmt.Sprintf("history show: refusing to read INDEX.md: %s", ref),
+	))
+}
+
+func (s *Store) errNotFound(ref string) error {
+	return errors.New(s.tr(
+		fmt.Sprintf("未找到匹配的历史记录：%s", ref),
+		fmt.Sprintf("history record not found: %s", ref),
+	))
+}
+
+func (s *Store) formatHistoryOpenErr(ref string, err error) error {
+	switch {
+	case errors.Is(err, errHistoryForbiddenIndex):
+		return s.errForbiddenIndex(ref)
+	case errors.Is(err, errHistoryTooLarge):
+		return errors.New(s.tr(
+			fmt.Sprintf("history show: 文件超过最大体积限制（%d 字节）：%s", MaxShowFileBytes, ref),
+			fmt.Sprintf("history show: file exceeds maximum size (%d bytes): %s", MaxShowFileBytes, ref),
+		))
+	case errors.Is(err, errHistoryIsDir):
+		return errors.New(s.tr(
+			fmt.Sprintf("history show: 目标是目录而非历史记录文件：%s", ref),
+			fmt.Sprintf("history show: target is a directory, not a history record: %s", ref),
+		))
+	case errors.Is(err, errHistoryUnsafe):
+		return errors.New(s.tr(
+			fmt.Sprintf("history show: 拒绝读取不安全路径（符号链接或非普通文件）：%s (%v)", ref, err),
+			fmt.Sprintf("history show: refusing to read unsafe path (symlink or non-regular file): %s (%v)", ref, err),
+		))
+	default:
+		return errors.New(s.tr(
+			fmt.Sprintf("history show: 无法安全读取历史记录 %s：%v", ref, err),
+			fmt.Sprintf("history show: cannot safely read history record %s: %v", ref, err),
+		))
+	}
 }
 
 func expandUserHome(p string) string {

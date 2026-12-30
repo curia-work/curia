@@ -3,10 +3,12 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/curia-work/curia/internal/config"
 )
@@ -131,4 +133,53 @@ func TestSpawnLocalWithBriefFileAndStaleStepsCleanup(t *testing.T) {
 	if _, err := os.Stat(staleSteps); !os.IsNotExist(err) {
 		t.Fatalf("expected stale steps.json to be removed on fresh spawn")
 	}
+}
+
+func TestSpawnCanceledContextReturnsWithoutCreatingWindow(t *testing.T) {
+	sb := newTestSandbox(t)
+	workDir := filepath.Join(sb.Home, "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		res, err := sb.Mgr.Spawn(ctx, SpawnOptions{
+			Name:       "ctx-canceled-w",
+			Task:       "should not launch",
+			Dir:        workDir,
+			Agent:      "codex",
+			NoWait:     true,
+			SkipPrefly: true,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got res=%+v err=%v", res, err)
+		}
+		if w, _ := sb.Mgr.Registry.Lookup("ctx-canceled-w", false); w != nil {
+			t.Fatalf("canceled spawn should not register worker: %+v", w)
+		}
+		if _, statErr := os.Stat(filepath.Join(sb.Home, "workers", "ctx-canceled-w", "initial.md")); !os.IsNotExist(statErr) {
+			t.Fatalf("canceled spawn should not write initial.md")
+		}
+	})
+
+	t.Run("deadline_exceeded", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		res, err := sb.Mgr.Spawn(ctx, SpawnOptions{
+			Name:       "ctx-expired-w",
+			Task:       "should not launch",
+			Dir:        workDir,
+			Agent:      "codex",
+			NoWait:     true,
+			SkipPrefly: true,
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got res=%+v err=%v", res, err)
+		}
+		if w, _ := sb.Mgr.Registry.Lookup("ctx-expired-w", false); w != nil {
+			t.Fatalf("expired spawn should not register worker: %+v", w)
+		}
+	})
 }

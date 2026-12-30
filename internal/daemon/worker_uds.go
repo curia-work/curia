@@ -89,19 +89,10 @@ func (d *Daemon) handleUDSWorkerWake(ctx context.Context, params map[string]any)
 	briefPath := resolveCallerRelativePath(strings.TrimSpace(strVal(params, "brief_path")), callerCwd)
 	useBrief := boolVal(params, "brief", false) || briefPath != ""
 
-	dir := strings.TrimSpace(strVal(params, "dir"))
-	if dir != "" && callerCwd != "" {
-		isRemote := false
-		if w, err := d.Registry.Lookup(name, false); err == nil && w != nil && strings.TrimSpace(w.String("host")) != "" {
-			isRemote = true
-		}
-		if !isRemote {
-			dir = resolveCallerRelativePath(dir, callerCwd)
-		}
-	}
-
 	mgr := d.workerManager()
 	defer mgr.Shutdown()
+
+	dir := d.resolveWakeDir(mgr, name, strVal(params, "dir"), callerCwd)
 
 	res, err := mgr.Wake(ctx, worker.WakeOptions{
 		Name:        name,
@@ -126,6 +117,18 @@ func (d *Daemon) handleUDSWorkerWake(ctx context.Context, params map[string]any)
 		"stdout": res.Message + "\n",
 		"result": res,
 	}, 0, nil
+}
+
+func (d *Daemon) resolveWakeDir(mgr *worker.Manager, name, dir, callerCwd string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || callerCwd == "" {
+		return dir
+	}
+	resolvedName := mgr.ResolveName(name)
+	if w, err := d.Registry.Lookup(resolvedName, false); err == nil && w != nil && strings.TrimSpace(w.String("host")) != "" {
+		return dir
+	}
+	return resolveCallerRelativePath(dir, callerCwd)
 }
 
 func resolveCallerRelativePath(p, callerCwd string) string {

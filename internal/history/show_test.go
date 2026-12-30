@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/curia-work/curia/internal/config"
 )
@@ -213,5 +215,196 @@ func TestStoreShowLookupVariantsAndNoProcessFile(t *testing.T) {
 	// 5. Missing record returns clear error.
 	if _, err := store.Show("nonexistent-worker-xyz", ShowOptions{}); err == nil {
 		t.Fatalf("expected error for missing history record")
+	}
+}
+
+func TestStoreShowSecurityBoundaries(t *testing.T) {
+	outer := t.TempDir()
+	fakeUserHome := filepath.Join(outer, "userhome")
+	home := filepath.Join(fakeUserHome, ".curia")
+	outsideDir := filepath.Join(outer, "outside")
+	cwdDir := filepath.Join(outer, "cwd")
+	for _, d := range []string{
+		filepath.Join(home, "history", "2026-12"),
+		outsideDir,
+		filepath.Join(cwdDir, "2026-12"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	configPath := filepath.Join(home, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"language":"en","secret":"top-secret-config"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideSecret := filepath.Join(outsideDir, "secret.md")
+	if err := os.WriteFile(outsideSecret, []byte("OUTSIDE_SECRET_TOKEN\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	userSecret := filepath.Join(fakeUserHome, "user-secret.md")
+	if err := os.WriteFile(userSecret, []byte("USER_HOME_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStore(home, config.Load(home))
+	histDir := filepath.Join(home, "history")
+	histMonth := filepath.Join(histDir, "2026-12")
+
+	realArchive := filepath.Join(histMonth, "2026-12-30-alpha.md")
+	realDoc := "---\ndate: \"2026-12-30\"\nworker: \"alpha\"\nstatus: \"DONE\"\n---\n\n## Result\nREAL_HISTORY_ALPHA\n"
+	if err := os.WriteFile(realArchive, []byte(realDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.IndexAdd("2026-12/2026-12-30-alpha.md", "- 2026-12-30 · curia · alpha · DONE · real alpha · #sec", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ~/.../history/... inside real history dir IS allowed.
+	t.Setenv("HOME", fakeUserHome)
+	tildeArchive := "~/.curia/history/2026-12/2026-12-30-alpha.md"
+	if res, err := store.Show(tildeArchive, ShowOptions{}); err != nil || !strings.Contains(res.Content, "REAL_HISTORY_ALPHA") {
+		t.Fatalf("expected ~/.../history/... inside history dir to succeed, got err=%v res=%+v", err, res)
+	}
+
+	// 1. Absolute path outside <home>/history/ must be rejected (config.json, /etc/passwd, ~/user-secret.md, outsideSecret).
+	for _, ref := range []string{
+		configPath,
+		"/etc/passwd",
+		outsideSecret,
+		"~/user-secret.md",
+		"~/.curia/config.json",
+		"~",
+		filepath.Join(home, "history-evil", "foo.md"),
+	} {
+		if res, err := store.Show(ref, ShowOptions{Full: true}); err == nil {
+			t.Fatalf("expected out-of-bounds absolute path %q to fail, got content=%q", ref, res.Content)
+		}
+	}
+
+	// 2. Relative path traversal (../../config.json, ../config.json, 2026-12/../../config.json) must be rejected.
+	for _, ref := range []string{
+		"../config.json",
+		"../../config.json",
+		"2026-12/../../config.json",
+		"2026-12/../../../etc/passwd",
+		"../outside/secret.md",
+	} {
+		if res, err := store.Show(ref, ShowOptions{Full: true}); err == nil {
+			t.Fatalf("expected traversal path %q to fail, got content=%q", ref, res.Content)
+		}
+	}
+
+	// 3. INDEX.md must never be returned (relative, nested, or absolute).
+	for _, ref := range []string{
+		"INDEX.md",
+		"index.md",
+		"2026-12/INDEX.md",
+		filepath.Join(histDir, "INDEX.md"),
+		filepath.Join(histMonth, "INDEX.md"),
+	} {
+		if res, err := store.Show(ref, ShowOptions{Full: true}); err == nil {
+			t.Fatalf("expected INDEX.md reference %q to be rejected, got content=%q", ref, res.Content)
+		}
+	}
+
+	// 4. CWD shadowing must NOT hijack worker lookup or allow arbitrary cwd-relative file reads.
+	if err := os.WriteFile(filepath.Join(cwdDir, "alpha"), []byte("FAKE_CWD_ALPHA_SHADOW\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwdDir, "2026-12", "2026-12-30-alpha.md"), []byte("FAKE_CWD_REL_SHADOW\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwdDir, "local-secret.md"), []byte("CWD_ONLY_SECRET\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwdDir)
+
+	resAlpha, err := store.Show("alpha", ShowOptions{})
+	if err != nil {
+		t.Fatalf("Show(alpha) with same-name cwd file failed: %v", err)
+	}
+	if !strings.Contains(resAlpha.Content, "REAL_HISTORY_ALPHA") || strings.Contains(resAlpha.Content, "FAKE_CWD") {
+		t.Fatalf("Show(alpha) was shadowed by cwd file:\n%s", resAlpha.Content)
+	}
+	resRel, err := store.Show("2026-12/2026-12-30-alpha.md", ShowOptions{})
+	if err != nil {
+		t.Fatalf("Show(2026-12/2026-12-30-alpha.md) with same-name cwd file failed: %v", err)
+	}
+	if !strings.Contains(resRel.Content, "REAL_HISTORY_ALPHA") || strings.Contains(resRel.Content, "FAKE_CWD") {
+		t.Fatalf("Show(rel) was shadowed by cwd file:\n%s", resRel.Content)
+	}
+	if resCwd, err := store.Show("local-secret.md", ShowOptions{Full: true}); err == nil {
+		t.Fatalf("expected cwd-only file local-secret.md to be rejected, got %q", resCwd.Content)
+	}
+
+	// 5. Symlink escape inside <home>/history/ (leaf symlink to outside, intermediate symlink dir,
+	//    and in-root symlink) must all be rejected via os.OpenRoot + O_NOFOLLOW.
+	leafEscLink := filepath.Join(histMonth, "2026-12-30-sym-escape.md")
+	if err := os.Symlink(outsideSecret, leafEscLink); err != nil {
+		t.Fatal(err)
+	}
+	inRootLink := filepath.Join(histMonth, "2026-12-30-inroot-link.md")
+	if err := os.Symlink(realArchive, inRootLink); err != nil {
+		t.Fatal(err)
+	}
+	symMonthDir := filepath.Join(histDir, "2026-11")
+	if err := os.Symlink(outsideDir, symMonthDir); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ref := range []string{
+		"2026-12/2026-12-30-sym-escape.md",
+		leafEscLink,
+		"sym-escape",
+		"2026-12/2026-12-30-inroot-link.md",
+		inRootLink,
+		"2026-11/secret.md",
+		filepath.Join(symMonthDir, "secret.md"),
+	} {
+		if res, err := store.Show(ref, ShowOptions{Full: true}); err == nil {
+			t.Fatalf("expected symlink path %q to be rejected, got content=%q", ref, res.Content)
+		}
+	}
+
+	// 6. Non-regular file (FIFO) inside <home>/history/ must NOT block and must be rejected.
+	fifoPath := filepath.Join(histMonth, "2026-12-30-fifo-trap.md")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	fifoDone := make(chan error, 1)
+	go func() {
+		_, err := store.Show("2026-12/2026-12-30-fifo-trap.md", ShowOptions{Full: true})
+		fifoDone <- err
+	}()
+	select {
+	case err := <-fifoDone:
+		if err == nil {
+			t.Fatalf("expected FIFO file to be rejected")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("store.Show blocked on FIFO file!")
+	}
+
+	// 7. Oversized file (> MaxShowFileBytes) must be rejected without OOM.
+	bigPath := filepath.Join(histMonth, "2026-12-30-huge.md")
+	bf, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Truncate(MaxShowFileBytes + 1); err != nil {
+		_ = bf.Close()
+		t.Fatal(err)
+	}
+	_ = bf.Close()
+
+	for _, ref := range []string{
+		"2026-12/2026-12-30-huge.md",
+		bigPath,
+		"huge",
+	} {
+		if res, err := store.Show(ref, ShowOptions{Full: true}); err == nil {
+			t.Fatalf("expected oversized file %q to be rejected, got len=%d", ref, len(res.Content))
+		}
 	}
 }

@@ -323,3 +323,58 @@ func TestDaemonUDSWorkerSpawnAndWakeEndToEnd(t *testing.T) {
 		t.Fatalf("expected woken window %s to be alive", wAfter.String("window"))
 	}
 }
+
+func TestResolveWakeDirUsesManagerResolveNameForRenamedRemoteWorker(t *testing.T) {
+	home := t.TempDir()
+	d, err := New(Options{
+		Home:             home,
+		DisableFSWatch:   true,
+		DisableLifecycle: true,
+		DisableWorkbench: true,
+		DisableRemoteMux: true,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Registry.Update(func(r *registry.Registry) error {
+		r.Workers["rem-new"] = registry.Worker{
+			"name":   "rem-new",
+			"host":   "gce-dev",
+			"status": "SHELVED",
+			"dir":    "/remote/orig",
+		}
+		r.Workers["loc-new"] = registry.Worker{
+			"name":   "loc-new",
+			"status": "SHELVED",
+			"dir":    "/local/orig",
+		}
+		if r.Extra == nil {
+			r.Extra = map[string]any{}
+		}
+		r.Extra["renamed"] = map[string]any{"rem-from-reg": "rem-new"}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed registry: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "aliases.json"), []byte(`{"rem-from-alias":"rem-new"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write aliases.json: %v", err)
+	}
+
+	mgr := d.workerManager()
+	defer mgr.Shutdown()
+
+	callerCwd := "/local/caller/dir"
+	// Renamed remote worker resolved via aliases.json must NOT join local callerCwd.
+	if got := d.resolveWakeDir(mgr, "rem-from-alias", "sub/repo", callerCwd); got != "sub/repo" {
+		t.Fatalf("expected remote dir untouched for aliases.json alias, got %q", got)
+	}
+	// Renamed remote worker resolved via registry.json["renamed"] must NOT join local callerCwd.
+	if got := d.resolveWakeDir(mgr, "rem-from-reg", "sub/repo", callerCwd); got != "sub/repo" {
+		t.Fatalf("expected remote dir untouched for registry renamed alias, got %q", got)
+	}
+	// Local worker MUST still resolve relative dir against callerCwd.
+	wantLocal := filepath.Join(callerCwd, "sub/repo")
+	if got := d.resolveWakeDir(mgr, "loc-new", "sub/repo", callerCwd); got != wantLocal {
+		t.Fatalf("expected local dir resolved against callerCwd (%q), got %q", wantLocal, got)
+	}
+}
