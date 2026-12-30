@@ -70,6 +70,12 @@ type AgyStreamContextProvider interface {
 	AgyLiveStreamContext(home, session, engine string, meta registry.Worker) (lastUserText, lastAssistantText string, roundDone bool)
 }
 
+// AgyStreamToolsProvider is an optional extension on TranscriptProvider that exposes
+// persisted tool calls in the current open round for live tool-card deduplication.
+type AgyStreamToolsProvider interface {
+	AgyLiveStreamOpenRoundTools(home, session, engine string, meta registry.Worker) []transcript.ToolCall
+}
+
 // MemoryProvider abstracts Phase 2A's `internal/memory/` engine and user insights.
 type MemoryProvider interface {
 	Query(home, q, project, memType string, limit int) (map[string]any, error)
@@ -452,6 +458,17 @@ func (p *RealTranscriptProvider) AgyLiveStreamContext(home, session, engine stri
 	return p.streamerFor(home).PeekAgyLiveStreamContext(target)
 }
 
+func (p *RealTranscriptProvider) AgyLiveStreamOpenRoundTools(home, session, engine string, meta registry.Worker) []transcript.ToolCall {
+	if resolveTranscriptSource(engine, meta) != "agy" {
+		return nil
+	}
+	target := resolveTranscriptTarget(meta)
+	if target == "" {
+		return nil
+	}
+	return p.streamerFor(home).PeekAgyOpenRoundToolCalls(target)
+}
+
 func (p *RealTranscriptProvider) readSessionTurns(home, session, engine string, meta registry.Worker, opts transcript.ReadTurnsOptions) transcript.TurnsResult {
 	st := p.streamerFor(home)
 	src := resolveTranscriptSource(engine, meta)
@@ -537,6 +554,7 @@ func (p *RealTranscriptProvider) GetTurns(home, session, engine string, meta reg
 		"live_actions":           actions,
 		"live_metrics":           res.LiveMetrics,
 		"live_stream_text":       "",
+		"live_stream_tools":      []transcript.ToolCall{},
 		"live_stream_updated_at": "",
 	}
 }

@@ -3536,8 +3536,17 @@ button {
   overflow: hidden;
 }
 
+.tool-group.is-running {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--chat-tool-border));
+}
+
 .tool-group:last-child {
   margin-bottom: 0;
+}
+
+.tool-group .spin {
+  contain: layout style paint;
+  animation: bootstrap-spin 1s linear infinite;
 }
 
 .tool-group-summary {
@@ -3553,6 +3562,8 @@ button {
   font-size: 12px;
   color: var(--chat-tool-text);
   font-weight: 500;
+  text-align: left;
+  cursor: pointer;
 }
 
 .tool-group-summary:hover {
@@ -3568,8 +3579,11 @@ button {
 
 .tool-group-names {
   min-width: 0;
-  font-size: 11px;
-  color: var(--text-muted);
+  flex: 1 1 auto;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3587,6 +3601,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .tool-call-row {
@@ -3595,13 +3610,120 @@ button {
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
+  min-width: 0;
 }
 
 .tool-call-main {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.tool-call-status-icon {
+  flex-shrink: 0;
+}
+
+.tool-call-status-icon.is-done {
+  color: var(--green);
+}
+
+.tool-call-status-icon.is-error {
+  color: var(--red);
+}
+
+.tool-call-status-icon.is-running {
+  color: var(--accent);
+}
+
+.tool-call-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--chat-tool-border);
+  color: var(--text-secondary);
+}
+
+.tool-call-kind.is-shell {
+  color: var(--chat-tool-text);
+}
+
+.tool-call-kind.is-read {
+  color: var(--accent);
+}
+
+.tool-call-kind.is-write,
+.tool-call-kind.is-edit {
+  color: var(--green);
+}
+
+.tool-call-kind.is-subagent {
+  color: var(--purple);
+}
+
+.tool-call-purpose {
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-call-command,
+.tool-call-command-btn {
+  color: var(--text-muted);
+  font-size: 11px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+}
+
+.tool-call-command-btn {
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.tool-call-command-btn:hover {
+  color: var(--text-primary);
+  text-decoration: underline dotted;
+}
+
+.tool-call-duration {
+  color: var(--text-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.tool-call-full-detail {
+  margin: 0 0 0 19px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--chat-tool-border);
+  color: var(--text-primary);
+  font-size: 11px;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 .tool-call-detail {
@@ -8199,6 +8321,7 @@ button {
 [data-window-hidden='true'] .bootstrap-overlay .spin,
 [data-window-hidden='true'] .reminder-parse-preview.loading .spin,
 [data-window-hidden='true'] .tidy-memory-modal-card .spin,
+[data-window-hidden='true'] .tool-group .spin,
 .animations-paused *,
 .animations-paused *::before,
 .animations-paused *::after,
@@ -8209,7 +8332,8 @@ button {
 .animations-paused .composer-voice-pulse-dot,
 .animations-paused .bootstrap-overlay .spin,
 .animations-paused .reminder-parse-preview.loading .spin,
-.animations-paused .tidy-memory-modal-card .spin {
+.animations-paused .tidy-memory-modal-card .spin,
+.animations-paused .tool-group .spin {
   animation-play-state: paused !important;
 }
 

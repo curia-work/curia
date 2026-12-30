@@ -779,3 +779,112 @@ func TestDaemonLiveStream_P2_2_SecretaryIdleClearsSilentlyWithoutFlashBroadcast(
 		t.Fatalf("expected 0 active watchers after secretary.idle, got %d", d.ActiveLiveStreamWatcherCount())
 	}
 }
+
+func TestDaemonLiveStream_StreamsRunningToolPreviewAndClearsOnPersist(t *testing.T) {
+	var screenMu sync.RWMutex
+	curScreen := strings.Join([]string{
+		"> 请帮我分析构建日志",
+		"○ Thought for 2s",
+		"● Ran (TOKEN=secret123456 go test ./internal/daemon/...)",
+		"  ⎿  Running...",
+		"⣾ Running command...",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel",
+	}, "\n")
+
+	d, transcriptPath := setupAgySecretaryDaemonForLiveStream(t, func(_ context.Context, _ string) string {
+		screenMu.RLock()
+		defer screenMu.RUnlock()
+		return curScreen
+	})
+
+	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	defer ws.Close()
+
+	// Arm watcher via GET /turns while agy is actively executing a tool.
+	_ = fetchTurnsJSON(t, d, "secretary")
+
+	// Wait for live_stream.updated carrying live_stream_tools with redacted command and RUNNING status.
+	deadline := time.Now().Add(3 * time.Second)
+	gotLiveTool := false
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] != "live_stream.updated" {
+			continue
+		}
+		p, _ := ev["payload"].(map[string]any)
+		if p == nil || p["session"] != "secretary" {
+			continue
+		}
+		tools, _ := p["live_stream_tools"].([]any)
+		if len(tools) == 0 {
+			continue
+		}
+		first, _ := tools[0].(map[string]any)
+		cmd, _ := first["command"].(string)
+		status, _ := first["status"].(string)
+		if first["name"] == "run_command" && status == "RUNNING" && strings.Contains(cmd, "TOKEN=[REDACTED]") && !strings.Contains(cmd, "secret123456") {
+			gotLiveTool = true
+			break
+		}
+	}
+	if !gotLiveTool {
+		t.Fatalf("timed out waiting for live_stream.updated with redacted RUNNING tool preview")
+	}
+
+	// GET /turns while still running returns the live_stream_tools snapshot.
+	midBody := fetchTurnsJSON(t, d, "secretary")
+	midTools, _ := midBody["live_stream_tools"].([]any)
+	if len(midTools) != 1 {
+		t.Fatalf("expected 1 live_stream_tool on mid-stream /turns, got %+v", midBody["live_stream_tools"])
+	}
+
+	// Now persist PLANNER_RESPONSE (with rich toolSummary + CommandLine) + final reply to transcript.jsonl.
+	f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(
+		`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-29T09:00:02Z","status":"DONE","tool_calls":[{"id":"tc-live-1","name":"run_command","args":{"toolSummary":"运行 daemon 单测","CommandLine":"TOKEN=secret123456 go test ./internal/daemon/..."}}]}` + "\n" +
+			`{"type":"GENERIC","step_index":3,"created_at":"2026-12-29T09:00:04Z","status":"DONE","tool_call_id":"tc-live-1","content":"ok internal/daemon"}` + "\n" +
+			`{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-29T09:00:05Z","status":"DONE","content":"测试已全部通过。"}` + "\n",
+	)
+	_ = f.Close()
+
+	// Wait for turns.updated and verify persisted turn carries purpose + redacted command while live_stream_tools clears.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] == "turns.updated" {
+			break
+		}
+	}
+
+	finalBody := fetchTurnsJSON(t, d, "secretary")
+	if finalTools, _ := finalBody["live_stream_tools"].([]any); len(finalTools) != 0 {
+		t.Fatalf("expected live_stream_tools cleared after persist, got %+v", finalTools)
+	}
+	turns, _ := finalBody["turns"].([]any)
+	if len(turns) < 2 {
+		t.Fatalf("expected persisted assistant turn, got %+v", turns)
+	}
+	asst, _ := turns[len(turns)-1].(map[string]any)
+	blocks, _ := asst["blocks"].([]any)
+	if len(blocks) == 0 {
+		t.Fatalf("expected blocks on persisted assistant turn")
+	}
+	b0, _ := blocks[0].(map[string]any)
+	tcs, _ := b0["tool_calls"].([]any)
+	if len(tcs) != 1 {
+		t.Fatalf("expected 1 persisted tool call, got %+v", tcs)
+	}
+	tc0, _ := tcs[0].(map[string]any)
+	if tc0["purpose"] != "运行 daemon 单测" {
+		t.Fatalf("expected persisted purpose, got %+v", tc0)
+	}
+	if cmd, _ := tc0["command"].(string); !strings.Contains(cmd, "TOKEN=[REDACTED]") || strings.Contains(cmd, "secret123456") {
+		t.Fatalf("expected redacted persisted command, got %q", cmd)
+	}
+}

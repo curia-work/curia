@@ -57,6 +57,7 @@ import type {
   SpawnSessionRequest,
   TidySecretaryMemoryRequest,
   TidySecretaryMemoryResponse,
+  ToolCallItem,
   TuiPromptDialog,
   TuiState,
   Turn,
@@ -73,6 +74,7 @@ import {
   getDialogNotificationDebounceMs,
   isAutoHandledWorkspaceTrustDialog,
 } from '../utils/dialogNotifications';
+import { normalizeToolCallStatus } from '../utils/toolCallPreview';
 
 export type GroupByMode = 'project' | 'status';
 export type ViewTab = 'stream' | 'report' | 'diff';
@@ -922,6 +924,27 @@ function mergeSessionTurnsResponse(
     }
   }
 
+  let nextLiveStreamTools: ToolCallItem[] | undefined;
+  if (incoming.live_stream_tools !== undefined) {
+    const candTools = tuiAllowsLiveStream
+      ? normalizeIncomingLiveStreamTools(incoming.live_stream_tools)
+      : EMPTY_LIVE_STREAM_TOOLS;
+    nextLiveStreamTools = areLiveStreamToolsEqual(prev.live_stream_tools, candTools)
+      ? prev.live_stream_tools
+      : candTools;
+    if (candTools.length > 0 && !nextLiveStreamUpdatedAt) {
+      nextLiveStreamUpdatedAt =
+        incoming.live_stream_updated_at ?? prev.live_stream_updated_at ?? '';
+    }
+  } else if (!tuiAllowsLiveStream || assistantTurnAdvanced) {
+    nextLiveStreamTools =
+      prev.live_stream_tools && prev.live_stream_tools.length > 0
+        ? EMPTY_LIVE_STREAM_TOOLS
+        : prev.live_stream_tools;
+  } else {
+    nextLiveStreamTools = prev.live_stream_tools;
+  }
+
   if (
     nextTurns === prev.turns &&
     nextTui === prev.tui_state &&
@@ -929,6 +952,7 @@ function mergeSessionTurnsResponse(
     nextSubtasks === prev.live_subtasks &&
     nextThinking === prev.live_thinking &&
     nextLiveStreamText === prev.live_stream_text &&
+    nextLiveStreamTools === prev.live_stream_tools &&
     nextLiveStreamUpdatedAt === prev.live_stream_updated_at &&
     nextModel === prev.live_model &&
     nextLiveMetrics === prev.live_metrics &&
@@ -951,6 +975,7 @@ function mergeSessionTurnsResponse(
     live_subtasks: nextSubtasks,
     live_thinking: nextThinking,
     live_stream_text: nextLiveStreamText,
+    live_stream_tools: nextLiveStreamTools,
     live_stream_updated_at: nextLiveStreamUpdatedAt,
     live_model: nextModel,
     live_metrics: nextLiveMetrics,
@@ -1237,6 +1262,47 @@ function shouldSkipLiveStreamTurnCoverage(
   return false;
 }
 
+const EMPTY_LIVE_STREAM_TOOLS: ToolCallItem[] = [];
+
+function areLiveStreamToolsEqual(
+  a: ToolCallItem[] | undefined,
+  b: ToolCallItem[] | undefined,
+): boolean {
+  const listA = a ?? EMPTY_LIVE_STREAM_TOOLS;
+  const listB = b ?? EMPTY_LIVE_STREAM_TOOLS;
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    const x = listA[i];
+    const y = listB[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.status !== y.status ||
+      x.purpose !== y.purpose ||
+      x.summary !== y.summary ||
+      x.command !== y.command ||
+      x.detail !== y.detail ||
+      x.target_path !== y.target_path ||
+      x.is_error !== y.is_error
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeIncomingLiveStreamTools(raw: unknown): ToolCallItem[] {
+  if (!Array.isArray(raw)) return EMPTY_LIVE_STREAM_TOOLS;
+  const out = raw.filter(
+    (item): item is ToolCallItem =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as ToolCallItem).name === 'string' &&
+      (item as ToolCallItem).name.trim().length > 0,
+  );
+  return out.length > 0 ? out : EMPTY_LIVE_STREAM_TOOLS;
+}
+
 function clearLiveStreamTextForServer(
   turnsCache: Record<string, SessionTurnsResponse>,
   serverId: string,
@@ -1246,10 +1312,15 @@ function clearLiveStreamTextForServer(
   const next: Record<string, SessionTurnsResponse> = { ...turnsCache };
   for (const [k, entry] of Object.entries(turnsCache)) {
     if (!k.startsWith(prefix) || !entry) continue;
-    if (entry.live_stream_text || entry.live_stream_updated_at) {
+    if (
+      entry.live_stream_text ||
+      entry.live_stream_updated_at ||
+      (entry.live_stream_tools && entry.live_stream_tools.length > 0)
+    ) {
       next[k] = {
         ...entry,
         live_stream_text: '',
+        live_stream_tools: EMPTY_LIVE_STREAM_TOOLS,
         live_stream_updated_at: '',
       };
       changed = true;
@@ -1349,6 +1420,60 @@ export function resolveLiveStreamPreview(input: LiveStreamPreviewInput): string 
   return rawText;
 }
 
+export interface LiveStreamToolsInput {
+  session?: SessionSummary;
+  tuiState?: TuiState;
+  turns?: Turn[];
+  liveStreamTools?: ToolCallItem[];
+  pendingReply?: boolean;
+}
+
+/**
+ * Resolve active live-streaming tool call previews extracted from an `agy` session
+ * before `transcript.jsonl` flushes them. Returns a stable empty array whenever the
+ * session is idle/done/interrupted/waiting on a dialog so zero ghost cards render.
+ */
+export function resolveLiveStreamTools(
+  input: LiveStreamToolsInput,
+): ToolCallItem[] {
+  const { session, tuiState, liveStreamTools, pendingReply } = input;
+  if (!liveStreamTools || liveStreamTools.length === 0) {
+    return EMPTY_LIVE_STREAM_TOOLS;
+  }
+
+  if (tuiState?.prompt_dialog || session?.prompt_dialog || session?.pending_dialog) {
+    return EMPTY_LIVE_STREAM_TOOLS;
+  }
+
+  const tuiStatus = String(tuiState?.status ?? '').trim().toLowerCase();
+  if (
+    tuiStatus === 'idle' ||
+    tuiStatus === 'interrupted' ||
+    (tuiStatus && NON_THINKING_TUI_STATUSES.has(tuiStatus))
+  ) {
+    return EMPTY_LIVE_STREAM_TOOLS;
+  }
+
+  const sessionStatus = String(session?.status ?? '').trim().toLowerCase();
+  const rawState = String(session?.raw_state ?? '').trim().toUpperCase();
+  if (
+    NON_THINKING_SESSION_STATUSES.has(sessionStatus) ||
+    NON_THINKING_RAW_STATES.has(rawState)
+  ) {
+    return EMPTY_LIVE_STREAM_TOOLS;
+  }
+
+  const hasActiveSignal =
+    ACTIVE_TUI_THINKING_STATUSES.has(tuiStatus) ||
+    Boolean(pendingReply) ||
+    sessionStatus === 'running';
+  if (!hasActiveSignal) {
+    return EMPTY_LIVE_STREAM_TOOLS;
+  }
+
+  return liveStreamTools;
+}
+
 function getLastAssistantTurn(turns: Turn[] | undefined): Turn | undefined {
   if (!turns || turns.length === 0) return undefined;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
@@ -1368,7 +1493,7 @@ function hasRunningToolCall(turn: Turn | undefined): boolean {
   return (turn.blocks ?? []).some(
     (b) =>
       b.type === 'tool_group' &&
-      (b.tool_calls ?? []).some((tc) => tc.status === 'running'),
+      (b.tool_calls ?? []).some((tc) => normalizeToolCallStatus(tc) === 'running'),
   );
 }
 
@@ -5355,12 +5480,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((s) => {
         const existing = s.turnsCache[key];
         const nextTurnsCache =
-          existing && (existing.live_stream_text || existing.live_stream_updated_at)
+          existing &&
+          (existing.live_stream_text ||
+            existing.live_stream_updated_at ||
+            (existing.live_stream_tools && existing.live_stream_tools.length > 0))
             ? {
                 ...s.turnsCache,
                 [key]: {
                   ...existing,
                   live_stream_text: '',
+                  live_stream_tools: EMPTY_LIVE_STREAM_TOOLS,
                   live_stream_updated_at: '',
                 },
               }
@@ -6457,6 +6586,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         typeof payload.live_stream_text === 'string'
           ? payload.live_stream_text
           : '';
+      const hasToolsField = 'live_stream_tools' in payload;
+      const rawTools = hasToolsField
+        ? normalizeIncomingLiveStreamTools(payload.live_stream_tools)
+        : undefined;
       const rawUpdatedAt =
         typeof payload.live_stream_updated_at === 'string'
           ? payload.live_stream_updated_at
@@ -6476,7 +6609,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           session: sessionName,
           engine: 'agy',
           turns: [],
-          tui_state: incomingTui ?? { status: rawText.trim() ? 'streaming' : 'idle' },
+          tui_state: incomingTui ?? {
+            status: rawText.trim() || (rawTools && rawTools.length > 0) ? 'streaming' : 'idle',
+          },
         };
         const resolvedTui =
           incomingTui && !areTuiStatesEqual(existing.tui_state, incomingTui)
@@ -6489,17 +6624,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           Boolean(pendingEntry),
           pendingEntry?.baselineAssistantTurnId ?? null,
         );
-        const allowPreview =
-          Boolean(rawText.trim()) &&
+        const tuiActiveForPreview =
           !resolvedTui?.prompt_dialog &&
           tuiStatus !== 'idle' &&
           tuiStatus !== 'interrupted' &&
-          !NON_THINKING_TUI_STATUSES.has(tuiStatus) &&
+          !NON_THINKING_TUI_STATUSES.has(tuiStatus);
+        const allowTextPreview =
+          Boolean(rawText.trim()) &&
+          tuiActiveForPreview &&
           (skipCoverage || !isLiveStreamCoveredByTurns(rawText, existing.turns));
-        const nextText = allowPreview ? rawText : '';
-        const nextUpdatedAt = allowPreview ? rawUpdatedAt : '';
+        const nextText = allowTextPreview ? rawText : '';
+        const candTools = hasToolsField
+          ? tuiActiveForPreview
+            ? rawTools ?? EMPTY_LIVE_STREAM_TOOLS
+            : EMPTY_LIVE_STREAM_TOOLS
+          : tuiActiveForPreview
+            ? existing.live_stream_tools ?? EMPTY_LIVE_STREAM_TOOLS
+            : EMPTY_LIVE_STREAM_TOOLS;
+        const nextTools = areLiveStreamToolsEqual(existing.live_stream_tools, candTools)
+          ? existing.live_stream_tools
+          : candTools;
+        const hasAnyPreview = Boolean(nextText) || Boolean(nextTools && nextTools.length > 0);
+        const nextUpdatedAt = hasAnyPreview ? rawUpdatedAt : '';
         if (
           (existing.live_stream_text ?? '') === nextText &&
+          nextTools === existing.live_stream_tools &&
           (existing.live_stream_updated_at ?? '') === nextUpdatedAt &&
           resolvedTui === existing.tui_state
         ) {
@@ -6509,6 +6658,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ...existing,
           tui_state: resolvedTui,
           live_stream_text: nextText,
+          live_stream_tools: nextTools,
           live_stream_updated_at: nextUpdatedAt,
         };
         return {
@@ -6689,8 +6839,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           Boolean(pendingAfter),
           pendingAfter?.baselineAssistantTurnId ?? null,
         );
+        const hasLiveStream =
+          Boolean(existing.live_stream_text) ||
+          Boolean(existing.live_stream_tools && existing.live_stream_tools.length > 0);
         const shouldClearStream =
-          Boolean(existing.live_stream_text) &&
+          hasLiveStream &&
           ((turn.role === 'assistant' && !hasRunningToolCall(turn)) ||
             (!skipCoverage &&
               isLiveStreamCoveredByTurns(existing.live_stream_text ?? '', nextTurns)));
@@ -6699,6 +6852,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               ...existing,
               turns: nextTurns,
               live_stream_text: '',
+              live_stream_tools: EMPTY_LIVE_STREAM_TOOLS,
               live_stream_updated_at: '',
             }
           : { ...existing, turns: nextTurns };
@@ -6757,7 +6911,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               );
           const resolvedStatus = String(resolvedTui.status ?? '').trim().toLowerCase();
           const shouldClearStream =
-            Boolean(existing.live_stream_text) &&
+            (Boolean(existing.live_stream_text) ||
+              Boolean(existing.live_stream_tools && existing.live_stream_tools.length > 0)) &&
             (Boolean(resolvedTui.prompt_dialog) ||
               !ACTIVE_TUI_THINKING_STATUSES.has(resolvedStatus));
           if (shouldUpdateTurnsCache || shouldClearStream) {
@@ -6767,7 +6922,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 ...existing,
                 tui_state: resolvedTui,
                 ...(shouldClearStream
-                  ? { live_stream_text: '', live_stream_updated_at: '' }
+                  ? {
+                      live_stream_text: '',
+                      live_stream_tools: EMPTY_LIVE_STREAM_TOOLS,
+                      live_stream_updated_at: '',
+                    }
                   : {}),
               },
             };
