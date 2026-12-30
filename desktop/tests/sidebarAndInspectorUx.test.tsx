@@ -1264,4 +1264,217 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
     expect(decQRule).toContain('overflow-wrap: anywhere');
     expect(decQRule).toContain('word-break: break-word');
   });
+
+  it('renders ## 待答 (doing/asked) and ## 待问 (todo) items consistently in RightInspector and SessionSidebar, including legacy open/text daemon payloads, and prevents secretary hero badge overflow', () => {
+    const rawDaemonState = normalizeDaemonState(
+      {
+        server: {
+          server_id: 'srv-queue',
+          hostname: 'devbox',
+          platform: 'linux',
+          version: 'v1',
+          home: '/home/dev/.curia',
+        },
+        sessions: [
+          makeSession({
+            name: 'secretary',
+            role: 'secretary',
+            engine: 'agy',
+            model: 'gemini-4-neon-high',
+            status: 'running',
+            summary: '正在等待用户拍板 #162',
+          }),
+          makeSession({
+            name: 'curia',
+            role: 'worker',
+            engine: 'agy',
+            status: 'done',
+          }),
+        ],
+        queue: {
+          doing: [
+            {
+              num: 162,
+              worker: 'curia',
+              text: '是否发布 1.0 正式版？',
+              asked_at: '2026-12-30',
+            },
+          ],
+          todo: [
+            {
+              num: 163,
+              worker: 'curia',
+              text: '是否开启夜间自动归档？',
+              priority: 'high',
+            },
+          ],
+          later: [{ num: 151, text: '稍后再议' }],
+          ideas: [{ num: 150, text: '灵感备忘' }],
+          done: [],
+        },
+        // Simulate legacy Go daemon payload (`status: "open"`, `text` without `question`)
+        // to ensure both new and old daemons render cleanly without missing ## 待答 items.
+        decisions: [
+          {
+            id: 'q-162',
+            num: 162,
+            number: 162,
+            section: 'doing',
+            worker: 'curia',
+            text: '是否发布 1.0 正式版？',
+            asked_at: '2026-12-30',
+            status: 'open',
+          },
+          {
+            id: 'q-163',
+            num: 163,
+            number: 163,
+            section: 'todo',
+            worker: 'curia',
+            text: '是否开启夜间自动归档？',
+            priority: 'high',
+            status: 'open',
+          },
+        ],
+        todos: [],
+        reminders: [],
+        updated_at: '2026-12-30T15:30:00Z',
+      },
+      'srv-queue',
+    );
+
+    useWorkbenchStore.setState({
+      mode: 'live',
+      activeServerId: 'srv-queue',
+      selectedServerId: 'srv-queue',
+      activeSessionName: 'secretary',
+      serverOrder: ['srv-queue'],
+      rightInspectorOpen: true,
+      servers: {
+        'srv-queue': {
+          profile: { id: 'srv-queue', name: 'local', kind: 'local' },
+          connectionStatus: 'connected',
+          state: rawDaemonState,
+        },
+      },
+    });
+
+    const { unmount } = render(
+      <>
+        <SessionSidebar />
+        <RightInspector />
+      </>,
+    );
+
+    // 1. Left sidebar count === Right inspector count === rendered decision cards (2 = 1 待答 + 1 待问)
+    const heroCard = screen.getByTestId('secretary-hero-card');
+    const sidebarBadge = within(heroCard).getByTestId('secretary-decisions-badge');
+    expect(sidebarBadge).toHaveTextContent('2 待拍板');
+
+    const inspectorCount = screen.getByTestId('inspector-decisions-count');
+    expect(inspectorCount).toHaveTextContent('2');
+    expect(screen.queryByText('暂无待拍板决策。')).not.toBeInTheDocument();
+
+    // 2. #162 (doing / 待答) and #163 (todo / 待问) both render with distinct stage labels
+    const card162 = screen.getByTestId('decision-card-162');
+    expect(card162).toHaveAttribute('data-decision-stage', 'doing');
+    expect(card162).toHaveTextContent('#162');
+    expect(card162).toHaveTextContent('是否发布 1.0 正式版？');
+    expect(within(card162).getByTestId('decision-stage-badge-162')).toHaveTextContent('待答（已问）');
+    expect(within(card162).getByTestId('decision-stage-badge-162')).toHaveAttribute(
+      'title',
+      '已于 2026-12-30 提问，等待拍板',
+    );
+
+    const card163 = screen.getByTestId('decision-card-163');
+    expect(card163).toHaveAttribute('data-decision-stage', 'todo');
+    expect(card163).toHaveTextContent('#163');
+    expect(card163).toHaveTextContent('是否开启夜间自动归档？');
+    expect(within(card163).getByTestId('decision-stage-badge-163')).toHaveTextContent('待问');
+
+    // Focus/unresolved check also recognizes daemon `open` / `doing` decisions for worker `curia`
+    const curiaSess = rawDaemonState.sessions.find((s) => s.name === 'curia')!;
+    expect(isSessionNeedsFocus(curiaSess, undefined, rawDaemonState)).toBe(true);
+
+    // 3. Left sidebar secretary hero card prevents horizontal overflow by placing `N 待拍板`
+    // in its own `.secretary-hero-badges` row separate from `.secretary-hero-top` (`• secretary` + `总控` + `运行中`).
+    const heroTop = heroCard.querySelector('.secretary-hero-top') as HTMLElement;
+    const heroBadgesRow = within(heroCard).getByTestId('secretary-hero-badges');
+    const liveStatus = within(heroCard).getByTestId('secretary-live-status');
+    expect(heroTop).not.toBeNull();
+    expect(heroTop).toHaveTextContent('secretary');
+    expect(heroTop).toHaveTextContent('总控');
+    expect(heroTop.contains(liveStatus)).toBe(true);
+    expect(liveStatus).toHaveTextContent('运行中');
+    expect(heroTop.contains(sidebarBadge)).toBe(false);
+    expect(heroBadgesRow.contains(sidebarBadge)).toBe(true);
+
+    // 4. Verify queue.doing fallback when `decisions` is empty keeps sidebar & right inspector in sync
+    act(() => {
+      const cur = useWorkbenchStore.getState().servers['srv-queue'];
+      useWorkbenchStore.setState({
+        servers: {
+          ...useWorkbenchStore.getState().servers,
+          'srv-queue': {
+            ...cur,
+            state: {
+              ...cur.state!,
+              decisions: [],
+              queue: {
+                doing: [
+                  {
+                    num: 162,
+                    worker: 'curia',
+                    text: '仅存在于 queue.doing 的待答条目',
+                    asked_at: '2026-12-30',
+                  },
+                ],
+                todo: [],
+                later: [{ num: 151, text: '稍后再议' }],
+                ideas: [{ num: 150, text: '灵感备忘' }],
+              },
+            },
+          },
+        },
+      });
+    });
+
+    expect(screen.getByTestId('secretary-decisions-badge')).toHaveTextContent('1 待拍板');
+    expect(screen.getByTestId('inspector-decisions-count')).toHaveTextContent('1');
+    expect(screen.getByTestId('decision-card-162')).toHaveTextContent(
+      '仅存在于 queue.doing 的待答条目',
+    );
+    expect(screen.getByTestId('decision-stage-badge-162')).toHaveTextContent('待答（已问）');
+
+    // 5. Verify theme.css anti-overflow invariants on secretary hero card & badge rows
+    const cssPath = resolve(__dirname, '../src/styles/theme.css');
+    const css = readFileSync(cssPath, 'utf8');
+    const getRule = (sel: string): string => {
+      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      return m ? m[1] : '';
+    };
+
+    const heroCardRule = getRule('.secretary-hero-card');
+    expect(heroCardRule).toContain('box-sizing: border-box');
+    expect(heroCardRule).toContain('max-width: 100%');
+    expect(heroCardRule).toContain('min-width: 0');
+    expect(heroCardRule).toContain('overflow: hidden');
+
+    const heroTopRule = getRule('.secretary-hero-top');
+    expect(heroTopRule).toContain('flex-wrap: wrap');
+    expect(heroTopRule).toContain('max-width: 100%');
+    expect(heroTopRule).toContain('min-width: 0');
+
+    const heroBadgesRule = getRule('.secretary-hero-badges');
+    expect(heroBadgesRule).toContain('flex-wrap: wrap');
+    expect(heroBadgesRule).toContain('max-width: 100%');
+    expect(heroBadgesRule).toContain('min-width: 0');
+
+    const heroTopNameRule = getRule('.secretary-hero-top .session-name');
+    expect(heroTopNameRule).toContain('min-width: 0');
+    expect(heroTopNameRule).toContain('overflow: hidden');
+
+    unmount();
+  });
 });

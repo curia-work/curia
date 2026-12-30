@@ -44,6 +44,7 @@ import {
 } from '../utils/naturalReminder';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import { extractDecisionCardChoices } from '../utils/choiceExtractor';
+import { getDecisionStage, getPendingDecisions } from '../utils/decisions';
 import { PluginSidebarWidgets, useHasSidebarPluginWidgets } from './PluginWidgets';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
@@ -316,13 +317,11 @@ export const RightInspector: React.FC = React.memo(() => {
   const visibleServerIds = effectiveServerId ? [effectiveServerId] : [];
 
   const decisions = visibleServerIds.flatMap((sid) =>
-    (servers[sid]?.state?.decisions ?? [])
-      .filter((d) => d.status === 'pending')
-      .map((item) => ({
-        serverId: sid,
-        serverName: formatShortServerName(servers[sid]?.profile.name) || sid,
-        item,
-      })),
+    getPendingDecisions(servers[sid]?.state).map((item) => ({
+      serverId: sid,
+      serverName: formatShortServerName(servers[sid]?.profile.name) || sid,
+      item,
+    })),
   );
 
   const laterItems = visibleServerIds.flatMap((sid) =>
@@ -848,7 +847,10 @@ export const RightInspector: React.FC = React.memo(() => {
               <Scale size={13} style={{ color: 'var(--amber)' }} />
               <span>{t('inspector.decisionsTitle')}</span>
             </span>
-            <span className={decisions.length > 0 ? 'tag warn' : 'tag'}>
+            <span
+              className={decisions.length > 0 ? 'tag warn' : 'tag'}
+              data-testid="inspector-decisions-count"
+            >
               {decisions.length}
             </span>
           </div>
@@ -858,25 +860,53 @@ export const RightInspector: React.FC = React.memo(() => {
               {t('inspector.decisionsEmpty')}
             </div>
           ) : (
-            decisions.map(({ serverId, item }) => {
-              const key = `${serverId}::${item.number}`;
+            decisions.map(({ serverId, item }, idx) => {
+              const key = `${serverId}::${item.number || item.id || idx}`;
+              const questionText = item.question || item.text || '';
+              const stage = getDecisionStage(item);
               const hasStructuredOptions = (item.options?.length ?? 0) > 0;
               const extractedChoices = !hasStructuredOptions
-                ? extractDecisionCardChoices(item.question, item.details)
+                ? extractDecisionCardChoices(questionText, item.details)
                 : null;
               const decidingOptKey = decidingCardKeys[key] || '';
               return (
-                <div key={key} className="decision-card">
-                  <div className="sidebar-title-row" style={{ fontSize: 11.5 }}>
-                    <span className="mono" style={{ fontWeight: 700, color: 'var(--amber)' }}>
-                      #{item.number}
+                <div
+                  key={key}
+                  className={`decision-card decision-stage-${stage}`}
+                  data-testid={`decision-card-${item.number}`}
+                  data-decision-stage={stage}
+                >
+                  <div className="decision-card-header">
+                    <span className="decision-card-id-group">
+                      <span className="mono decision-card-num">
+                        #{item.number}
+                      </span>
+                      <span
+                        className={`tag decision-stage-tag ${stage === 'doing' ? 'warn doing' : 'todo'}`}
+                        data-testid={`decision-stage-badge-${item.number}`}
+                        title={
+                          stage === 'doing' && item.asked_at
+                            ? t('inspector.decisionStageDoingTitle', {
+                                date: item.asked_at,
+                              })
+                            : undefined
+                        }
+                      >
+                        {stage === 'doing'
+                          ? t('inspector.decisionStageDoing')
+                          : t('inspector.decisionStageTodo')}
+                      </span>
                     </span>
-                    <div style={{ display: 'inline-flex', gap: 4 }}>
-                      {item.worker && <span className="tag">{item.worker}</span>}
+                    <div className="decision-card-meta">
+                      {item.worker && (
+                        <span className="tag decision-worker-tag" title={item.worker}>
+                          {item.worker}
+                        </span>
+                      )}
                     </div>
                   </div>
 
-                  <div className="decision-question">{item.question}</div>
+                  <div className="decision-question">{questionText}</div>
 
                   {hasStructuredOptions && (
                     <div className="decision-options">

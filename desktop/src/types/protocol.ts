@@ -168,12 +168,16 @@ export interface DecisionOption {
 export interface DecisionItem {
   id: string;
   number: number;
-  status: 'pending' | 'todo' | 'doing' | 'answered';
+  num?: number | null;
+  status: 'pending' | 'open' | 'todo' | 'doing' | 'asked' | 'answered' | 'done';
   section?: string;
   question: string;
+  text?: string;
   details: string[];
   options: DecisionOption[];
   worker?: string;
+  priority?: string;
+  asked_at?: string;
   created_at?: string;
   answer?: string;
 }

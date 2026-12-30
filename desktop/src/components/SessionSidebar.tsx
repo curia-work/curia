@@ -30,6 +30,7 @@ import {
   isImeComposingEvent,
   isTerminalTarget,
 } from '../utils/keyboard';
+import { getPendingDecisions } from '../utils/decisions';
 import type { SessionStatus, SessionSummary } from '../types/protocol';
 
 export const STATUS_LABELS: Record<SessionStatus, string> = {
@@ -407,12 +408,10 @@ export const SessionSidebar: React.FC = React.memo(() => {
   const activeEntry = activeSid ? servers[activeSid] : undefined;
   const isRemote = isRemoteServerProfile(activeEntry?.profile);
 
-  const pendingDecisionsCount = useMemo(() => {
-    const decisions = activeEntry?.state?.decisions ?? [];
-    return decisions.filter(
-      (d) => String(d.status || '').toLowerCase() !== 'answered',
-    ).length;
-  }, [activeEntry?.state?.decisions]);
+  const pendingDecisionsCount = useMemo(
+    () => getPendingDecisions(activeEntry?.state).length,
+    [activeEntry?.state],
+  );
 
   const allEnrichedSessions = useMemo<GroupedItem[]>(() => {
     return getAllVisibleSessions(servers, serverOrder, activeSid).map((item) => {
@@ -428,7 +427,7 @@ export const SessionSidebar: React.FC = React.memo(() => {
     let count = 0;
     const state = activeEntry?.state;
     const serverSessions = state?.sessions ?? [];
-    const decisions = state?.decisions ?? [];
+    const decisions = getPendingDecisions(state);
     for (const s of serverSessions) {
       if (
         isClosableDoneWorker(s, serverSessions, {
@@ -668,18 +667,7 @@ export const SessionSidebar: React.FC = React.memo(() => {
             </span>
           </span>
 
-          <span className="secretary-hero-badges">
-            {pendingDecisionsCount > 0 && (
-              <span
-                className="tag warn session-badge secretary-decisions-badge"
-                data-testid="secretary-decisions-badge"
-                title={t('sidebar.pendingDecisionsTitle', {
-                  count: pendingDecisionsCount,
-                })}
-              >
-                {t('sidebar.pendingDecisionsBadge', { count: pendingDecisionsCount })}
-              </span>
-            )}
+          <span className="secretary-hero-status">
             {item.session.pending_dialog ? (
               <span className="tag warn session-badge" title={t('sidebar.approvalTitle')}>
                 <ShieldAlert size={11} style={{ flexShrink: 0 }} />
@@ -711,6 +699,20 @@ export const SessionSidebar: React.FC = React.memo(() => {
             )}
           </span>
         </div>
+
+        {pendingDecisionsCount > 0 && (
+          <div className="secretary-hero-badges" data-testid="secretary-hero-badges">
+            <span
+              className="tag warn session-badge secretary-decisions-badge"
+              data-testid="secretary-decisions-badge"
+              title={t('sidebar.pendingDecisionsTitle', {
+                count: pendingDecisionsCount,
+              })}
+            >
+              {t('sidebar.pendingDecisionsBadge', { count: pendingDecisionsCount })}
+            </span>
+          </div>
+        )}
 
         <div className="secretary-hero-meta">
           <span className="secretary-engine-chip">{item.session.engine}</span>

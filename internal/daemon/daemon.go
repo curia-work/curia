@@ -1712,9 +1712,12 @@ func buildDecisions(q queue.QueueSnapshot) []map[string]any {
 				"section":  sec,
 				"worker":   it.Worker,
 				"text":     it.Text,
+				"question": it.Text,
+				"details":  []string{},
+				"options":  []any{},
 				"priority": it.Priority,
 				"asked_at": it.AskedAt,
-				"status":   "open",
+				"status":   "pending",
 			})
 		}
 	}
