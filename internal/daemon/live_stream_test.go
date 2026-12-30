@@ -915,3 +915,91 @@ func TestDaemonLiveStream_StreamsRunningToolPreviewAndClearsOnPersist(t *testing
 		t.Fatalf("expected redacted persisted command, got %q", cmd)
 	}
 }
+
+func TestDaemonLiveStream_TUIStateNoSpinnerLineRedactsSpinnerTextAndPayloads(t *testing.T) {
+	// Screen intentionally omits any spinner line (e.g. "⣾ Running command...") so
+	// tui.Projector falls back to st.SpinnerText = activeTool.
+	const secret = "secret987654"
+	curScreen := strings.Join([]string{
+		"> 请帮我分析构建日志",
+		"○ Thought for 2s",
+		"● Ran (TOKEN=" + secret + " go test ./internal/daemon/...)",
+		"  ⎿  Running...",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel",
+	}, "\n")
+
+	d, _ := setupAgySecretaryDaemonForLiveStream(t, func(_ context.Context, _ string) string {
+		return curScreen
+	})
+
+	ws := dialSubscribedTestWS(t, d)
+	defer ws.Close()
+
+	// 1. HTTP GET /api/sessions/secretary/turns: tui_state.spinner_text (fallback from activeTool)
+	//    and the entire HTTP JSON payload must contain zero plaintext credentials.
+	httpBody := fetchTurnsJSON(t, d, "secretary")
+	httpTUI, _ := httpBody["tui_state"].(map[string]any)
+	if httpTUI == nil {
+		t.Fatalf("expected tui_state in HTTP GET /turns response, got %+v", httpBody)
+	}
+	if gotStatus, _ := httpTUI["status"].(string); gotStatus != "tool_running" {
+		t.Fatalf("expected HTTP tui_state.status=tool_running, got %q", gotStatus)
+	}
+	httpSpinner, _ := httpTUI["spinner_text"].(string)
+	if !strings.Contains(httpSpinner, "TOKEN=[REDACTED]") || strings.Contains(httpSpinner, secret) {
+		t.Fatalf("expected redacted HTTP tui_state.spinner_text, got %q", httpSpinner)
+	}
+	httpActiveTool, _ := httpTUI["active_tool"].(string)
+	if !strings.Contains(httpActiveTool, "TOKEN=[REDACTED]") || strings.Contains(httpActiveTool, secret) {
+		t.Fatalf("expected redacted HTTP tui_state.active_tool, got %q", httpActiveTool)
+	}
+	httpJSON, err := json.Marshal(httpBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(httpJSON), secret) {
+		t.Fatalf("plaintext secret leaked in HTTP GET /turns JSON: %s", string(httpJSON))
+	}
+
+	// 2. WS live_stream.updated: tui_state.spinner_text and the entire WS JSON payload
+	//    must contain zero plaintext credentials.
+	deadline := time.Now().Add(3 * time.Second)
+	gotWSEvent := false
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] != "live_stream.updated" {
+			continue
+		}
+		p, _ := ev["payload"].(map[string]any)
+		if p == nil || p["session"] != "secretary" {
+			continue
+		}
+		wsTUI, _ := p["tui_state"].(map[string]any)
+		if wsTUI == nil {
+			continue
+		}
+		wsSpinner, _ := wsTUI["spinner_text"].(string)
+		if !strings.Contains(wsSpinner, "TOKEN=[REDACTED]") || strings.Contains(wsSpinner, secret) {
+			t.Fatalf("expected redacted WS tui_state.spinner_text, got %q", wsSpinner)
+		}
+		wsActiveTool, _ := wsTUI["active_tool"].(string)
+		if !strings.Contains(wsActiveTool, "TOKEN=[REDACTED]") || strings.Contains(wsActiveTool, secret) {
+			t.Fatalf("expected redacted WS tui_state.active_tool, got %q", wsActiveTool)
+		}
+		wsJSON, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(wsJSON), secret) {
+			t.Fatalf("plaintext secret leaked in WS live_stream.updated JSON: %s", string(wsJSON))
+		}
+		gotWSEvent = true
+		break
+	}
+	if !gotWSEvent {
+		t.Fatalf("timed out waiting for WS live_stream.updated with redacted tui_state.spinner_text")
+	}
+}

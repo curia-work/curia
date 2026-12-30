@@ -202,7 +202,7 @@ func (p *RealTUIProvider) ProjectScreen(engine, screen string) map[string]any {
 	return map[string]any{
 		"engine":          engine,
 		"status":          st.Status,
-		"spinner_text":    st.SpinnerText,
+		"spinner_text":    transcript.RedactSensitiveCommand(st.SpinnerText),
 		"active_tool":     transcript.RedactSensitiveCommand(st.ActiveTool),
 		"stream_tokens":   st.StreamTokens,
 		"has_user_draft":  st.HasUserDraft,
