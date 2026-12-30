@@ -78,11 +78,18 @@ func TestCLIStartNewAndRestartProxiesThroughDaemonUDSBypassingSandbox(t *testing
 		t.Fatal(err)
 	}
 
+	var tmuxEnv []string
+	for _, kv := range tmuxcc.IsolatedEnv(tmuxTmp) {
+		if !strings.HasPrefix(kv, "PATH=") {
+			tmuxEnv = append(tmuxEnv, kv)
+		}
+	}
+	tmuxEnv = append(tmuxEnv, "PATH="+realBin+":"+os.Getenv("PATH"))
 	runRealTmux := func(args ...string) string {
 		t.Helper()
 		full := append([]string{"-L", sock}, args...)
 		cmd := exec.Command("tmux", full...)
-		cmd.Env = tmuxcc.IsolatedEnv(tmuxTmp)
+		cmd.Env = tmuxEnv
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("tmux %v failed: %v (%s)", args, err, string(out))
@@ -90,8 +97,11 @@ func TestCLIStartNewAndRestartProxiesThroughDaemonUDSBypassingSandbox(t *testing
 		return strings.TrimSpace(string(out))
 	}
 
-	// Seed real tmux session with an initial secretary pane running `sleep 60`.
+	// Seed real tmux session with an initial secretary pane running `sleep 60` plus a keepalive window
+	// and remain-on-exit so the isolated test tmux server never exits on minimal CI runners.
 	secPane := runRealTmux("new-session", "-d", "-s", sess, "-n", "secretary", "-P", "-F", "#{pane_id}", "sleep", "60")
+	runRealTmux("set-option", "-g", "remain-on-exit", "on")
+	runRealTmux("new-window", "-d", "-t", "="+sess+":", "-n", "keepalive", "sleep", "60")
 	runRealTmux("set-option", "-p", "-t", secPane, "@curia-role", "secretary")
 
 	// Start unsandboxed daemon (real PATH + TMUX_TMPDIR) with CuriaBin pointing to built curiaBin.
