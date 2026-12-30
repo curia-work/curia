@@ -83,7 +83,10 @@ export function resolveDisplaySessionMetrics(
     ? metaFlat.tokens_total
     : null;
   const preferLive =
-    liveTotal !== null && (metaTotal === null || liveTotal > metaTotal);
+    (liveTotal !== null && (metaTotal === null || liveTotal >= metaTotal)) ||
+    (liveTotal === null &&
+      isFiniteMetric(liveMetrics.context_pct) &&
+      !isFiniteMetric(metaFlat.context_pct));
 
   const pick = (
     metaVal: number | null | undefined,

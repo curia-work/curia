@@ -876,11 +876,30 @@ const payload: ReviewSubmitPayload = {
         status: 'needs_attention',
         ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia:as-tmux-core"',
       },
+      goal: {
+        title: '构建 tmux -CC 控制通道与按需节能限流',
+        summary: '完成按需 %output:off 节能切换、补齐断线重连回归测试并提交 PR 供复审。',
+        source: 'initial.md',
+      },
       steps: [
         { index: 1, title: '封装 tmux -CC 控制通道状态机', status: 'done' },
         { index: 2, title: '实现按需 %output:off 节能切换', status: 'done' },
         { index: 3, title: '等待审批运行 pytest 断线重连回归', status: 'in_progress' },
         { index: 4, title: '提交 PR 并交由复审 Worker 检查', status: 'pending' },
+      ],
+      timeline: [
+        {
+          timestamp: '2026-12-23T14:04:00Z',
+          type: 'WAITING',
+          direction: 'worker→secretary',
+          summary: '等待批准运行 pytest 断线重连回归测试',
+        },
+        {
+          timestamp: '2026-12-23T13:52:00Z',
+          type: 'PROGRESS',
+          direction: 'worker→secretary',
+          summary: '已完成 tmux -CC 控制通道封装及 %output:off 限流切换',
+        },
       ],
       subtasks: [
         {

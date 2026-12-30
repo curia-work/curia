@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,10 +21,20 @@ import (
 
 var genericDialogRE = regexp.MustCompile(`(?i)trust this (?:folder|workspace|directory|project)|Do you trust|Enter to confirm|Enter to select|Do you want to`)
 
+const (
+	// MaxBriefFileBytes bounds a single --brief-file input (512 KiB).
+	MaxBriefFileBytes = 512 * 1024
+	// MaxTotalBriefBytes bounds the combined size across repeated --brief-file inputs (1 MiB).
+	MaxTotalBriefBytes = 1024 * 1024
+	// maxRegistryTaskRunes bounds the inline task summary stored in workers.json.
+	maxRegistryTaskRunes = 4000
+)
+
 // SpawnOptions configures Manager.Spawn.
 type SpawnOptions struct {
 	Name       string
 	Task       string
+	BriefFiles []string
 	Dir        string
 	Host       string
 	Model      string
@@ -56,6 +67,124 @@ type SpawnResult struct {
 	Message       string `json:"message"`
 }
 
+// ComposeSpawnTask validates and reads one or more --brief-file paths (each <= MaxBriefFileBytes)
+// and composes them with an optional inline task note into (fullTask, summaryTask).
+func ComposeSpawnTask(cfg *config.Config, inlineTask string, briefFiles []string) (string, string, error) {
+	note := strings.TrimSpace(inlineTask)
+	if len(briefFiles) == 0 {
+		return note, truncateTaskSummary(note, maxRegistryTaskRunes), nil
+	}
+
+	type briefDoc struct {
+		base    string
+		content string
+	}
+	docs := make([]briefDoc, 0, len(briefFiles))
+	var totalBytes int64
+	for _, rawPath := range briefFiles {
+		trimmed := strings.TrimSpace(rawPath)
+		if trimmed == "" {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file: path must not be empty")
+		}
+		expanded := expandHomePath(trimmed)
+		fi, err := os.Stat(expanded)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return "", "", wrapErr(ErrNotFound, "--brief-file %s: file not found", trimmed)
+			}
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: %v", trimmed, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: not a regular file", trimmed)
+		}
+		if fi.Size() > MaxBriefFileBytes {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: file too large (%d bytes, max %d bytes)", trimmed, fi.Size(), MaxBriefFileBytes)
+		}
+		f, err := os.Open(expanded)
+		if err != nil {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: %v", trimmed, err)
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(f, MaxBriefFileBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: %v", trimmed, readErr)
+		}
+		if len(raw) > MaxBriefFileBytes {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: file too large (exceeds %d bytes)", trimmed, MaxBriefFileBytes)
+		}
+		totalBytes += int64(len(raw))
+		if totalBytes > MaxTotalBriefBytes {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file: combined size exceeds %d bytes", MaxTotalBriefBytes)
+		}
+		content := strings.TrimSpace(string(raw))
+		if content == "" {
+			return "", "", wrapErr(ErrInvalidInput, "--brief-file %s: file is empty", trimmed)
+		}
+		docs = append(docs, briefDoc{
+			base:    filepath.Base(expanded),
+			content: content,
+		})
+	}
+
+	if len(docs) == 1 && note == "" {
+		full := docs[0].content
+		return full, truncateTaskSummary(full, maxRegistryTaskRunes), nil
+	}
+
+	tr := func(zh, en string) string {
+		if cfg != nil {
+			return cfg.Tr(zh, en)
+		}
+		return en
+	}
+
+	var parts []string
+	if note != "" {
+		parts = append(parts, note)
+	}
+	for i, d := range docs {
+		var heading string
+		if len(docs) == 1 {
+			heading = tr(
+				fmt.Sprintf("## 附带任务书：%s", d.base),
+				fmt.Sprintf("## Attached Brief: %s", d.base),
+			)
+		} else {
+			heading = tr(
+				fmt.Sprintf("## 附带任务书 %d：%s", i+1, d.base),
+				fmt.Sprintf("## Attached Brief %d: %s", i+1, d.base),
+			)
+		}
+		parts = append(parts, heading+"\n\n"+d.content)
+	}
+	full := strings.Join(parts, "\n\n---\n\n")
+
+	summary := full
+	if len([]rune(summary)) > maxRegistryTaskRunes {
+		if note != "" {
+			names := make([]string, 0, len(docs))
+			for _, d := range docs {
+				names = append(names, d.base)
+			}
+			summary = truncateTaskSummary(fmt.Sprintf("%s [brief-file: %s]", note, strings.Join(names, ", ")), maxRegistryTaskRunes)
+		} else {
+			summary = truncateTaskSummary(full, maxRegistryTaskRunes)
+		}
+	}
+	return full, summary, nil
+}
+
+func truncateTaskSummary(s string, maxRunes int) string {
+	rs := []rune(s)
+	if len(rs) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return strings.TrimRight(string(rs[:maxRunes-1]), " \t\n\r") + "…"
+}
+
 // Spawn creates and launches a worker (local tmux or remote SSH) using pure Go.
 func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, error) {
 	cfg := m.cfg()
@@ -72,13 +201,16 @@ func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, e
 	if err := m.checkBudgetFrozen("spawn " + name); err != nil {
 		return nil, err
 	}
-	task := strings.TrimSpace(opts.Task)
+	task, summaryTask, err := ComposeSpawnTask(cfg, opts.Task, opts.BriefFiles)
+	if err != nil {
+		return nil, err
+	}
 	if task == "" {
-		return nil, wrapErr(ErrInvalidInput, "empty task: pass the user's words on stdin")
+		return nil, wrapErr(ErrInvalidInput, "empty task: pass the user's words on stdin or via --brief-file")
 	}
 
 	var result *SpawnResult
-	err := m.withSpawnLock(name, func() error {
+	err = m.withSpawnLock(name, func() error {
 		reg, err := m.Registry.Read()
 		if err != nil {
 			return err
@@ -97,7 +229,7 @@ func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, e
 			}
 		}
 		var spawnErr error
-		result, spawnErr = m.spawnLocked(ctx, cfg, name, task, opts)
+		result, spawnErr = m.spawnLocked(ctx, cfg, name, task, summaryTask, opts)
 		return spawnErr
 	})
 	return result, err
@@ -146,7 +278,7 @@ func (m *Manager) resolveSpawnAgentAndModel(cfg *config.Config, opts SpawnOption
 	return ag, model, nil
 }
 
-func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, task string, opts SpawnOptions) (*SpawnResult, error) {
+func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, task, summaryTask string, opts SpawnOptions) (*SpawnResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -276,7 +408,7 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 		"window":         nil,
 		"dir":            project,
 		"model":          model,
-		"task":           task,
+		"task":           summaryTask,
 		"agent":          ag.Spec().ID,
 		"delegated_by":   nil,
 		"memory":         nil,
@@ -472,7 +604,7 @@ func (m *Manager) spawnLocked(ctx context.Context, cfg *config.Config, name, tas
 	if opts.BudgetUSD > 0 {
 		m.setWorkerBudgetMarker(name, opts.BudgetUSD)
 	}
-	_ = m.AppendLog(name, "task", task)
+	_ = m.AppendLog(name, "task", summaryTask)
 
 	// Wait for startup dialogs unless --no-wait.
 	var (
@@ -557,7 +689,7 @@ func (m *Manager) prepareWorker(name string, cfg *config.Config, initial, cwd st
 	if err := os.MkdirAll(wDir, 0o755); err != nil {
 		return "", err
 	}
-	for _, mark := range []string{"reported", "finish", AfterReport, "waiting-permission", "busy", "stop-nag-count"} {
+	for _, mark := range []string{"reported", "finish", AfterReport, "waiting-permission", "busy", "stop-nag-count", "steps.json"} {
 		m.removeWorkerFile(name, mark)
 	}
 

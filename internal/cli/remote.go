@@ -15,6 +15,7 @@ import (
 
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/remote"
+	"github.com/curia-work/curia/internal/transcript"
 	"github.com/curia-work/curia/internal/uds"
 )
 
@@ -665,6 +666,24 @@ func tryRemoteHook(event, name string, rawStdin []byte) (int, bool) {
 	if len(strings.TrimSpace(string(rawStdin))) > 0 {
 		var stdinJSON map[string]any
 		if json.Unmarshal(rawStdin, &stdinJSON) == nil {
+			if (event == "agent-prompt" || event == "agent-stop") &&
+				(strings.EqualFold(strings.TrimSpace(name), "agy") || stdinJSON["conversationId"] != nil) {
+				sid := ""
+				for _, k := range []string{"conversationId", "session_id", "conversation_id"} {
+					if s, ok := stdinJSON[k].(string); ok && strings.TrimSpace(s) != "" {
+						sid = strings.TrimSpace(s)
+						break
+					}
+				}
+				if sid != "" {
+					if steps, _ := transcript.ExtractAgyLiveStepsBySessionID("", sid); len(steps) > 0 {
+						if len(steps) > 50 {
+							steps = steps[:50]
+						}
+						stdinJSON["curia_live_steps"] = steps
+					}
+				}
+			}
 			params["stdin_json"] = stdinJSON
 		}
 	}

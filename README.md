@@ -123,7 +123,7 @@ curia doctor                      # check state dir, tools, core engines, plugin
 curia daemon start|stop|status    # manage the unified Go HTTP/WS/UDS daemon + embedded Workbench UI
 curia ui                          # open the Workbench Web/PWA UI in browser
 curia status [--all|--shelved]    # inspect active and shelved workers
-curia spawn NAME [options]        # spawn a local or --host remote worker
+curia spawn NAME [options]        # spawn a local or --host remote worker (supports --brief-file PATH)
 curia host list|add|check|sync    # manage zero-Python SSH remote worker hosts
 curia budget --until 20:00 --usd 100  # set a spending window across workers
 curia cost --today                # inspect today's spend by worker and model

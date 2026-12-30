@@ -41,6 +41,7 @@ func runSpawn(args []string) int {
 		map[string]bool{
 			"dir": true, "host": true, "model": true, "agent": true,
 			"for": true, "budget": true, "effort": true, "task": true,
+			"brief-file": true,
 		},
 		nil,
 	)
@@ -49,7 +50,7 @@ func runSpawn(args []string) int {
 		return 2
 	}
 	if pa.bools["help"] || len(pa.pos) == 0 {
-		fmt.Println("usage: curia spawn NAME [--dir DIR] [--host HOST] [--model MODEL] [--agent AGENT] [--discuss] [--for WORKER] [--budget USD] [--effort LEVEL] [--no-wait]")
+		fmt.Println("usage: curia spawn NAME [--dir DIR] [--host HOST] [--model MODEL] [--agent AGENT] [--discuss] [--for WORKER] [--budget USD] [--effort LEVEL] [--brief-file PATH]... [--no-wait] [TASK]")
 		if pa.bools["help"] {
 			return 0
 		}
@@ -67,6 +68,9 @@ func runSpawn(args []string) int {
 	}
 
 	task := strings.TrimSpace(pa.values["task"])
+	if task == "" && len(pa.pos) > 1 {
+		task = strings.TrimSpace(strings.Join(pa.pos[1:], " "))
+	}
 	if task == "" {
 		task = readStdinIfPiped()
 	}
@@ -75,17 +79,18 @@ func runSpawn(args []string) int {
 	defer mgr.Shutdown()
 
 	res, err := mgr.Spawn(context.Background(), worker.SpawnOptions{
-		Name:      pa.pos[0],
-		Task:      task,
-		Dir:       pa.values["dir"],
-		Host:      pa.values["host"],
-		Model:     pa.values["model"],
-		Agent:     pa.values["agent"],
-		Discuss:   pa.bools["discuss"],
-		ForWorker: pa.values["for"],
-		BudgetUSD: budgetUSD,
-		Effort:    pa.values["effort"],
-		NoWait:    pa.bools["no-wait"],
+		Name:       pa.pos[0],
+		Task:       task,
+		BriefFiles: pa.multi["brief-file"],
+		Dir:        pa.values["dir"],
+		Host:       pa.values["host"],
+		Model:      pa.values["model"],
+		Agent:      pa.values["agent"],
+		Discuss:    pa.bools["discuss"],
+		ForWorker:  pa.values["for"],
+		BudgetUSD:  budgetUSD,
+		Effort:     pa.values["effort"],
+		NoWait:     pa.bools["no-wait"],
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())

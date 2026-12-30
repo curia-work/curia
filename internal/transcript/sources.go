@@ -782,28 +782,23 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 			}
 			tname := strVal(tc["name"])
 			targs, _ := tc["args"].(map[string]any)
+			if targs == nil {
+				if unwrapped, ok := unwrapAgyArg(tc["args"]).(map[string]any); ok {
+					targs = unwrapped
+				}
+			}
 			unwrappedArgs := make(map[string]any, len(targs))
 			for k, v := range targs {
 				unwrappedArgs[k] = unwrapAgyArg(v)
 			}
 
-			if tname == "update_steps" {
-				if rawSteps, ok := unwrappedArgs["steps"].([]any); ok {
-					var parsedSteps []LiveStep
-					for _, item := range rawSteps {
-						if sm, ok := item.(map[string]any); ok {
-							title := strings.TrimSpace(strVal(sm["title"]))
-							if title != "" {
-								parsedSteps = append(parsedSteps, LiveStep{
-									Status: normalizeStepStatus(sm["status"]),
-									Title:  title,
-								})
-							}
-						}
-					}
-					if len(parsedSteps) > 0 {
-						state.liveSteps = parsedSteps
-					}
+			if tname == "update_steps" || strings.HasSuffix(tname, ":update_steps") {
+				rawStepsVal := unwrappedArgs["steps"]
+				if s, ok := rawStepsVal.(string); ok {
+					rawStepsVal = unwrapAgyArg(s)
+				}
+				if parsedSteps := NormalizeLiveStepsFromAny(rawStepsVal); len(parsedSteps) > 0 {
+					state.liveSteps = parsedSteps
 				}
 			}
 

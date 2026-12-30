@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curia-work/curia/internal/transcript"
 	"github.com/curia-work/curia/internal/uds"
 	"golang.org/x/sys/unix"
 )
@@ -29,6 +30,7 @@ var (
 	agentUmaskMu       sync.Mutex
 	validTmuxTargetRE  = regexp.MustCompile(`^[@%]\d+$`)
 	validTmuxSessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	validInspectorSID  = regexp.MustCompile(`^[A-Za-z0-9._:@-]+$`)
 	allowedTmuxSendKey = map[string]bool{
 		"Enter": true, "Escape": true, "Up": true, "Down": true, "Left": true, "Right": true,
 		"Space": true, "Tab": true, "BTab": true, "C-c": true,
@@ -697,6 +699,72 @@ func (a *RemoteAgent) handleHostCmd(frame MuxFrame) {
 			resp.Error = errText
 		} else {
 			resp.Payload = map[string]any{"sent": keys}
+		}
+	case "worker.read_inspector_data":
+		worker, _ := frame.Params["worker"].(string)
+		worker = strings.TrimSpace(worker)
+		if err := ValidateWorkerName(worker); err != nil {
+			resp.OK = false
+			resp.Error = err.Error()
+			break
+		}
+		agentName, _ := frame.Params["agent"].(string)
+		agentName = strings.ToLower(strings.TrimSpace(agentName))
+		if agentName == "" {
+			agentName = "agy"
+		}
+		sid, _ := frame.Params["session_id"].(string)
+		sid = strings.TrimSpace(sid)
+		if sid != "" && (strings.Contains(sid, "..") || strings.ContainsAny(sid, `/\`) || !validInspectorSID.MatchString(sid)) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid session_id %q", sid)
+			break
+		}
+		needInitial, _ := frame.Params["need_initial"].(bool)
+
+		steps := []transcript.LiveStep{}
+		subtasks := []transcript.LiveSubtask{}
+		if sid != "" {
+			switch agentName {
+			case "agy":
+				if s, sub := transcript.ExtractAgyLiveStepsBySessionID("", sid); len(s) > 0 || len(sub) > 0 {
+					if s != nil {
+						steps = s
+					}
+					if sub != nil {
+						subtasks = sub
+					}
+				}
+			case "claude", "codex":
+				st := transcript.NewStreamer(transcript.StreamerOptions{})
+				if tr, err := st.ReadTurns(agentName, sid, transcript.ReadTurnsOptions{}); err == nil {
+					if tr.LiveSteps != nil {
+						steps = tr.LiveSteps
+					}
+					if tr.LiveSubtasks != nil {
+						subtasks = tr.LiveSubtasks
+					}
+				}
+			}
+		}
+
+		initialMD := ""
+		if needInitial {
+			initPath := filepath.Join(a.RemoteDir, "workers", worker, "initial.md")
+			if lfi, err := os.Lstat(initPath); err == nil && lfi.Mode()&os.ModeSymlink == 0 && lfi.Mode().IsRegular() {
+				if f, ferr := os.Open(initPath); ferr == nil {
+					if raw, rerr := io.ReadAll(io.LimitReader(f, 64*1024)); rerr == nil {
+						initialMD = string(raw)
+					}
+					_ = f.Close()
+				}
+			}
+		}
+
+		resp.Payload = map[string]any{
+			"steps":      steps,
+			"subtasks":   subtasks,
+			"initial_md": initialMD,
 		}
 	default:
 		resp.OK = false

@@ -398,6 +398,7 @@ export interface SessionTurnsResponse {
   live_stream_updated_at?: string;
   live_model?: string;
   live_metrics?: SessionMetrics | null;
+  metrics?: SessionMetrics | null;
 }
 
 export interface WorkerStep {
@@ -454,6 +455,19 @@ export interface LeftoverItem {
   severity?: 'info' | 'warn' | 'error';
 }
 
+export interface InspectorGoal {
+  title: string;
+  summary?: string;
+  source?: string;
+}
+
+export interface InspectorTimelineEntry {
+  timestamp: string;
+  type: string;
+  direction?: string;
+  summary: string;
+}
+
 export interface SessionInspector {
   session: string;
   worker_meta: {
@@ -468,8 +482,13 @@ export interface SessionInspector {
     discuss?: boolean;
     status?: SessionStatus;
     ssh_attach_cmd?: string;
+    task?: string;
+    last_summary?: string;
+    last_report_at?: string;
   };
+  goal?: InspectorGoal | null;
   steps: WorkerStep[];
+  timeline?: InspectorTimelineEntry[];
   subtasks?: WorkerSubtask[];
   children: WorkerChildSummary[];
   git_diff: GitDiffResult;

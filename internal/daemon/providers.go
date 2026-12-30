@@ -536,6 +536,66 @@ func (p *RealTranscriptProvider) GetTurns(home, session, engine string, meta reg
 	}
 }
 
+func readCachedWorkerSteps(home, session string) []transcript.LiveStep {
+	if home == "" || session == "" || strings.Contains(session, "..") || strings.ContainsAny(session, `/\`) {
+		return nil
+	}
+	p := filepath.Join(home, "workers", session, "steps.json")
+	lfi, err := os.Lstat(p)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() || lfi.Size() > 64*1024 {
+		return nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return transcript.ParseLiveStepsJSON(raw)
+}
+
+func resolveLocalInspectorGoal(home, session string, meta registry.Worker) *transcript.InspectorGoal {
+	if home != "" && session != "" && !strings.Contains(session, "..") && !strings.ContainsAny(session, `/\`) {
+		if g := transcript.ReadInspectorGoalFile(filepath.Join(home, "workers", session, "initial.md"), "initial.md"); g != nil {
+			return g
+		}
+		if g := transcript.ReadInspectorGoalFile(filepath.Join(home, "workers", session, "task.md"), "task.md"); g != nil {
+			return g
+		}
+	}
+	if meta != nil {
+		if task := strings.TrimSpace(meta.String("task")); task != "" {
+			return transcript.ParseInspectorGoal(task, "meta")
+		}
+	}
+	return nil
+}
+
+func resolveInspectorTimeline(home, session string, meta registry.Worker) []transcript.TimelineEntry {
+	var timeline []transcript.TimelineEntry
+	if home != "" && session != "" && !strings.Contains(session, "..") && !strings.ContainsAny(session, `/\`) {
+		timeline = transcript.ParseReportTimeline(
+			filepath.Join(home, "reports", session+".log"),
+			transcript.DefaultInspectorTimelineLimit,
+		)
+	}
+	if len(timeline) == 0 && meta != nil {
+		if ls := strings.TrimSpace(meta.String("last_summary")); ls != "" {
+			stType := strings.ToUpper(strings.TrimSpace(meta.String("status")))
+			if stType == "" {
+				stType = "PROGRESS"
+			}
+			timeline = []transcript.TimelineEntry{{
+				Timestamp: strings.TrimSpace(meta.String("last_report_at")),
+				Type:      stType,
+				Summary:   ls,
+			}}
+		}
+	}
+	if timeline == nil {
+		timeline = []transcript.TimelineEntry{}
+	}
+	return timeline
+}
+
 func (p *RealTranscriptProvider) GetInspector(home, session string, meta registry.Worker) map[string]any {
 	eng := "claude"
 	if meta != nil {
@@ -545,6 +605,11 @@ func (p *RealTranscriptProvider) GetInspector(home, session string, meta registr
 	}
 	res := p.readSessionTurns(home, session, eng, meta, transcript.ReadTurnsOptions{})
 	steps := res.LiveSteps
+	if len(steps) == 0 {
+		if cached := readCachedWorkerSteps(home, session); len(cached) > 0 {
+			steps = cached
+		}
+	}
 	if steps == nil {
 		steps = []transcript.LiveStep{}
 	}
@@ -552,6 +617,8 @@ func (p *RealTranscriptProvider) GetInspector(home, session string, meta registr
 	if subtasks == nil {
 		subtasks = []transcript.LiveSubtask{}
 	}
+	goal := resolveLocalInspectorGoal(home, session, meta)
+	timeline := resolveInspectorTimeline(home, session, meta)
 
 	children := []map[string]any{}
 	regStore := p.regStore
@@ -628,7 +695,9 @@ func (p *RealTranscriptProvider) GetInspector(home, session string, meta registr
 	return map[string]any{
 		"session":     session,
 		"worker_meta": workerMeta,
+		"goal":        goal,
 		"steps":       steps,
+		"timeline":    timeline,
 		"subtasks":    subtasks,
 		"children":    children,
 		"git_diff":    gitDiff,

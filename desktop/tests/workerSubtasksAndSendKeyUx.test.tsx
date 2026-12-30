@@ -225,8 +225,9 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-cc-parser');
     });
 
-    // 4. Switch to an empty shelved worker (docs-cleanup) where RightInspector starts hidden,
-    //    then receive live WS `inspector.updated` with Claude subagent + steps -> RightInspector opens immediately!
+    // 4. Switch to a shelved worker (docs-cleanup) with empty steps/subtasks/children/leftovers:
+    //    RightInspector stays visible (showing empty states for Goal/Steps/Timeline because worker_meta exists),
+    //    and receiving live WS `inspector.updated` populates steps + subtasks immediately!
     fireEvent.click(within(sidebar).getByRole('button', { name: /已搁置/ }));
     fireEvent.click(within(sidebar).getByRole('button', { name: /docs-cleanup/ }));
     await waitFor(() => {
@@ -250,7 +251,9 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       }));
     });
     await waitFor(() => {
-      expect(screen.queryByLabelText('Worker 检查器')).not.toBeInTheDocument();
+      const initialInspector = screen.getByLabelText('Worker 检查器');
+      expect(initialInspector).toHaveTextContent('执行步骤 (0/0)');
+      expect(initialInspector).toHaveTextContent('暂未上报执行步骤。');
     });
 
     // Simulate live WS `inspector.updated` pushed from daemon poller

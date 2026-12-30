@@ -429,6 +429,7 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 		limit := queryInt(r, "limit", 0)
 		resp := d.Providers.Transcript.GetTurns(d.Home, sname, eng, meta, after, limit)
 		d.enrichTurnsWithLiveStream(sname, eng, meta, resp)
+		d.enrichTurnsWithMetrics(sname, eng, meta, resp)
 		writeJSON(w, r, http.StatusOK, resp)
 		return
 	}
@@ -439,7 +440,9 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 			return
 		}
 		meta, _ := d.sessionMetaAndEngine(sname)
-		writeJSON(w, r, http.StatusOK, d.Providers.Transcript.GetInspector(d.Home, sname, meta))
+		insp := d.Providers.Transcript.GetInspector(d.Home, sname, meta)
+		d.enrichInspectorForRemote(r.Context(), sname, meta, insp)
+		writeJSON(w, r, http.StatusOK, insp)
 		return
 	}
 	if m := reSessionCommands.FindStringSubmatch(path); len(m) == 2 {
@@ -461,6 +464,7 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 		}
 		meta, _ := d.sessionMetaAndEngine(name)
 		insp := d.Providers.Transcript.GetInspector(d.Home, name, meta)
+		d.enrichInspectorForRemote(r.Context(), name, meta, insp)
 		steps := insp["steps"]
 		if steps == nil {
 			steps = []any{}
@@ -709,6 +713,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			d.writeDomainError(w, r, err)
 			return
 		}
+		d.clearRemoteInspectorCache(res.Name)
 		d.broadcastStateAsync(true, "session.spawn", false)
 		writeJSON(w, r, http.StatusCreated, map[string]any{
 			"ok":         true,
@@ -925,6 +930,10 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 				return
 			}
 			d.stopLiveStream(sname, true, "control.close")
+			d.clearRemoteInspectorCache(sname)
+			if res != nil && res.Name != "" && res.Name != sname {
+				d.clearRemoteInspectorCache(res.Name)
+			}
 			d.broadcastStateAsync(true, "worker.closed", false)
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": res.Name, "action": action, "archived": res.Archived, "via": "worker", "stdout": res.Message + "\n"})
 			return

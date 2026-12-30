@@ -368,7 +368,7 @@ describe('BottomStatusBar Single-Secretary Minimalist UX', () => {
     await screen.findByRole('heading', { name: '并行战线总览' });
 
     // RightInspector must NOT render the duplicate cost/quota card
-    const inspector = screen.getByLabelText('秘书与下钻工作台');
+    const inspector = screen.getByLabelText('工作区概览');
     expect(within(inspector).queryByText(/今日花费 & agy 额度/)).not.toBeInTheDocument();
     expect(screen.queryByTestId('inspector-quota-5h')).not.toBeInTheDocument();
     expect(screen.queryByTestId('inspector-quota-7d')).not.toBeInTheDocument();
