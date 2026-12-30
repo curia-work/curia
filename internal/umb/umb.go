@@ -182,6 +182,39 @@ func CheckACL(sender, target, delegatorOfSender, delegatorOfTarget string, allow
 	return true, "default"
 }
 
+// IsDesktopUserEvent reports whether ev is a user-originated interactive message
+// addressed to the secretary (e.g. from Curia Workbench desktop/Web chat, session send,
+// review submit, or decision reply), as opposed to worker reports, watchdog alerts,
+// or scheduled reminders.
+func IsDesktopUserEvent(ev Event) bool {
+	return IsDesktopUserMessage(ev.To, ev.From, ev.Kind)
+}
+
+// IsDesktopUserMessage classifies (target, source, kind) for secretary user-turn detection.
+func IsDesktopUserMessage(target, source, kind string) bool {
+	t := strings.TrimSpace(target)
+	if t != "" && t != "secretary" {
+		return false
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if src == "" || src == "system" || strings.HasPrefix(src, "system:") ||
+		strings.HasPrefix(src, "worker:") || src == "hook" ||
+		src == "plugin" || src == "lifecycle" || src == "heartbeat" ||
+		src == "secretary" || strings.HasPrefix(src, "migrated:") {
+		return false
+	}
+	if src != "user" && !strings.HasPrefix(src, "user:") {
+		return false
+	}
+	switch k {
+	case "", "user_message", "review_bundle", "review", "notice", "message":
+		return true
+	default:
+		return false
+	}
+}
+
 // FormatEvent formats a single event for `curia watch`, matching bin/curia format_event.
 func FormatEvent(ev Event, more int, zh bool) string {
 	if ev.Kind == MessageKind {

@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	eventsDirName  = "events"
-	eventStateFile = "events-state.json"
-	eventLockFile  = "events.lock"
-	eventWatchLock = "events-watch.lock"
-	eventHoldFile  = "events-hold.json"
-	eventTurnFile  = "events-turn.json"
+	eventsDirName    = "events"
+	eventStateFile   = "events-state.json"
+	eventLockFile    = "events.lock"
+	eventWatchLock   = "events-watch.lock"
+	eventHoldFile    = "events-hold.json"
+	eventTurnFile    = "events-turn.json"
+	eventTurnUMBFile = "events-turn-umb.json"
+	eventTurnUMBLock = "events-turn-umb.lock"
 )
 
 // EventRecord represents a legacy events/<id>.json file on disk.
@@ -46,6 +48,18 @@ func (ev EventRecord) Kind() string {
 
 func (ev EventRecord) Text() string {
 	return asStr(ev["text"])
+}
+
+func (ev EventRecord) From() string {
+	return firstNonEmpty(asStr(ev["from"]), asStr(ev["source"]))
+}
+
+func (ev EventRecord) To() string {
+	return firstNonEmpty(asStr(ev["to"]), asStr(ev["target"]))
+}
+
+func isDesktopUserRecord(ev EventRecord) bool {
+	return umb.IsDesktopUserMessage(ev.To(), ev.From(), ev.Kind())
 }
 
 func acquireFileLock(path string) (*os.File, error) {
@@ -272,6 +286,109 @@ func (e *Engine) TurnClaimedIDs(conv, who string) []int {
 	return out
 }
 
+type umbTurnState struct {
+	Claimed  map[string][]int64 `json:"claimed,omitempty"`
+	Released map[string]string  `json:"released,omitempty"`
+}
+
+func (e *Engine) readUMBTurnState(who string) umbTurnState {
+	st := umbTurnState{
+		Claimed:  map[string][]int64{},
+		Released: map[string]string{},
+	}
+	b, err := os.ReadFile(filepath.Join(e.EventHome(who), eventTurnUMBFile))
+	if err != nil {
+		return st
+	}
+	var raw umbTurnState
+	if json.Unmarshal(b, &raw) != nil {
+		return st
+	}
+	if raw.Claimed != nil {
+		st.Claimed = raw.Claimed
+	}
+	if raw.Released != nil {
+		st.Released = raw.Released
+	}
+	return st
+}
+
+func (e *Engine) saveUMBTurnState(st umbTurnState, who string) {
+	p := filepath.Join(e.EventHome(who), eventTurnUMBFile)
+	if len(st.Claimed) == 0 && len(st.Released) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	if b, err := json.Marshal(st); err == nil {
+		_ = atomicWriteFile(p, b, 0o644)
+	}
+}
+
+// TurnClaimedUMBIDs returns sorted unique UMB-only event IDs currently claimed by conv.
+func (e *Engine) TurnClaimedUMBIDs(conv, who string) []int64 {
+	raw := e.readUMBTurnState(who).Claimed[conv]
+	return dedupSortInt64s(raw)
+}
+
+func umbConvMatches(evConv, conv string) bool {
+	return evConv == conv || evConv == "" || conv == ""
+}
+
+func (e *Engine) umbEventFresh(ev umb.Event, released map[string]string) bool {
+	tsStr := ""
+	if released != nil {
+		tsStr = released[strconv.FormatInt(ev.ID, 10)]
+	}
+	if tsStr == "" && ev.DeliveredAt != nil {
+		tsStr = *ev.DeliveredAt
+	}
+	ts, ok := parseEventTS(tsStr)
+	if !ok {
+		return false
+	}
+	diff := e.now().Sub(ts).Seconds()
+	return diff >= -5 && diff <= UMBWatchClaimWindowSec
+}
+
+func umbEventToRecord(ev umb.Event) EventRecord {
+	rec := EventRecord{
+		"id":            int(ev.ID),
+		"at":            ev.At,
+		"kind":          ev.Kind,
+		"status":        ev.Status,
+		"fp":            ev.FP,
+		"text":          ev.Text,
+		"from":          ev.From,
+		"to":            ev.To,
+		"subtype":       ev.Subtype,
+		"priority":      ev.Priority,
+		"wake_policy":   ev.WakePolicy,
+		"delivered_via": "turn",
+		"flushed":       true,
+		"turn_claimed":  true,
+	}
+	if ev.RetryCount > 0 {
+		rec["redelivered"] = ev.RetryCount
+	}
+	return rec
+}
+
+func dedupSortInt64s(in []int64) []int64 {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[int64]bool, len(in))
+	out := make([]int64, 0, len(in))
+	for _, n := range in {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 // ConvOf extracts the agy conversation ID from hook payload / env, with secretary fallback.
 func (e *Engine) ConvOf(data map[string]any, secretary bool) string {
 	cid := firstNonEmpty(
@@ -296,6 +413,10 @@ func (e *Engine) ConvOf(data map[string]any, secretary bool) string {
 			}
 			turnMap := e.readTurnEvents("")
 			if _, ok := turnMap[recorded]; ok {
+				hasRecorded = true
+			}
+			umbTurn := e.readUMBTurnState("")
+			if _, ok := umbTurn.Claimed[recorded]; ok {
 				hasRecorded = true
 			}
 			if hasRecorded && !hasUnscoped {
@@ -371,6 +492,11 @@ type umbStatusSync struct {
 
 // PrepareTurnEvents implements the PreInvocation event bookkeeping & watch claim state machine.
 func (e *Engine) PrepareTurnEvents(who, conv string, firstInTurn, takeNew bool, limit int) (leaked []EventRecord, armed bool) {
+	leaked, armed, _ = e.prepareTurnEvents(who, conv, firstInTurn, takeNew, limit)
+	return leaked, armed
+}
+
+func (e *Engine) prepareTurnEvents(who, conv string, firstInTurn, takeNew bool, limit int) (leaked []EventRecord, armed bool, hasDesktopUser bool) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -404,6 +530,9 @@ func (e *Engine) PrepareTurnEvents(who, conv string, firstInTurn, takeNew bool, 
 			ev["turn_claimed"] = true
 			e.writeEvent(ev, who)
 			claimedIDs = append(claimedIDs, ev.ID())
+			if who == "" && isDesktopUserRecord(ev) {
+				hasDesktopUser = true
+			}
 		} else if firstInTurn {
 			requeue := false
 			if sameConv {
@@ -458,6 +587,9 @@ func (e *Engine) PrepareTurnEvents(who, conv string, firstInTurn, takeNew bool, 
 			pendingSync = append(pendingSync, umbStatusSync{legacyID: ev.ID(), status: "delivered", conv: conv})
 			leaked = append(leaked, ev)
 			claimedIDs = append(claimedIDs, ev.ID())
+			if who == "" && isDesktopUserRecord(ev) {
+				hasDesktopUser = true
+			}
 			count++
 		}
 	}
@@ -469,7 +601,116 @@ func (e *Engine) PrepareTurnEvents(who, conv string, firstInTurn, takeNew bool, 
 	}
 
 	e.syncEventsStatusToUMB(who, pendingSync)
-	return leaked, armed
+
+	remLimit := limit - len(leaked)
+	if remLimit < 0 {
+		remLimit = 0
+	}
+	umbLeaked, umbDesktopUser := e.prepareUMBTurnEvents(who, conv, firstInTurn, takeNew, armed, remLimit)
+	if len(umbLeaked) > 0 {
+		leaked = append(leaked, umbLeaked...)
+	}
+	if umbDesktopUser {
+		hasDesktopUser = true
+	}
+	return leaked, armed, hasDesktopUser
+}
+
+func (e *Engine) prepareUMBTurnEvents(who, conv string, firstInTurn, takeNew, armed bool, limit int) (leaked []EventRecord, hasDesktopUser bool) {
+	if !fileExists(filepath.Join(e.Home, "umb.db")) {
+		return nil, false
+	}
+	eh := e.EventHome(who)
+	_ = os.MkdirAll(eh, 0o755)
+	lf, lockErr := acquireFileLock(filepath.Join(eh, eventTurnUMBLock))
+	if lockErr == nil {
+		defer releaseFileLock(lf)
+	}
+
+	st, err := umb.Open(e.Home)
+	if err != nil {
+		return nil, false
+	}
+	defer st.Close()
+
+	target := "secretary"
+	if who != "" {
+		target = "worker:" + e.Registry.Resolve(who)
+	}
+
+	turnState := e.readUMBTurnState(who)
+	prevSlice, hasTurnEntry := turnState.Claimed[conv]
+	prevClaimed := make(map[int64]bool, len(prevSlice))
+	for _, id := range prevSlice {
+		prevClaimed[id] = true
+	}
+	var claimedIDs []int64
+	if !firstInTurn {
+		claimedIDs = append(claimedIDs, prevSlice...)
+	}
+
+	deliveredEvs, err := st.ListEvents(target, []string{"delivered"}, 0, 100)
+	var requeueIDs []int64
+	stillDelivered := make(map[string]bool, len(deliveredEvs))
+	if err == nil {
+		for _, ev := range deliveredEvs {
+			if ev.LegacyFileID != nil {
+				continue
+			}
+			idKey := strconv.FormatInt(ev.ID, 10)
+			stillDelivered[idKey] = true
+			sameConv := umbConvMatches(ev.ConvID, conv)
+			alreadyClaimed := prevClaimed[ev.ID]
+			fresh := e.umbEventFresh(ev, turnState.Released)
+
+			if sameConv && !alreadyClaimed && (fresh || (!firstInTurn && hasTurnEntry)) {
+				claimedIDs = append(claimedIDs, ev.ID)
+				delete(turnState.Released, idKey)
+				if who == "" && umb.IsDesktopUserEvent(ev) {
+					hasDesktopUser = true
+				}
+			} else if firstInTurn && sameConv && (alreadyClaimed || !fresh) {
+				requeueIDs = append(requeueIDs, ev.ID)
+				delete(turnState.Released, idKey)
+			}
+		}
+	}
+	for idKey := range turnState.Released {
+		if !stillDelivered[idKey] {
+			delete(turnState.Released, idKey)
+		}
+	}
+	if len(requeueIDs) > 0 {
+		_, _ = st.RequeueEvents(requeueIDs)
+	}
+
+	if !armed && takeNew && limit > 0 {
+		if newEvs, err := st.ListEvents(target, []string{"new"}, 0, 50); err == nil {
+			var takeIDs []int64
+			for _, ev := range newEvs {
+				if ev.LegacyFileID != nil {
+					continue
+				}
+				if len(takeIDs) >= limit {
+					break
+				}
+				takeIDs = append(takeIDs, ev.ID)
+				ev.Status = "delivered"
+				leaked = append(leaked, umbEventToRecord(ev))
+				claimedIDs = append(claimedIDs, ev.ID)
+				if who == "" && umb.IsDesktopUserEvent(ev) {
+					hasDesktopUser = true
+				}
+			}
+			if len(takeIDs) > 0 {
+				_, _ = st.MarkDeliveredForOwner(target, takeIDs, conv)
+			}
+		}
+	}
+
+	turnState.Claimed[conv] = dedupSortInt64s(claimedIDs)
+	e.saveUMBTurnState(turnState, who)
+	return leaked, hasDesktopUser
 }
 
 // AckEvents settles events that match conv and were confirmed flushed/claimed by this turn.
@@ -537,8 +778,68 @@ func (e *Engine) AckEvents(who, conv string, clearHold, keepEmptyTurn bool) {
 	}
 
 	e.syncEventsStatusToUMB(who, pendingSync)
+	e.ackUMBTurnEvents(who, conv, keepEmptyTurn)
 	if clearHold {
 		e.HoldEvents(0, who)
+	}
+}
+
+func (e *Engine) ackUMBTurnEvents(who, conv string, keepEmptyTurn bool) {
+	eh := e.EventHome(who)
+	_ = os.MkdirAll(eh, 0o755)
+	lf, lockErr := acquireFileLock(filepath.Join(eh, eventTurnUMBLock))
+	if lockErr == nil {
+		defer releaseFileLock(lf)
+	}
+
+	turnState := e.readUMBTurnState(who)
+	allowedSlice, hasTurn := turnState.Claimed[conv]
+	delete(turnState.Claimed, conv)
+
+	if fileExists(filepath.Join(e.Home, "umb.db")) {
+		if st, err := umb.Open(e.Home); err == nil {
+			defer st.Close()
+			target := "secretary"
+			if who != "" {
+				target = "worker:" + e.Registry.Resolve(who)
+			}
+			allowed := make(map[int64]bool, len(allowedSlice))
+			for _, id := range allowedSlice {
+				allowed[id] = true
+			}
+			if deliveredEvs, err := st.ListEvents(target, []string{"delivered"}, 0, 100); err == nil {
+				var ackIDs []int64
+				for _, ev := range deliveredEvs {
+					if ev.LegacyFileID != nil {
+						continue
+					}
+					if !umbConvMatches(ev.ConvID, conv) {
+						continue
+					}
+					idKey := strconv.FormatInt(ev.ID, 10)
+					if hasTurn {
+						if allowed[ev.ID] {
+							ackIDs = append(ackIDs, ev.ID)
+							delete(turnState.Released, idKey)
+						} else {
+							turnState.Released[idKey] = e.nowISO()
+						}
+					} else if turnState.Released[idKey] == "" && e.umbEventFresh(ev, nil) {
+						ackIDs = append(ackIDs, ev.ID)
+					}
+				}
+				if len(ackIDs) > 0 {
+					_, _ = st.MarkAcked(ackIDs)
+				}
+			}
+		}
+	}
+
+	if keepEmptyTurn {
+		turnState.Claimed[conv] = []int64{}
+		e.saveUMBTurnState(turnState, who)
+	} else if hasTurn || len(turnState.Released) > 0 {
+		e.saveUMBTurnState(turnState, who)
 	}
 }
 
@@ -573,12 +874,60 @@ func (e *Engine) RequeueDeliveredEvents(holdSecs int, who, conv string, allConvs
 	}
 
 	e.syncEventsStatusToUMB(who, pendingSync)
+	requeued += e.requeueUMBTurnEvents(who, conv, allConvs)
 	if allConvs || requeued > 0 || setHold {
 		e.HoldEvents(holdSecs, who)
 	}
 	if requeued > 0 && holdSecs == 0 {
 		umb.RingDoorbell(eh)
 	}
+}
+
+func (e *Engine) requeueUMBTurnEvents(who, conv string, allConvs bool) int {
+	eh := e.EventHome(who)
+	_ = os.MkdirAll(eh, 0o755)
+	lf, lockErr := acquireFileLock(filepath.Join(eh, eventTurnUMBLock))
+	if lockErr == nil {
+		defer releaseFileLock(lf)
+	}
+
+	turnState := e.readUMBTurnState(who)
+	requeued := 0
+	if fileExists(filepath.Join(e.Home, "umb.db")) {
+		if st, err := umb.Open(e.Home); err == nil {
+			defer st.Close()
+			target := "secretary"
+			if who != "" {
+				target = "worker:" + e.Registry.Resolve(who)
+			}
+			if deliveredEvs, err := st.ListEvents(target, []string{"delivered"}, 0, 100); err == nil {
+				var ids []int64
+				for _, ev := range deliveredEvs {
+					if ev.LegacyFileID != nil {
+						continue
+					}
+					if allConvs || umbConvMatches(ev.ConvID, conv) {
+						ids = append(ids, ev.ID)
+						delete(turnState.Released, strconv.FormatInt(ev.ID, 10))
+					}
+				}
+				if len(ids) > 0 {
+					if n, err := st.RequeueEvents(ids); err == nil {
+						requeued = int(n)
+					}
+				}
+			}
+		}
+	}
+
+	if allConvs {
+		turnState.Claimed = map[string][]int64{}
+		turnState.Released = map[string]string{}
+	} else {
+		delete(turnState.Claimed, conv)
+	}
+	e.saveUMBTurnState(turnState, who)
+	return requeued
 }
 
 func (e *Engine) syncEventsStatusToUMB(who string, updates []umbStatusSync) {
@@ -607,17 +956,6 @@ func (e *Engine) formatEvent(ev EventRecord, more int) string {
 	if ev.Kind() == umb.MessageKind {
 		return strings.TrimSpace(ev.Text()) + "\n"
 	}
-	head := "[curia 通知]"
-	if !zh {
-		head = "[curia notice]"
-	}
-	if ev.Kind() == "error" {
-		if zh {
-			head = "[curia 异常]"
-		} else {
-			head = "[curia error]"
-		}
-	}
 	note := ""
 	if more > 0 {
 		if zh {
@@ -634,6 +972,23 @@ func (e *Engine) formatEvent(ev EventRecord, more int) string {
 			again = "(this one may have been shown once already, in a turn that broke off on an API error)\n"
 		}
 	}
+	if isDesktopUserRecord(ev) && (ev.Kind() == "user_message" || ev.Kind() == "review_bundle") {
+		if zh {
+			return fmt.Sprintf("[curia] 用户从桌面端发来的消息%s：\n%s%s\n", note, again, strings.TrimSpace(ev.Text()))
+		}
+		return fmt.Sprintf("[curia] User message from desktop%s:\n%s%s\n", note, again, strings.TrimSpace(ev.Text()))
+	}
+	head := "[curia 通知]"
+	if !zh {
+		head = "[curia notice]"
+	}
+	if ev.Kind() == "error" {
+		if zh {
+			head = "[curia 异常]"
+		} else {
+			head = "[curia error]"
+		}
+	}
 	return fmt.Sprintf("%s%s\n%s%s\n", head, note, again, strings.TrimSpace(ev.Text()))
 }
 
@@ -643,12 +998,26 @@ func (e *Engine) formatEventsForTurn(events []EventRecord, armHint string) strin
 	if hint == "" {
 		hint = cfg.Tr("处理完这一轮结束前记得挂上 `curia watch`：", "Arm `curia watch` before this turn ends:")
 	}
-	lines := []string{
-		cfg.Tr(
+	hasDesktopUser := false
+	for _, ev := range events {
+		if isDesktopUserRecord(ev) {
+			hasDesktopUser = true
+			break
+		}
+	}
+	var header string
+	if hasDesktopUser {
+		header = cfg.Tr(
+			"[curia 事件] 这些是后台监听没送到、直接放进这一轮的事件（包含用户从桌面端发来的消息）；按开头处理。"+hint,
+			"[curia events] These events reached no armed watch and are put into this turn directly (including a user message from desktop); handle each by its heading. "+hint,
+		)
+	} else {
+		header = cfg.Tr(
 			"[curia 事件] 这些是后台监听没送到、直接放进这一轮的事件（不是用户说的话）；按开头处理，这些轮次不弹 `ask_question`。"+hint,
 			"[curia events] These events reached no armed watch and are put into this turn directly (the user didn't say them); handle each by its heading, and don't show a choice box in these turns. "+hint,
-		),
+		)
 	}
+	lines := []string{header}
 	for _, ev := range events {
 		lines = append(lines, strings.TrimRight(e.formatEvent(ev, 0), "\n"))
 	}
@@ -659,11 +1028,12 @@ func (e *Engine) formatEventsForTurn(events []EventRecord, armHint string) strin
 
 // AgySilentMarker represents agy-silent-turn.json.
 type AgySilentMarker struct {
-	Mode       string  `json:"mode"`
-	Conv       string  `json:"conv"`
-	At         float64 `json:"at"`
-	FromStop   bool    `json:"from_stop"`
-	ClaimedIDs []int   `json:"claimed_ids"`
+	Mode          string  `json:"mode"`
+	Conv          string  `json:"conv"`
+	At            float64 `json:"at"`
+	FromStop      bool    `json:"from_stop"`
+	ClaimedIDs    []int   `json:"claimed_ids"`
+	UMBClaimedIDs []int64 `json:"umb_claimed_ids,omitempty"`
 }
 
 // MarkAgySilent arms the one-shot silent turn termination marker consumed by PostInvocation.
@@ -679,12 +1049,14 @@ func (e *Engine) MarkAgySilent(mode, conv string, fromStop bool, claimedIDs []in
 	if claimedIDs == nil {
 		claimedIDs = []int{}
 	}
+	umbClaimed := e.TurnClaimedUMBIDs(conv, "")
 	payload := AgySilentMarker{
-		Mode:       mode,
-		Conv:       conv,
-		At:         float64(e.now().UnixNano()) / 1e9,
-		FromStop:   fromStop,
-		ClaimedIDs: claimedIDs,
+		Mode:          mode,
+		Conv:          conv,
+		At:            float64(e.now().UnixNano()) / 1e9,
+		FromStop:      fromStop,
+		ClaimedIDs:    claimedIDs,
+		UMBClaimedIDs: umbClaimed,
 	}
 	if b, err := json.Marshal(payload); err == nil {
 		_ = atomicWriteFile(filepath.Join(e.Home, AgySilentFile), b, 0o644)

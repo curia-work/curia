@@ -203,3 +203,28 @@ func TestDaemonRestartJSONProducesCleanJSON(t *testing.T) {
 		t.Fatalf("expected ok=true in restart JSON, got %+v", parsed)
 	}
 }
+
+func TestResolveSecretaryWatchConvIDPriority(t *testing.T) {
+	home := t.TempDir()
+	if got := resolveSecretaryWatchConvID(home); got != "" {
+		t.Fatalf("expected empty convID on empty home, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(home, "secretary.session"), []byte("conv-session\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveSecretaryWatchConvID(home); got != "conv-session" {
+		t.Fatalf("expected secretary.session fallback, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(home, "secretary-agy.json"), []byte(`{"session_id":"conv-legacy"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveSecretaryWatchConvID(home); got != "conv-legacy" {
+		t.Fatalf("expected secretary-agy.json over secretary.session, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(home, "agy-secretary-state.json"), []byte(`{"session_id":"conv-primary"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveSecretaryWatchConvID(home); got != "conv-primary" {
+		t.Fatalf("expected agy-secretary-state.json primary priority, got %q", got)
+	}
+}

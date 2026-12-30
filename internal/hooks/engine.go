@@ -56,9 +56,10 @@ const (
 	WatchTimeoutDefault = 24 * 3600
 	WatchMarginDefault  = 300
 	WatchRetryDefault   = 15 * 60
-	WatchBeatSecs       = 15
-	AgyRetrySecs        = 60
-	WatchClaimWindowSec = 10
+	WatchBeatSecs          = 15
+	AgyRetrySecs           = 60
+	WatchClaimWindowSec    = 10
+	UMBWatchClaimWindowSec = 60
 )
 
 var (

@@ -230,3 +230,54 @@ func TestConcurrentPublishAndLegacySyncNoDuplicates(t *testing.T) {
 		t.Fatalf("settled sync 2 (fast O(1) cache): imp=%d err=%v", imp2, err)
 	}
 }
+
+func TestIsDesktopUserEventAndRequeueEvents(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   Event
+		want bool
+	}{
+		{"workbench_chat", Event{To: "secretary", From: "user:workbench", Kind: "user_message"}, true},
+		{"api_send", Event{To: "secretary", From: "user:api", Kind: "user_message"}, true},
+		{"review_bundle", Event{To: "secretary", From: "user:review", Kind: "review_bundle"}, true},
+		{"decision_reply", Event{To: "secretary", From: "user:daemon", Kind: "notice"}, true},
+		{"bare_user", Event{To: "secretary", From: "user", Kind: "user_message"}, true},
+		{"worker_report", Event{To: "secretary", From: "worker:w1", Kind: "notice"}, false},
+		{"system_alert", Event{To: "secretary", From: "system", Kind: "error"}, false},
+		{"lifecycle_reminder", Event{To: "secretary", From: "system:lifecycle", Kind: "notice"}, false},
+		{"plugin", Event{To: "secretary", From: "plugin", Kind: "notice"}, false},
+		{"worker_target", Event{To: "worker:w1", From: "user:api", Kind: "user_message"}, false},
+		{"spoofed_system_kind", Event{To: "secretary", From: "system", Kind: "user_message"}, false},
+		{"user_error_kind", Event{To: "secretary", From: "user:workbench", Kind: "error"}, false},
+	}
+	for _, tc := range cases {
+		if got := IsDesktopUserEvent(tc.ev); got != tc.want {
+			t.Errorf("%s: IsDesktopUserEvent(%+v) = %v, want %v", tc.name, tc.ev, got, tc.want)
+		}
+	}
+
+	home := t.TempDir()
+	st, err := Open(home)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ev, _, err := st.Publish("requeue me", PublishOptions{
+		Source: "user:workbench", Target: "secretary", Kind: "user_message",
+	})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if _, err := st.MarkDelivered([]int64{ev.ID}, "conv-rq"); err != nil {
+		t.Fatalf("MarkDelivered: %v", err)
+	}
+	n, err := st.RequeueEvents([]int64{ev.ID})
+	if err != nil || n != 1 {
+		t.Fatalf("RequeueEvents: n=%d err=%v", n, err)
+	}
+	evs, err := st.ListEvents("secretary", []string{"new"}, 0, 10)
+	if err != nil || len(evs) != 1 || evs[0].RetryCount != 1 || evs[0].ConvID != "" || evs[0].DeliveredAt != nil {
+		t.Fatalf("unexpected requeued event: %+v err=%v", evs, err)
+	}
+}
