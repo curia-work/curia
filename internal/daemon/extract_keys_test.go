@@ -37,6 +37,21 @@ func TestExtractKeysHandlesStringsAndArrays(t *testing.T) {
 			want: []string{"1"},
 		},
 		{
+			name: "string_slice_with_space_separated_tokens",
+			body: map[string]any{"keys": []string{"Down Enter"}},
+			want: []string{"Down", "Enter"},
+		},
+		{
+			name: "string_slice_with_extra_spaces_and_blank_items",
+			body: map[string]any{"keys": []string{"  Up   Up  ", "   ", "Enter"}},
+			want: []string{"Up", "Up", "Enter"},
+		},
+		{
+			name: "json_array_with_space_separated_tokens",
+			body: map[string]any{"keys": []any{"Down Enter", "Escape"}},
+			want: []string{"Down", "Enter", "Escape"},
+		},
+		{
 			name: "blank_string_returns_empty",
 			body: map[string]any{"keys": "   "},
 			want: []string{},

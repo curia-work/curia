@@ -1871,7 +1871,15 @@ func extractKeys(body map[string]any) []string {
 	if s, ok := raw.(string); ok {
 		return strings.Fields(s)
 	}
-	return extractStringSlice(raw)
+	items := extractStringSlice(raw)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, strings.Fields(item)...)
+	}
+	return out
 }
 
 func extractStringSlice(raw any) []string {

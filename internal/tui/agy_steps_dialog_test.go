@@ -142,6 +142,29 @@ func TestAgyUpdateStepsNeverMisclassifiedAsDialog(t *testing.T) {
 			}, "\n"),
 			wantStatus: "thinking",
 		},
+		{
+			name: "unboxed_step_title_with_enter_to_confirm_not_stripped_as_footer",
+			screen: strings.Join([]string{
+				"● Updated steps",
+				"  ⎿  ✓ Inspect repository",
+				"     ○ Verify Enter to confirm regression tests",
+			}, "\n"),
+			wantNotWaiting: true,
+		},
+		{
+			name: "boxed_non_input_steps_below_spinner_with_pure_busy_footer",
+			screen: strings.Join([]string{
+				"⡿ 2/6 steps · Running command...",
+				"  ⎿  ✓ Inspect repository",
+				"     ⋮ 2 more",
+				"────────────────────────────────────────",
+				"  ✓ Fix Do you trust this folder confirmation flow",
+				"  ● Verify Enter to confirm regression tests",
+				"────────────────────────────────────────",
+				"esc to cancel",
+			}, "\n"),
+			wantStatus: "thinking",
+		},
 	}
 
 	for _, tc := range cases {
@@ -262,16 +285,144 @@ func TestRealDialogsStillDetectedEvenWithPriorStepsInScrollback(t *testing.T) {
 	})
 
 	t.Run("optionless_press_enter_to_continue_still_works", func(t *testing.T) {
+		t.Run("plain", func(t *testing.T) {
+			screen := strings.Join([]string{
+				"Configuration migrated successfully.",
+				"Press enter to continue",
+			}, "\n")
+			st := proj.Project(screen, "claude")
+			if st.Status != "waiting_permission" || st.PromptDialog == nil {
+				t.Fatalf("expected press-enter confirmation dialog, got status=%q dlg=%+v", st.Status, st.PromptDialog)
+			}
+			if len(st.PromptDialog.Options) != 1 || st.PromptDialog.Options[0].Keys != "Enter" {
+				t.Fatalf("expected single Enter option, got %+v", st.PromptDialog.Options)
+			}
+		})
+
+		t.Run("with_prior_update_steps_scrollback", func(t *testing.T) {
+			screen := strings.Join([]string{
+				"● Updated steps",
+				"  ⎿  ✓ Inspect repository",
+				"     ✓ Migrate configuration",
+				"     ✓ Verify checksums",
+				"",
+				"Configuration migrated successfully.",
+				"Press enter to continue",
+			}, "\n")
+			st := proj.Project(screen, "agy")
+			if st.Status != "waiting_permission" || st.PromptDialog == nil {
+				t.Fatalf("expected press-enter confirmation dialog despite prior update_steps, got status=%q dlg=%+v", st.Status, st.PromptDialog)
+			}
+			if st.PromptDialog.Kind != "choice" {
+				t.Fatalf("expected kind=choice, got %q", st.PromptDialog.Kind)
+			}
+			if len(st.PromptDialog.Options) != 1 || st.PromptDialog.Options[0].Keys != "Enter" {
+				t.Fatalf("expected single Enter option, got %+v", st.PromptDialog.Options)
+			}
+		})
+
+		t.Run("with_prior_update_steps_no_blank_line", func(t *testing.T) {
+			screen := strings.Join([]string{
+				"● Updated steps",
+				"  ⎿  ✓ Inspect repository",
+				"     ✓ Migrate configuration",
+				"Configuration migrated successfully.",
+				"Press enter to continue",
+			}, "\n")
+			st := proj.Project(screen, "agy")
+			if st.Status != "waiting_permission" || st.PromptDialog == nil {
+				t.Fatalf("expected press-enter confirmation dialog even without blank separator, got status=%q dlg=%+v", st.Status, st.PromptDialog)
+			}
+			if len(st.PromptDialog.Options) != 1 || st.PromptDialog.Options[0].Keys != "Enter" {
+				t.Fatalf("expected single Enter option, got %+v", st.PromptDialog.Options)
+			}
+		})
+	})
+
+	t.Run("agy_boxed_permission_dialog_below_active_spinner_steps_tree", func(t *testing.T) {
 		screen := strings.Join([]string{
-			"Configuration migrated successfully.",
-			"Press enter to continue",
+			"● Ran 2 commands (+1 · git status)",
+			"⡿ 2/6 steps · Running command...",
+			"  ⎿  ✓ Inspect repository",
+			"     ✕ Reproduce stale cache edge case",
+			"     ● Run deployment script with a longer step title",
+			"       that soft-wraps onto a continuation line",
+			"     ⋮ 2 more",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Run shell command?",
+			"  rm -rf /tmp/staging-cache",
+			"",
+			"> 1. Allow once",
+			"  2. Always allow",
+			"  3. Deny",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"↑/↓ Navigate · enter Confirm · esc Cancel",
+			"esc to cancel                                            Gemini Neon · high · 1 task(s) · /tasks",
 		}, "\n")
-		st := proj.Project(screen, "claude")
+		st := proj.Project(screen, "agy")
 		if st.Status != "waiting_permission" || st.PromptDialog == nil {
-			t.Fatalf("expected press-enter confirmation dialog, got status=%q dlg=%+v", st.Status, st.PromptDialog)
+			t.Fatalf("expected boxed permission dialog below active spinner steps tree, got status=%q dlg=%+v", st.Status, st.PromptDialog)
 		}
-		if len(st.PromptDialog.Options) != 1 || st.PromptDialog.Options[0].Keys != "Enter" {
-			t.Fatalf("expected single Enter option, got %+v", st.PromptDialog.Options)
+		if st.PromptDialog.Kind != "permission" || len(st.PromptDialog.Options) != 3 {
+			t.Fatalf("expected permission dialog with 3 options, got %+v", st.PromptDialog)
+		}
+	})
+
+	t.Run("agy_boxed_permission_dialog_with_enter_to_confirm_esc_to_cancel_below_spinner_steps", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"⡿ 2/6 steps · Running command...",
+			"  ⎿  ✓ Inspect repository",
+			"     ✕ Reproduce stale cache edge case",
+			"     ● Run deployment script with a longer step title",
+			"       that soft-wraps onto a continuation line",
+			"     ⋮ 2 more",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Run shell command?",
+			"  rm -rf /tmp/staging-cache",
+			"",
+			"> 1. Allow once",
+			"  2. Always allow",
+			"  3. Deny",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Enter to confirm · Esc to cancel",
+		}, "\n")
+		st := proj.Project(screen, "agy")
+		if st.Status != "waiting_permission" || st.PromptDialog == nil {
+			t.Fatalf("expected boxed permission dialog with Enter to confirm · Esc to cancel, got status=%q dlg=%+v", st.Status, st.PromptDialog)
+		}
+		if st.PromptDialog.Kind != "permission" || len(st.PromptDialog.Options) != 3 {
+			t.Fatalf("expected permission dialog with 3 options, got %+v", st.PromptDialog)
+		}
+	})
+
+	t.Run("agy_boxed_trust_dialog_below_active_spinner_steps_tree", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"● Ran 2 commands (+1 · git status)",
+			"⡿ 2/6 steps · Preparing workspace...",
+			"  ⎿  ✓ Inspect repository",
+			"     ✕ Reproduce stale cache edge case",
+			"     ● Open sub-workspace with a longer step title",
+			"       that soft-wraps onto a continuation line",
+			"     ⋮ 2 more",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Accessing workspace:",
+			"/home/dev/github/curia-wt-prompt-fix",
+			"",
+			"Do you trust the contents of this project?",
+			"",
+			"> 1. Yes, I trust this folder",
+			"  2. No, exit",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"↑/↓ Navigate · enter Confirm",
+			"auto · Gemini 4 Neon (High) │ ctx 6%",
+			"5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h",
+		}, "\n")
+		st := proj.Project(screen, "agy")
+		if st.Status != "waiting_permission" || st.PromptDialog == nil {
+			t.Fatalf("expected boxed trust dialog below active spinner steps tree, got status=%q dlg=%+v", st.Status, st.PromptDialog)
+		}
+		if st.PromptDialog.Kind != "trust" || !st.PromptDialog.WorkspaceTrust || len(st.PromptDialog.Options) != 2 {
+			t.Fatalf("expected workspace trust dialog with 2 options, got %+v", st.PromptDialog)
 		}
 	})
 

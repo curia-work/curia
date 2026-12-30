@@ -487,20 +487,43 @@ func isEmptyOrPlaceholderInputBox(boxLines []string) bool {
 }
 
 func looksLikeStepChecklistOrToolActivity(lines []string) bool {
-	stepLines := 0
-	toolSummaries := 0
-	for _, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if trimmed == "" || peekNoiseRe.MatchString(trimmed) || boxBorderRe.MatchString(l) {
+	end := len(lines)
+	for end > 0 {
+		trimmed := strings.TrimSpace(lines[end-1])
+		if trimmed == "" || peekNoiseRe.MatchString(trimmed) || boxBorderRe.MatchString(lines[end-1]) || promptRuleRe.MatchString(lines[end-1]) {
+			end--
 			continue
 		}
+		break
+	}
+	if end == 0 {
+		return false
+	}
+	start := end
+	for start > 0 {
+		trimmed := strings.TrimSpace(lines[start-1])
+		if trimmed == "" || peekNoiseRe.MatchString(trimmed) || boxBorderRe.MatchString(lines[start-1]) || promptRuleRe.MatchString(lines[start-1]) {
+			break
+		}
+		start--
+	}
+
+	stepLines := 0
+	toolSummaries := 0
+	for i := start; i < end; i++ {
+		l := lines[i]
 		if agyStepSummaryRe.MatchString(l) {
 			toolSummaries++
 			continue
 		}
 		if promptStepItemRe.MatchString(l) || promptSpinnerMoreRe.MatchString(l) {
 			stepLines++
+			continue
 		}
+		if isSpinnerLine(l) || promptSpinnerSubRe.MatchString(l) || isIndentedStepContinuation(lines, i) {
+			continue
+		}
+		return false
 	}
 	return stepLines >= 2 || (toolSummaries >= 1 && stepLines >= 1)
 }
@@ -577,7 +600,37 @@ func detectPromptDialog(plainLines []string, box *promptBox) *PromptDialog {
 			candInput = append(candInput, cleanBoxTail...)
 			candidateLines := stripDialogStatusline(candInput)
 			hasAskQ := len(candidateLines) > 0 && askQuestionFooterRe.MatchString(candidateLines[len(candidateLines)-1])
-			if !hasAskQ && busyAbove(plainLines, box.topIdx) {
+			hasStrongOrTrust := false
+			anyPureBusyTail := false
+			anyStrongTail := false
+			for _, l := range cleanBoxTail {
+				if dialogStrongFooterRe.MatchString(l) {
+					anyStrongTail = true
+					hasStrongOrTrust = true
+				} else if promptBusyFooterRe.MatchString(l) {
+					anyPureBusyTail = true
+				}
+				if trustDialogRe.MatchString(l) {
+					hasStrongOrTrust = true
+				}
+			}
+			hasPureBusyTail := anyPureBusyTail && !anyStrongTail
+			if !hasStrongOrTrust {
+				for _, l := range candidateLines {
+					if promptStepItemRe.MatchString(l) || agyStepSummaryRe.MatchString(l) || promptSpinnerMoreRe.MatchString(l) {
+						continue
+					}
+					if trustDialogRe.MatchString(l) {
+						hasStrongOrTrust = true
+						break
+					}
+					if !hasPureBusyTail && dialogStrongFooterRe.MatchString(l) {
+						hasStrongOrTrust = true
+						break
+					}
+				}
+			}
+			if !hasAskQ && !hasStrongOrTrust && busyAbove(plainLines, box.topIdx) {
 				return nil
 			}
 			if len(cleanBoxTail) > 0 {
@@ -670,6 +723,9 @@ func detectPromptDialog(plainLines []string, box *promptBox) *PromptDialog {
 		if dialogFooterRe.MatchString(last) &&
 			!numberedOptRe.MatchString(last) &&
 			!arrowOptRe.MatchString(last) &&
+			!promptStepItemRe.MatchString(last) &&
+			!agyStepSummaryRe.MatchString(last) &&
+			!promptSpinnerMoreRe.MatchString(last) &&
 			!strings.HasSuffix(strings.TrimSpace(last), "?") &&
 			!trustDialogRe.MatchString(last) {
 			footerLines = append([]string{last}, footerLines...)
