@@ -358,12 +358,33 @@ func findPromptBox(lines []string) *promptBox {
 	return &promptBox{topIdx: topI, boxLines: boxLines, footer: footer}
 }
 
+func isIndentedStepContinuation(lines []string, idx int) bool {
+	if idx <= 0 || !strings.HasPrefix(lines[idx], "    ") {
+		return false
+	}
+	if dialogFooterRe.MatchString(lines[idx]) || numberedOptRe.MatchString(lines[idx]) || arrowOptRe.MatchString(lines[idx]) {
+		return false
+	}
+	for back := idx - 1; back >= 0 && idx-back <= 4; back-- {
+		if promptSpinnerSubRe.MatchString(lines[back]) || promptSpinnerCheckRe.MatchString(lines[back]) || promptStepItemRe.MatchString(lines[back]) {
+			return true
+		}
+		if !strings.HasPrefix(lines[back], "    ") {
+			return false
+		}
+	}
+	return false
+}
+
 func spinnerAbove(lines []string, topI int) bool {
 	k := topI - 1
 	skipped := 0
 	for k >= 0 && skipped < 20 && (promptSpinnerSubRe.MatchString(lines[k]) ||
 		promptSpinnerCheckRe.MatchString(lines[k]) ||
-		ctrlBBgRe.MatchString(lines[k])) {
+		promptStepItemRe.MatchString(lines[k]) ||
+		promptSpinnerMoreRe.MatchString(lines[k]) ||
+		ctrlBBgRe.MatchString(lines[k]) ||
+		isIndentedStepContinuation(lines, k)) {
 		k--
 		skipped++
 	}

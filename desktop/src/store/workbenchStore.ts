@@ -1,4 +1,9 @@
 import { create } from 'zustand';
+import {
+  normalizePromptDialog,
+  normalizeTuiKeys,
+  normalizeTuiState,
+} from '../utils/tuiKeys';
 import { getDesktopBridge } from '../api/bridge';
 import {
   DaemonHttpError,
@@ -308,7 +313,7 @@ function arePromptDialogsEqual(
       ao.recommended !== bo.recommended ||
       ao.selected !== bo.selected ||
       ao.checked !== bo.checked ||
-      (ao.keys ?? []).join('\0') !== (bo.keys ?? []).join('\0')
+      normalizeTuiKeys(ao.keys).join('\0') !== normalizeTuiKeys(bo.keys).join('\0')
     ) {
       return false;
     }
@@ -4616,15 +4621,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const client = getDaemonClient(serverId);
     if (!client) return;
     try {
-      const res = await client.sendTuiAction(sessionName, keys);
+      const normalizedKeys = normalizeTuiKeys(keys);
+      if (normalizedKeys.length === 0) {
+        throw new Error('keys is required');
+      }
+      const res = await client.sendTuiAction(sessionName, normalizedKeys);
       const key = sessionCacheKey(serverId, sessionName);
       if (opts?.clearPendingReply) {
         set((s) => ({
           pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
         }));
       }
-      if (res?.tui_state) {
-        const nextTui = res.tui_state;
+      const nextTui = normalizeTuiState(res?.tui_state);
+      if (nextTui) {
         const effectiveDialog = nextTui.prompt_dialog ?? null;
         const curSess = get().servers[serverId]?.state?.sessions.find(
           (s) => s.name === sessionName,
@@ -4698,7 +4707,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       get().showToast(
         opts?.toastMessage ??
-          t('toast.tuiActionSent', { session: sessionName, keys: keys.join(' ') }),
+          t('toast.tuiActionSent', { session: sessionName, keys: normalizedKeys.join(' ') }),
         opts?.toastKind ?? 'success',
       );
     } catch (err) {
@@ -4718,15 +4727,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!client) return;
     try {
       let nextTui: TuiState | undefined;
+      const normalizedPayloadKeys = normalizeTuiKeys(payload.keys);
       if (client.answerSessionDialog) {
-        const res = await client.answerSessionDialog(sessionName, payload);
-        nextTui = res?.tui_state;
-      } else if (payload.keys && payload.keys.length > 0) {
-        const res = await client.sendTuiAction(sessionName, payload.keys);
-        nextTui = res?.tui_state;
+        const normalizedPayload: SessionDialogAnswerRequest =
+          payload.keys !== undefined
+            ? { ...payload, keys: normalizedPayloadKeys }
+            : payload;
+        const res = await client.answerSessionDialog(sessionName, normalizedPayload);
+        nextTui = normalizeTuiState(res?.tui_state);
+      } else if (normalizedPayloadKeys.length > 0) {
+        const res = await client.sendTuiAction(sessionName, normalizedPayloadKeys);
+        nextTui = normalizeTuiState(res?.tui_state);
       } else if (payload.action === 'skip' || payload.action === 'cancel') {
         const res = await client.sendTuiAction(sessionName, ['Escape']);
-        nextTui = res?.tui_state;
+        nextTui = normalizeTuiState(res?.tui_state);
       } else {
         throw new Error('Dialog endpoint unavailable on this client');
       }
@@ -5884,7 +5898,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           : '';
       const incomingTui =
         payload.tui_state && typeof payload.tui_state === 'object'
-          ? (payload.tui_state as TuiState)
+          ? normalizeTuiState(payload.tui_state as TuiState)
           : undefined;
       set((s) => {
         const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
@@ -6105,8 +6119,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if ((event.type === 'tui.state' || event.type === 'tui.dialog') && sessionName) {
       const key = sessionCacheKey(serverId, sessionName);
-      const nextTui = (payload.tui_state as TuiState | undefined) ?? undefined;
-      const dialog = payload.dialog as TuiPromptDialog | undefined;
+      const nextTui = normalizeTuiState(payload.tui_state as TuiState | undefined);
+      const dialog = normalizePromptDialog(payload.dialog as TuiPromptDialog | undefined) ?? undefined;
       set((s) => {
         const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
         const isActive = key === activeKey;

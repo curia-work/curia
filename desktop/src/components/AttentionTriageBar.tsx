@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { normalizeTuiKeys } from '../utils/tuiKeys';
 import {
   formatShortServerName,
   getSessionPromptDialog,
@@ -62,6 +63,7 @@ export const AttentionTriageBar: React.FC = () => {
         const dialog = getSessionPromptDialog(sess, turnsResp);
         const isQuestionDialog = dialog?.kind === 'question';
         const primaryOpt = dialog?.options?.[0];
+        const primaryOptKeys = primaryOpt ? normalizeTuiKeys(primaryOpt.keys) : [];
         list.push({
           serverId: activeSid,
           serverLabel,
@@ -70,7 +72,11 @@ export const AttentionTriageBar: React.FC = () => {
           detail: dialog?.command_or_detail || sess.summary || '',
           primaryKeys: isQuestionDialog
             ? null
-            : (primaryOpt?.keys ?? (sess.pending_dialog ? ['1'] : null)),
+            : primaryOptKeys.length > 0
+              ? primaryOptKeys
+              : sess.pending_dialog
+                ? ['1']
+                : null,
           hasDialog: Boolean(dialog || sess.pending_dialog),
         });
       }
@@ -96,8 +102,10 @@ export const AttentionTriageBar: React.FC = () => {
   const handleQuickApprove = async (
     serverId: string,
     sessionName: string,
-    keys: string[],
+    rawKeys: string[] | string,
   ) => {
+    const keys = normalizeTuiKeys(rawKeys);
+    if (keys.length === 0) return;
     const key = `${serverId}::${sessionName}`;
     setBusyKey(key);
     try {
