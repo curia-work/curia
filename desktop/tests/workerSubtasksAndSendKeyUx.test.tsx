@@ -442,12 +442,12 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     rerender(<ComposerBar sessionName="worker-alpha" />);
     expect(textarea.style.height).toBe('36px');
 
-    // Verify theme.css defines floating capsule container, borderless textarea, and removes dead hint row
+    // Verify theme.css defines crisp IDE composer container, borderless textarea, and removes dead hint row
     const css = fs.readFileSync(
       path.resolve(__dirname, '../src/styles/theme.css'),
       'utf-8',
     );
-    expect(css).toMatch(/\.composer-capsule\s*\{[^}]*border-radius:\s*26px;/s);
+    expect(css).toMatch(/\.composer-capsule\s*\{[^}]*border-radius:\s*var\(--radius-lg\);/s);
     expect(css).not.toContain('.composer-footer-row');
     expect(css).not.toContain('.composer-shortcut-hint');
     expect(css).toMatch(/\.composer-row\s*\{[^}]*align-items:\s*flex-end;/s);

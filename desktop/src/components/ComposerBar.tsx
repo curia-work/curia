@@ -1262,7 +1262,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
             justifyContent: 'space-between',
             gap: 8,
             padding: '6px 12px',
-            borderRadius: 12,
+            borderRadius: 'var(--radius-md)',
             background: 'var(--amber-soft)',
             border: '1px solid var(--amber)',
             fontSize: 12,

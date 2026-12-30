@@ -362,7 +362,7 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     );
 
     // CSS invariants: mini battery track geometry & theme contrast variables for dark and light modes
-    expect(THEME_CSS).toMatch(/\.statusbar-quota-track\s*\{[^}]*width:\s*32px;[^}]*height:\s*5px;[^}]*border-radius:\s*99px;/s);
+    expect(THEME_CSS).toMatch(/\.statusbar-quota-track\s*\{[^}]*width:\s*32px;[^}]*height:\s*5px;[^}]*border-radius:\s*var\(--radius-xs\);/s);
     expect(THEME_CSS).toMatch(/:root,\s*\[data-theme='dark'\]\s*\{[^}]*--quota-track-bg:/s);
     expect(THEME_CSS).toMatch(/\[data-theme='light'\]\s*\{[^}]*--quota-track-bg:/s);
     expect(THEME_CSS).toMatch(/\.statusbar-quota-item\.quota-good\s+\.statusbar-quota-fill\s*\{[^}]*background:\s*var\(--green\);/s);
