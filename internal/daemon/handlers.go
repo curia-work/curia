@@ -713,6 +713,7 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			d.writeDomainError(w, r, err)
 			return
 		}
+		d.clearRemoteInspectorCache(res.Name)
 		d.broadcastStateAsync(true, "session.spawn", false)
 		writeJSON(w, r, http.StatusCreated, map[string]any{
 			"ok":         true,
@@ -929,6 +930,10 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 				return
 			}
 			d.stopLiveStream(sname, true, "control.close")
+			d.clearRemoteInspectorCache(sname)
+			if res != nil && res.Name != "" && res.Name != sname {
+				d.clearRemoteInspectorCache(res.Name)
+			}
 			d.broadcastStateAsync(true, "worker.closed", false)
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": res.Name, "action": action, "archived": res.Archived, "via": "worker", "stdout": res.Message + "\n"})
 			return

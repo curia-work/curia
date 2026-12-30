@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
@@ -260,4 +261,336 @@ func TestTurnsAndTranscriptWatchSyncLiveContextMetrics(t *testing.T) {
 		t.Fatalf("expected turns.updated event in EventHub history, got %+v", hist)
 	}
 	_ = transcript.LiveStep{}
+}
+
+func TestRemoteInspectorCacheResetOnSessionSwitchAndClose(t *testing.T) {
+	home := t.TempDir()
+	wDir := filepath.Join(home, "workers", "w-switch")
+	if err := os.MkdirAll(wDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := registry.New(home)
+	if err := reg.Update(func(r *registry.Registry) error {
+		r.Workers["w-switch"] = registry.Worker{
+			"name":    "w-switch",
+			"agent":   "agy",
+			"status":  "PROGRESS",
+			"host":    "dev@remote-box",
+			"session": "conv-old",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Options{
+		Home:             home,
+		DisableFSWatch:   true,
+		DisableLifecycle: true,
+		DisableRemoteMux: true,
+	})
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	// 1. Seed cache for conv-old with steps, subtasks, initial_md.
+	d.remoteInspectorCmdFn = func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error) {
+		return &remote.MuxFrame{
+			OK: true,
+			Payload: map[string]any{
+				"steps": []map[string]any{
+					{"status": "done", "title": "Old Step"},
+				},
+				"subtasks": []map[string]any{
+					{"id": "sub-old", "title": "Old Subtask", "kind": "background_task", "status": "done", "engine": "agy"},
+				},
+				"initial_md": "# 旧任务标题\n\n旧任务描述\n",
+			},
+		}, nil
+	}
+
+	resp, raw := doHTTP(t, "GET", d.URL()+"/api/sessions/w-switch/inspector", d.Token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("1st GET inspector: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// Simulate an active failure backoff on conv-old to ensure session switch bypasses it.
+	d.remoteInspectorMu.Lock()
+	oldEntry := d.remoteInspectorCache["w-switch"]
+	if oldEntry == nil || oldEntry.sessionID != "conv-old" {
+		d.remoteInspectorMu.Unlock()
+		t.Fatalf("expected cache entry for conv-old, got %+v", oldEntry)
+	}
+	oldEntry.failures = 3
+	oldEntry.failUntil = time.Now().Add(time.Minute)
+	d.remoteInspectorMu.Unlock()
+
+	// 2. Switch same-named worker to conv-new (and remove local steps.json from old run).
+	_ = os.Remove(filepath.Join(wDir, "steps.json"))
+	if err := reg.Update(func(r *registry.Registry) error {
+		r.Workers["w-switch"]["session"] = "conv-new"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawNeedInitial atomic.Bool
+	var newCalls atomic.Int32
+	d.remoteInspectorCmdFn = func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error) {
+		newCalls.Add(1)
+		if params["session_id"] != "conv-new" {
+			t.Errorf("expected session_id=conv-new, got %v", params["session_id"])
+		}
+		if b, _ := params["need_initial"].(bool); b {
+			sawNeedInitial.Store(true)
+		}
+		// New session only has a fresh initial_md; steps/subtasks are empty so old ones must NOT leak.
+		return &remote.MuxFrame{
+			OK: true,
+			Payload: map[string]any{
+				"initial_md": "# 新任务标题\n\n新任务描述\n",
+			},
+		}, nil
+	}
+
+	resp2, raw2 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-switch/inspector", d.Token, nil, nil)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("2nd GET inspector after session switch: %d %s", resp2.StatusCode, string(raw2))
+	}
+	if newCalls.Load() != 1 {
+		t.Fatalf("expected session switch to bypass old backoff and query remote once, got %d calls", newCalls.Load())
+	}
+	if !sawNeedInitial.Load() {
+		t.Fatalf("expected session switch to reset alreadyHasInitial and send need_initial=true")
+	}
+	var insp2 map[string]any
+	if err := json.Unmarshal(raw2, &insp2); err != nil {
+		t.Fatal(err)
+	}
+	goal2, _ := insp2["goal"].(map[string]any)
+	if goal2 == nil || goal2["title"] != "新任务标题" {
+		t.Fatalf("expected new goal title, got %+v", insp2["goal"])
+	}
+	if steps2, _ := insp2["steps"].([]any); len(steps2) != 0 {
+		t.Fatalf("expected old steps cleared on session switch, got %+v", insp2["steps"])
+	}
+	if subtasks2, _ := insp2["subtasks"].([]any); len(subtasks2) != 0 {
+		t.Fatalf("expected old subtasks cleared on session switch, got %+v", insp2["subtasks"])
+	}
+
+	// 3. Switch to conv-fail where remote RPC fails: old conv-new initial_md must not leak, and failures resets to 1.
+	if err := reg.Update(func(r *registry.Registry) error {
+		r.Workers["w-switch"]["session"] = "conv-fail"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.remoteInspectorMu.Lock()
+	d.remoteInspectorCache["w-switch"].failures = 4
+	d.remoteInspectorCache["w-switch"].failUntil = time.Now().Add(time.Minute)
+	d.remoteInspectorMu.Unlock()
+
+	d.remoteInspectorCmdFn = func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error) {
+		return &remote.MuxFrame{OK: false, Error: "remote timeout"}, nil
+	}
+	resp3, raw3 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-switch/inspector", d.Token, nil, nil)
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("3rd GET inspector: %d %s", resp3.StatusCode, string(raw3))
+	}
+	var insp3 map[string]any
+	if err := json.Unmarshal(raw3, &insp3); err != nil {
+		t.Fatal(err)
+	}
+	if insp3["goal"] != nil {
+		t.Fatalf("expected no stale goal leaked on failed fetch after session switch, got %+v", insp3["goal"])
+	}
+	d.remoteInspectorMu.Lock()
+	failEntry := d.remoteInspectorCache["w-switch"]
+	if failEntry == nil || failEntry.sessionID != "conv-fail" || failEntry.failures != 1 || failEntry.initialMD != "" || failEntry.hasInitial {
+		d.remoteInspectorMu.Unlock()
+		t.Fatalf("expected reset cache entry with failures=1 for conv-fail, got %+v", failEntry)
+	}
+	d.remoteInspectorMu.Unlock()
+
+	// 4. Worker close must delete the remoteInspectorCache entry.
+	respClose, rawClose := doHTTP(t, "POST", d.URL()+"/api/sessions/w-switch/control", d.Token, map[string]any{
+		"action": "close",
+	}, nil)
+	if respClose.StatusCode != http.StatusOK {
+		t.Fatalf("POST close: %d %s", respClose.StatusCode, string(rawClose))
+	}
+	d.remoteInspectorMu.Lock()
+	_, stillCached := d.remoteInspectorCache["w-switch"]
+	d.remoteInspectorMu.Unlock()
+	if stillCached {
+		t.Fatalf("expected worker close to delete remoteInspectorCache entry")
+	}
+}
+
+func TestRemoteInspectorDynamicTTLAndNewerLocalSteps(t *testing.T) {
+	home := t.TempDir()
+	wDir := filepath.Join(home, "workers", "w-ttl")
+	if err := os.MkdirAll(wDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := registry.New(home)
+	if err := reg.Update(func(r *registry.Registry) error {
+		r.Workers["w-ttl"] = registry.Worker{
+			"name":    "w-ttl",
+			"agent":   "agy",
+			"status":  "DONE",
+			"host":    "dev@remote-box",
+			"session": "conv-ttl-1",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Options{
+		Home:             home,
+		DisableFSWatch:   true,
+		DisableLifecycle: true,
+		DisableRemoteMux: true,
+	})
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	var calls atomic.Int32
+	d.remoteInspectorCmdFn = func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error) {
+		n := calls.Add(1)
+		title := "Remote Step v1"
+		if n >= 2 {
+			title = "Remote Step v2"
+		}
+		return &remote.MuxFrame{
+			OK: true,
+			Payload: map[string]any{
+				"steps": []map[string]any{
+					{"status": "in_progress", "title": title},
+				},
+				"initial_md": "# 动态 TTL 验证\n",
+			},
+		}, nil
+	}
+
+	// 1. Initial fetch while DONE (idle).
+	resp1, raw1 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-ttl/inspector", d.Token, nil, nil)
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("1st GET inspector: %d %s", resp1.StatusCode, string(raw1))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 remote call, got %d", calls.Load())
+	}
+
+	// Backdate fetchedAt to 10s ago: still fresh under idle 60s TTL, expired under active 5s TTL.
+	tenSecAgo := time.Now().Add(-10 * time.Second)
+	d.remoteInspectorMu.Lock()
+	d.remoteInspectorCache["w-ttl"].fetchedAt = tenSecAgo
+	d.remoteInspectorCache["w-ttl"].stepsFetchedAt = tenSecAgo
+	d.remoteInspectorMu.Unlock()
+
+	// Also backdate persisted steps.json so it's not newer than tenSecAgo.
+	stepsPath := filepath.Join(wDir, "steps.json")
+	_ = os.Chtimes(stepsPath, tenSecAgo.Add(-time.Second), tenSecAgo.Add(-time.Second))
+
+	// 2. While still DONE, 10s-old cache is fresh (60s idle TTL) -> no remote call.
+	resp2, raw2 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-ttl/inspector", d.Token, nil, nil)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("2nd GET inspector: %d %s", resp2.StatusCode, string(raw2))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected idle cache hit at 10s age, got %d remote calls", calls.Load())
+	}
+
+	// 3. Worker transitions from DONE -> PROGRESS (active): dynamic 5s TTL immediately expires 10s-old cache!
+	if err := reg.Update(func(r *registry.Registry) error {
+		r.Workers["w-ttl"]["status"] = "PROGRESS"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp3, raw3 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-ttl/inspector", d.Token, nil, nil)
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("3rd GET inspector: %d %s", resp3.StatusCode, string(raw3))
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected active transition to immediately switch to 5s TTL and refresh, got %d calls", calls.Load())
+	}
+	var insp3 map[string]any
+	if err := json.Unmarshal(raw3, &insp3); err != nil {
+		t.Fatal(err)
+	}
+	steps3, _ := insp3["steps"].([]any)
+	if len(steps3) != 1 || steps3[0].(map[string]any)["title"] != "Remote Step v2" {
+		t.Fatalf("expected refreshed Remote Step v2, got %+v", insp3["steps"])
+	}
+
+	// 4. Write a newer local steps.json (ModTime > cached.fetchedAt) -> cached Remote Step v2 must NOT overwrite it.
+	d.remoteInspectorMu.Lock()
+	fetchedAt := d.remoteInspectorCache["w-ttl"].fetchedAt
+	d.remoteInspectorMu.Unlock()
+
+	newerLocal := `[{"status":"done","title":"Local Newer Step"}]` + "\n"
+	if err := os.WriteFile(stepsPath, []byte(newerLocal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newerMT := fetchedAt.Add(2 * time.Second)
+	if err := os.Chtimes(stepsPath, newerMT, newerMT); err != nil {
+		t.Fatal(err)
+	}
+
+	resp4, raw4 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-ttl/inspector", d.Token, nil, nil)
+	if resp4.StatusCode != http.StatusOK {
+		t.Fatalf("4th GET inspector: %d %s", resp4.StatusCode, string(raw4))
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected cache hit (still within 5s TTL), got %d calls", calls.Load())
+	}
+	var insp4 map[string]any
+	if err := json.Unmarshal(raw4, &insp4); err != nil {
+		t.Fatal(err)
+	}
+	steps4, _ := insp4["steps"].([]any)
+	if len(steps4) != 1 || steps4[0].(map[string]any)["title"] != "Local Newer Step" {
+		t.Fatalf("expected newer local steps.json preserved over stale cache, got %+v", insp4["steps"])
+	}
+	goal4, _ := insp4["goal"].(map[string]any)
+	if goal4 == nil || goal4["title"] != "动态 TTL 验证" {
+		t.Fatalf("expected cached remote goal still applied alongside newer local steps, got %+v", insp4["goal"])
+	}
+
+	// 5. Conversely, an older local steps.json (ModTime < cached.fetchedAt) IS overwritten by cached steps.
+	staleLocal := `[{"status":"pending","title":"Local Stale Step"}]` + "\n"
+	if err := os.WriteFile(stepsPath, []byte(staleLocal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	olderMT := fetchedAt.Add(-5 * time.Second)
+	if err := os.Chtimes(stepsPath, olderMT, olderMT); err != nil {
+		t.Fatal(err)
+	}
+
+	resp5, raw5 := doHTTP(t, "GET", d.URL()+"/api/sessions/w-ttl/inspector", d.Token, nil, nil)
+	if resp5.StatusCode != http.StatusOK {
+		t.Fatalf("5th GET inspector: %d %s", resp5.StatusCode, string(raw5))
+	}
+	var insp5 map[string]any
+	if err := json.Unmarshal(raw5, &insp5); err != nil {
+		t.Fatal(err)
+	}
+	steps5, _ := insp5["steps"].([]any)
+	if len(steps5) != 1 || steps5[0].(map[string]any)["title"] != "Remote Step v2" {
+		t.Fatalf("expected cached Remote Step v2 to override older local steps.json, got %+v", insp5["steps"])
+	}
 }

@@ -572,11 +572,11 @@ function applySessionMetricsToServers(
       ...(cur.metrics ?? {}),
       ...metrics,
     },
-    ...(typeof metrics.context_pct === 'number' ? { context_pct: metrics.context_pct } : {}),
-    ...(typeof metrics.context_tokens === 'number' ? { context_tokens: metrics.context_tokens } : {}),
-    ...(typeof metrics.context_window === 'number' ? { context_window: metrics.context_window } : {}),
-    ...(typeof metrics.cache_hit_rate === 'number' ? { cache_hit_rate: metrics.cache_hit_rate } : {}),
-    ...(typeof metrics.tokens_total === 'number' ? { tokens_total: metrics.tokens_total } : {}),
+    ...(Number.isFinite(metrics.context_pct) ? { context_pct: metrics.context_pct } : {}),
+    ...(Number.isFinite(metrics.context_tokens) ? { context_tokens: metrics.context_tokens } : {}),
+    ...(Number.isFinite(metrics.context_window) ? { context_window: metrics.context_window } : {}),
+    ...(Number.isFinite(metrics.cache_hit_rate) ? { cache_hit_rate: metrics.cache_hit_rate } : {}),
+    ...(Number.isFinite(metrics.tokens_total) ? { tokens_total: metrics.tokens_total } : {}),
     ...(metrics.token_breakdown !== undefined ? { token_breakdown: metrics.token_breakdown } : {}),
   });
   if (

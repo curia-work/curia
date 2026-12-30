@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,14 +24,37 @@ const (
 )
 
 type remoteInspectorCacheEntry struct {
-	sessionID  string
-	steps      []transcript.LiveStep
-	subtasks   []transcript.LiveSubtask
-	initialMD  string
-	hasInitial bool
-	expiresAt  time.Time
-	failUntil  time.Time
-	failures   int
+	sessionID      string
+	steps          []transcript.LiveStep
+	subtasks       []transcript.LiveSubtask
+	initialMD      string
+	hasInitial     bool
+	fetchedAt      time.Time
+	stepsFetchedAt time.Time
+	failUntil      time.Time
+	failures       int
+}
+
+func (d *Daemon) clearRemoteInspectorCache(name string) {
+	if d == nil || name == "" {
+		return
+	}
+	d.remoteInspectorMu.Lock()
+	delete(d.remoteInspectorCache, name)
+	d.remoteInspectorMu.Unlock()
+}
+
+func (d *Daemon) localStepsModTime(session string) (time.Time, bool) {
+	if d == nil || d.Home == "" || session == "" ||
+		strings.Contains(session, "..") || strings.ContainsAny(session, `/\`) {
+		return time.Time{}, false
+	}
+	p := filepath.Join(d.Home, "workers", session, "steps.json")
+	lfi, err := os.Lstat(p)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return time.Time{}, false
+	}
+	return lfi.ModTime(), true
 }
 
 func cloneLiveSteps(in []transcript.LiveStep) []transcript.LiveStep {
@@ -112,12 +136,21 @@ func inspectorHasGoalFromInitial(insp map[string]any) bool {
 	return false
 }
 
-func applyCachedRemoteInspector(insp map[string]any, entry *remoteInspectorCacheEntry) {
+func applyCachedRemoteInspector(insp map[string]any, entry *remoteInspectorCacheEntry, localStepsModTime time.Time) {
 	if insp == nil || entry == nil {
 		return
 	}
 	if len(entry.steps) > 0 {
-		insp["steps"] = cloneLiveSteps(entry.steps)
+		stepsAt := entry.stepsFetchedAt
+		if stepsAt.IsZero() {
+			stepsAt = entry.fetchedAt
+		}
+		preserveLocal := inspectorHasSteps(insp) &&
+			!localStepsModTime.IsZero() &&
+			localStepsModTime.After(stepsAt)
+		if !preserveLocal {
+			insp["steps"] = cloneLiveSteps(entry.steps)
+		}
 	}
 	if !inspectorHasSubtasks(insp) && len(entry.subtasks) > 0 {
 		insp["subtasks"] = cloneLiveSubtasks(entry.subtasks)
@@ -178,27 +211,42 @@ func (d *Daemon) enrichInspectorForRemote(ctx context.Context, session string, m
 	}
 	needInitial := !inspectorHasGoalFromInitial(insp)
 	now := time.Now()
+	curTTL := remoteInspectorIdleTTL
+	if lifecycle.IsActiveWorkerStatus(strings.ToUpper(strings.TrimSpace(meta.String("status")))) {
+		curTTL = remoteInspectorActiveTTL
+	}
+	localStepsMT, _ := d.localStepsModTime(session)
 
 	d.remoteInspectorMu.Lock()
 	cached := d.remoteInspectorCache[session]
 	if cached != nil {
-		// Apply whatever valid cached state we already have.
-		var snap remoteInspectorCacheEntry
-		snap = *cached
-		snap.steps = cloneLiveSteps(cached.steps)
-		snap.subtasks = cloneLiveSubtasks(cached.subtasks)
-		sameSession := cached.sessionID == sid
-		fresh := sameSession && now.Before(cached.expiresAt)
-		inBackoff := now.Before(cached.failUntil)
-		alreadyHasInitial := cached.hasInitial
+		sessionChanged := cached.sessionID != "" && cached.sessionID != sid
+		var (
+			snap              remoteInspectorCacheEntry
+			fresh             bool
+			inBackoff         bool
+			alreadyHasInitial bool
+		)
+		if !sessionChanged {
+			// Apply whatever valid cached state we already have for this session.
+			snap = *cached
+			snap.steps = cloneLiveSteps(cached.steps)
+			snap.subtasks = cloneLiveSubtasks(cached.subtasks)
+			sameSession := cached.sessionID == sid
+			fresh = sameSession && !cached.fetchedAt.IsZero() && now.Before(cached.fetchedAt.Add(curTTL))
+			inBackoff = now.Before(cached.failUntil)
+			alreadyHasInitial = cached.hasInitial
+		}
 		d.remoteInspectorMu.Unlock()
 
-		applyCachedRemoteInspector(insp, &snap)
-		if fresh || inBackoff {
-			return
-		}
-		if alreadyHasInitial {
-			needInitial = false
+		if !sessionChanged {
+			applyCachedRemoteInspector(insp, &snap, localStepsMT)
+			if fresh || inBackoff {
+				return
+			}
+			if alreadyHasInitial {
+				needInitial = false
+			}
 		}
 	} else {
 		d.remoteInspectorMu.Unlock()
@@ -261,11 +309,6 @@ func (d *Daemon) enrichInspectorForRemote(ctx context.Context, session string, m
 		}
 	}
 
-	ttl := remoteInspectorIdleTTL
-	if lifecycle.IsActiveWorkerStatus(strings.ToUpper(strings.TrimSpace(meta.String("status")))) {
-		ttl = remoteInspectorActiveTTL
-	}
-
 	d.remoteInspectorMu.Lock()
 	if d.remoteInspectorCache == nil {
 		d.remoteInspectorCache = map[string]*remoteInspectorCacheEntry{}
@@ -274,6 +317,16 @@ func (d *Daemon) enrichInspectorForRemote(ctx context.Context, session string, m
 	if entry == nil {
 		entry = &remoteInspectorCacheEntry{}
 		d.remoteInspectorCache[session] = entry
+	}
+	if entry.sessionID != "" && entry.sessionID != sid {
+		entry.steps = nil
+		entry.subtasks = nil
+		entry.initialMD = ""
+		entry.hasInitial = false
+		entry.fetchedAt = time.Time{}
+		entry.stepsFetchedAt = time.Time{}
+		entry.failures = 0
+		entry.failUntil = time.Time{}
 	}
 	entry.sessionID = sid
 	if callFailed {
@@ -286,9 +339,10 @@ func (d *Daemon) enrichInspectorForRemote(ctx context.Context, session string, m
 	} else {
 		entry.failures = 0
 		entry.failUntil = time.Time{}
-		entry.expiresAt = now.Add(ttl)
+		entry.fetchedAt = now
 		if len(fetchedSteps) > 0 {
 			entry.steps = cloneLiveSteps(fetchedSteps)
+			entry.stepsFetchedAt = now
 		}
 		if len(fetchedSubtasks) > 0 {
 			entry.subtasks = cloneLiveSubtasks(fetchedSubtasks)
@@ -306,8 +360,8 @@ func (d *Daemon) enrichInspectorForRemote(ctx context.Context, session string, m
 	snap.subtasks = cloneLiveSubtasks(entry.subtasks)
 	d.remoteInspectorMu.Unlock()
 
+	applyCachedRemoteInspector(insp, &snap, localStepsMT)
 	if len(fetchedSteps) > 0 {
 		d.persistRemoteStepsCache(session, fetchedSteps)
 	}
-	applyCachedRemoteInspector(insp, &snap)
 }
