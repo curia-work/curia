@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/secretary"
@@ -92,7 +93,30 @@ func runStart(args []string) int {
 		return 2
 	}
 
-	ctrl := secretary.NewController(config.DefaultHome())
+	home := config.DefaultHome()
+	if opts.Detach && (opts.New || opts.Restart) && os.Getenv("CURIA_SKIP_START_UDS") != "1" {
+		hostMode := strings.ToLower(strings.TrimSpace(opts.Host))
+		if hostMode == "" {
+			hostMode = strings.ToLower(strings.TrimSpace(config.Load(home).Host))
+		}
+		if hostMode != "daemon" {
+			params := map[string]any{
+				"new":             opts.New,
+				"restart":         opts.Restart,
+				"detach":          true,
+				"secretary_agent": opts.SecretaryAgent,
+				"host":            opts.Host,
+			}
+			if len(opts.ExtraArgs) > 0 {
+				params["extra_args"] = opts.ExtraArgs
+			}
+			if resp, ok := tryUDSWithTimeout(home, "secretary.start", params, 45*time.Second); ok {
+				return emitUDSResult(resp)
+			}
+		}
+	}
+
+	ctrl := secretary.NewController(home)
 	if err := ctrl.Start(opts); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

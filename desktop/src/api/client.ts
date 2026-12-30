@@ -406,6 +406,11 @@ export interface DaemonClient {
     onEvent: (event: WsEventMessage) => void,
     onStatusChange?: (connected: boolean) => void,
   ): () => void;
+  reconnectNow?(override?: {
+    baseUrl?: string;
+    wsBaseUrl?: string;
+    token?: string;
+  }): void;
   openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle;
   listShells?(): Promise<ShellListResponse>;
   createShell?(req?: CreateShellRequest): Promise<ShellCreateResponse>;
@@ -703,6 +708,7 @@ export class HttpDaemonClient implements DaemonClient {
   private baseUrl: string;
   private wsBaseUrl: string;
   private token: string;
+  private activeReconnectNow: ((forceReplace?: boolean) => void) | null = null;
 
   constructor(params: {
     serverId: string;
@@ -1087,6 +1093,36 @@ export class HttpDaemonClient implements DaemonClient {
     );
   }
 
+  reconnectNow(override?: {
+    baseUrl?: string;
+    wsBaseUrl?: string;
+    token?: string;
+  }): void {
+    let endpointChanged = false;
+    if (override?.baseUrl) {
+      const nextBase = override.baseUrl.replace(/\/+$/, '');
+      const nextWs = (
+        override.wsBaseUrl || nextBase.replace(/^http/i, 'ws')
+      ).replace(/\/+$/, '');
+      if (nextBase !== this.baseUrl || nextWs !== this.wsBaseUrl) {
+        this.baseUrl = nextBase;
+        this.wsBaseUrl = nextWs;
+        endpointChanged = true;
+      }
+    } else if (override?.wsBaseUrl) {
+      const nextWs = override.wsBaseUrl.replace(/\/+$/, '');
+      if (nextWs !== this.wsBaseUrl) {
+        this.wsBaseUrl = nextWs;
+        endpointChanged = true;
+      }
+    }
+    if (override?.token !== undefined && override.token !== this.token) {
+      this.token = override.token;
+      endpointChanged = true;
+    }
+    this.activeReconnectNow?.(endpointChanged);
+  }
+
   subscribeEvents(
     onEvent: (event: WsEventMessage) => void,
     onStatusChange?: (connected: boolean) => void,
@@ -1094,31 +1130,81 @@ export class HttpDaemonClient implements DaemonClient {
     let closed = false;
     let ws: WebSocket | null = null;
     let sinceId = '';
+    let lastDaemonInstanceId = '';
     let retryMs = 1000;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
+    const scheduleReconnect = () => {
+      if (closed) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        retryMs = Math.min(retryMs * 1.8, 15000);
+        connect();
+      }, retryMs);
+    };
+
     const connect = () => {
       if (closed) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       const qs = new URLSearchParams();
       if (sinceId) qs.set('since_id', sinceId);
       if (this.token) qs.set('token', this.token);
       const url = `${this.wsBaseUrl}/ws/events?${qs.toString()}`;
 
+      let sock: WebSocket;
       try {
-        ws = new WebSocket(url);
+        sock = new WebSocket(url);
       } catch {
+        onStatusChange?.(false);
         scheduleReconnect();
         return;
       }
+      ws = sock;
+      let sockClosed = false;
 
-      ws.onopen = () => {
+      sock.onopen = () => {
+        if (closed || ws !== sock) return;
         retryMs = 1000;
         onStatusChange?.(true);
       };
 
-      ws.onmessage = (ev) => {
+      sock.onmessage = (ev) => {
+        if (closed || ws !== sock) return;
         try {
           const parsed = JSON.parse(String(ev.data)) as WsEventMessage;
+          if (parsed.type === 'hello') {
+            const payload =
+              parsed.payload && typeof parsed.payload === 'object'
+                ? (parsed.payload as Record<string, unknown>)
+                : null;
+            const incomingInstanceId =
+              typeof payload?.daemon_instance_id === 'string'
+                ? payload.daemon_instance_id.trim()
+                : '';
+            const isReset = payload?.reset === true;
+            const instanceChanged = Boolean(
+              lastDaemonInstanceId &&
+                incomingInstanceId &&
+                incomingInstanceId !== lastDaemonInstanceId,
+            );
+            if (incomingInstanceId) {
+              lastDaemonInstanceId = incomingInstanceId;
+            }
+            if (isReset || instanceChanged) {
+              sinceId = '';
+            } else if (parsed.id !== undefined) {
+              sinceId = String(parsed.id);
+            }
+            onEvent(parsed);
+            return;
+          }
           if (parsed.id !== undefined) {
             sinceId = String(parsed.id);
           }
@@ -1128,30 +1214,66 @@ export class HttpDaemonClient implements DaemonClient {
         }
       };
 
-      ws.onclose = () => {
+      sock.onclose = () => {
+        if (sockClosed) return;
+        sockClosed = true;
+        if (closed || ws !== sock) return;
+        ws = null;
         onStatusChange?.(false);
-        if (!closed) scheduleReconnect();
+        scheduleReconnect();
       };
 
-      ws.onerror = () => {
-        ws?.close();
+      sock.onerror = () => {
+        if (closed || ws !== sock) return;
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
       };
     };
 
-    const scheduleReconnect = () => {
+    const triggerReconnectNow = (forceReplace = false) => {
       if (closed) return;
-      timer = setTimeout(() => {
-        retryMs = Math.min(retryMs * 1.8, 15000);
-        connect();
-      }, retryMs);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      retryMs = 1000;
+      sinceId = '';
+      if (ws) {
+        const cur = ws;
+        if (
+          !forceReplace &&
+          (cur.readyState === WebSocket.OPEN || cur.readyState === WebSocket.CONNECTING)
+        ) {
+          return;
+        }
+        ws = null;
+        try {
+          cur.close();
+        } catch {
+          // ignore
+        }
+      }
+      connect();
     };
 
+    this.activeReconnectNow = triggerReconnectNow;
     connect();
 
     return () => {
       closed = true;
-      if (timer) clearTimeout(timer);
-      ws?.close();
+      if (this.activeReconnectNow === triggerReconnectNow) {
+        this.activeReconnectNow = null;
+      }
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const cur = ws;
+      ws = null;
+      cur?.close();
     };
   }
 
