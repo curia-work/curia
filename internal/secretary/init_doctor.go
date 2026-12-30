@@ -17,6 +17,7 @@ import (
 	"github.com/curia-work/curia/internal/daemon"
 	"github.com/curia-work/curia/internal/plugins"
 	"github.com/curia-work/curia/internal/util"
+	"github.com/curia-work/curia/prompts"
 )
 
 const initStateFile = "init-state.json"
@@ -421,6 +422,7 @@ type DoctorReport struct {
 	Tools          map[string]any     `json:"tools"`
 	Agents         map[string]any     `json:"agents"`
 	Plugins        map[string]any     `json:"plugins"`
+	Prompts        map[string]any     `json:"prompts,omitempty"`
 	Daemon         map[string]any     `json:"daemon"`
 	WorkspaceTrust map[string]any     `json:"workspace_trust"`
 	DiskHygiene    *DiskHygieneReport `json:"disk_hygiene,omitempty"`
@@ -546,7 +548,42 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 		}
 	}
 
-	ok := homeStatus != "error" && cfgStatus != "error" && workStatus != "error"
+	// Built-in / override prompt templates check (read-only).
+	promptsDir := c.FindPromptsDir()
+	secPrompt := prompts.Resolve(c.Home, promptsDir, "secretary.md")
+	overrideDir := filepath.Join(c.Home, "prompts")
+	renderedPromptPath := filepath.Join(c.Home, "secretary-prompt.md")
+	renderedExists := false
+	renderedBytes := 0
+	renderedDegraded := false
+	if b, err := os.ReadFile(renderedPromptPath); err == nil {
+		renderedExists = true
+		renderedBytes = len(b)
+		renderedDegraded = isDegradedSecretaryPrompt(string(b))
+	}
+	_, hbLoaded := config.ReadPersonalHandbook(c.Home)
+	promptsStatus := "ok"
+	if !secPrompt.OK() {
+		promptsStatus = "error"
+	} else if renderedDegraded {
+		promptsStatus = "warn"
+	}
+	promptsInfo := map[string]any{
+		"status":            promptsStatus,
+		"source":            string(secPrompt.Source),
+		"path":              secPrompt.Path,
+		"bytes":             len(secPrompt.Content),
+		"home_override_dir": overrideDir,
+		"embedded_count":    len(prompts.EmbeddedNames()),
+		"handbook_path":     config.PersonalHandbookPath(c.Home),
+		"handbook_loaded":   hbLoaded,
+		"rendered_path":     renderedPromptPath,
+		"rendered_exists":   renderedExists,
+		"rendered_bytes":    renderedBytes,
+		"rendered_degraded": renderedDegraded,
+	}
+
+	ok := homeStatus != "error" && cfgStatus != "error" && workStatus != "error" && promptsStatus != "error"
 	ready := ok && homeStatus == "ok" && workStatus == "ok"
 
 	cfgReport := map[string]any{
@@ -581,6 +618,7 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 		Tools:   tools,
 		Agents:  agentInfo,
 		Plugins: pluginsInfo,
+		Prompts: promptsInfo,
 		Daemon:  daemonInfo,
 		WorkspaceTrust: map[string]any{
 			"work_dir":          workResolved,
@@ -620,6 +658,31 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 		}
 	}
 	fmt.Fprintf(c.out(), "  [info ] plugins: %d installed (%s)\n", len(discovered), filepath.Join(c.Home, "plugins"))
+	switch secPrompt.Source {
+	case prompts.SourceHomeOverride:
+		fmt.Fprintf(c.out(), "  [ok   ] prompts: %s\n", cfg.Tr(
+			fmt.Sprintf("用户覆盖（%s，%d B）", secPrompt.Path, len(secPrompt.Content)),
+			fmt.Sprintf("user override (%s, %d B)", secPrompt.Path, len(secPrompt.Content)),
+		))
+	case prompts.SourcePromptsDir:
+		fmt.Fprintf(c.out(), "  [ok   ] prompts: %s\n", cfg.Tr(
+			fmt.Sprintf("目录加载（%s，%d B）", secPrompt.Path, len(secPrompt.Content)),
+			fmt.Sprintf("prompts dir (%s, %d B)", secPrompt.Path, len(secPrompt.Content)),
+		))
+	case prompts.SourceEmbedded:
+		fmt.Fprintf(c.out(), "  [ok   ] prompts: %s\n", cfg.Tr(
+			fmt.Sprintf("内置内嵌（secretary.md: %d B；可放覆盖文件至 %s）", len(secPrompt.Content), overrideDir),
+			fmt.Sprintf("embedded built-in (secretary.md: %d B; local overrides dir: %s)", len(secPrompt.Content), overrideDir),
+		))
+	default:
+		fmt.Fprintf(c.out(), "  [error] prompts: %s\n", cfg.Tr("无法加载 secretary.md 工作手册", "failed to load secretary.md work manual"))
+	}
+	if renderedDegraded {
+		fmt.Fprintf(c.out(), "  [warn ] secretary-prompt.md: %s\n", cfg.Tr(
+			fmt.Sprintf("仅 %d B（疑似旧版空壳降级产物），请重启秘书以用完整工作手册重新渲染", renderedBytes),
+			fmt.Sprintf("only %d B (looks like a degraded hollow prompt from an older build); restart secretary to re-render full manual", renderedBytes),
+		))
+	}
 	fmt.Fprintln(c.out(), cfg.Tr("\n工作区父目录信任引导状态：", "\nWorkspace parent trust onboarding:"))
 	for _, spec := range workspaceTrustCLIs {
 		info := trustCLIs[spec.Name].(map[string]any)
@@ -661,6 +724,14 @@ func (c *Controller) Doctor(asJSON bool) (*DoctorReport, error) {
 		fmt.Fprintln(c.out(), cfg.Tr("\n结果：READY", "\nResult: READY"))
 	}
 	return report, nil
+}
+
+func isDegradedSecretaryPrompt(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return true
+	}
+	return len(content) < 1024 && strings.HasPrefix(trimmed, "# Curia Secretary")
 }
 
 func statusMark(s string) string {
