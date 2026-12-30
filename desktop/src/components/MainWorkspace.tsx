@@ -224,8 +224,10 @@ export const MainWorkspace: React.FC = React.memo(() => {
   const tuiCapsuleClass = (() => {
     if (effectiveSessionStatus === 'exited') return 'exited';
     if (effectiveSessionStatus === 'starting') return 'starting';
+    if (tui?.status === 'tool_running') return 'tool';
     return tui?.status || 'idle';
   })();
+  const showTuiCapsule = tuiCapsuleClass !== 'idle';
 
   const tuiStatusLabel = (() => {
     if (effectiveSessionStatus === 'exited') return t('status.exited');
@@ -233,7 +235,7 @@ export const MainWorkspace: React.FC = React.memo(() => {
     if (!tui) return t('topbar.tuiIdle');
     if (tui.status === 'waiting_permission') return t('topbar.tuiWaitingPermission');
     if (tui.status === 'thinking') return t('topbar.tuiThinking');
-    if (tui.status === 'tool') return t('topbar.tuiTool');
+    if (tui.status === 'tool' || tui.status === 'tool_running') return t('topbar.tuiTool');
     if (tui.status === 'streaming') return t('topbar.tuiStreaming');
     if (tui.status === 'error') return t('topbar.tuiError');
     return t('topbar.tuiIdle');
@@ -566,16 +568,18 @@ export const MainWorkspace: React.FC = React.memo(() => {
             )}
           </nav>
 
-          {/* Compact single-line status indicator */}
-          <div
-            className={`tui-capsule ${tuiCapsuleClass}`}
-            data-testid="topbar-status-capsule"
-            data-status={tuiCapsuleClass}
-            title={tuiTooltip}
-          >
-            <span className="tui-dot" aria-hidden="true" />
-            <span>{tuiStatusLabel}</span>
-          </div>
+          {/* Compact single-line status indicator (hidden when idle) */}
+          {showTuiCapsule && (
+            <div
+              className={`tui-capsule ${tuiCapsuleClass}`}
+              data-testid="topbar-status-capsule"
+              data-status={tuiCapsuleClass}
+              title={tuiTooltip}
+            >
+              <span className="tui-dot" aria-hidden="true" />
+              <span>{tuiStatusLabel}</span>
+            </div>
+          )}
 
           {(hasCtxPct || hasCacheHit) && (
             <div

@@ -554,4 +554,161 @@ describe('/context local interception & Topbar Context Usage Popover', () => {
       within(screen.getByTestId('composer-slash-menu')).getByText('/context'),
     ).toBeInTheDocument();
   });
+
+  it('hides the topbar status capsule when idle and shows it for active/non-idle states', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    act(() => {
+      seedWorkbench({ activeSession: 'secretary', secMetrics: true });
+    });
+
+    // Idle (explicit tui_state.status === 'idle') -> hidden
+    expect(screen.queryByTestId('topbar-status-capsule')).not.toBeInTheDocument();
+
+    const secKey = sessionCacheKey('local', 'secretary');
+
+    // Idle with missing tui_state -> also hidden
+    act(() => {
+      useWorkbenchStore.setState({
+        turnsCache: {},
+      });
+    });
+    expect(screen.queryByTestId('topbar-status-capsule')).not.toBeInTheDocument();
+
+    // Thinking -> visible
+    act(() => {
+      useWorkbenchStore.setState({
+        turnsCache: {
+          [secKey]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'thinking' },
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute(
+      'data-status',
+      'thinking',
+    );
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('思考中');
+
+    // Tool / Streaming -> visible
+    act(() => {
+      useWorkbenchStore.setState({
+        turnsCache: {
+          [secKey]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'tool', active_tool: 'run_command' },
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute(
+      'data-status',
+      'tool',
+    );
+
+    act(() => {
+      useWorkbenchStore.setState({
+        turnsCache: {
+          [secKey]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'streaming' },
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute(
+      'data-status',
+      'streaming',
+    );
+
+    // Waiting permission -> visible
+    act(() => {
+      useWorkbenchStore.setState({
+        turnsCache: {
+          [secKey]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'waiting_permission' },
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute(
+      'data-status',
+      'waiting_permission',
+    );
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('待审批');
+
+    // Starting -> visible
+    act(() => {
+      const cur = useWorkbenchStore.getState().servers.local;
+      useWorkbenchStore.setState({
+        turnsCache: {
+          [secKey]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'idle' },
+          },
+        },
+        servers: {
+          local: {
+            ...cur,
+            state: {
+              ...cur.state!,
+              sessions: cur.state!.sessions.map((s) =>
+                s.name === 'secretary' ? { ...s, status: 'starting' as const } : s,
+              ),
+            },
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute(
+      'data-status',
+      'starting',
+    );
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('启动中');
+
+    // Exited -> visible
+    act(() => {
+      const cur = useWorkbenchStore.getState().servers.local;
+      useWorkbenchStore.setState({
+        turnsCache: {
+          [secKey]: {
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'idle' },
+          },
+        },
+        servers: {
+          local: {
+            ...cur,
+            state: {
+              ...cur.state!,
+              sessions: cur.state!.sessions.map((s) =>
+                s.name === 'secretary' ? { ...s, status: 'exited' as const } : s,
+              ),
+            },
+          },
+        },
+      });
+    });
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute(
+      'data-status',
+      'exited',
+    );
+    expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('已退出');
+  });
 });
