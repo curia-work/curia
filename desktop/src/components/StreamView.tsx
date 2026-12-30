@@ -60,6 +60,7 @@ import {
   sessionCacheKey,
   shouldShowThinkingBubble,
   useWorkbenchStore,
+  type LocalContextCardEntry,
   type PendingOutgoingMessage,
 } from '../store/workbenchStore';
 import type { ReviewItem, SessionStatus, Turn, TurnBlock, UploadedAttachment } from '../types/protocol';
@@ -69,6 +70,7 @@ import {
   type ExtractedChoiceSet,
 } from '../utils/choiceExtractor';
 import { HighlightedCodeBlock, MarkdownRenderer, parseFencedCodeBlock } from './MarkdownRenderer';
+import { LocalContextCard } from './LocalContextCard';
 import {
   SelectionAnnotationOverlay,
   type PendingSelection,
@@ -84,6 +86,7 @@ const EMPTY_REVIEW_ITEMS: ReviewItem[] = [];
 const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set<number>();
 const EMPTY_TOOL_CALLS: NonNullable<TurnBlock['tool_calls']> = [];
 const EMPTY_PENDING_OUTGOING: PendingOutgoingMessage[] = [];
+const EMPTY_LOCAL_CONTEXT_CARDS: LocalContextCardEntry[] = [];
 const PARSED_REPLY_QUOTE_CACHE = new WeakMap<Turn, ParsedReplyQuoteMessage | null>();
 
 function getCachedParsedReplyQuote(turn: Turn): ParsedReplyQuoteMessage | null {
@@ -1608,12 +1611,18 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     uploadAttachment,
     setReplyTarget,
     syncActiveSessionTurns,
+    setContextPopoverOpen,
+    fetchSessionContext,
+    dismissLocalContextCard,
   } = useWorkbenchStore(
     useShallow((s) => ({
       sendMessage: s.sendMessage,
       uploadAttachment: s.uploadAttachment,
       setReplyTarget: s.setReplyTarget,
       syncActiveSessionTurns: s.syncActiveSessionTurns,
+      setContextPopoverOpen: s.setContextPopoverOpen,
+      fetchSessionContext: s.fetchSessionContext,
+      dismissLocalContextCard: s.dismissLocalContextCard,
     })),
   );
   const sessionKey = sessionCacheKey(serverId, sessionName);
@@ -1666,6 +1675,9 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const hasLiveStreamPreview = Boolean(liveStreamPreview);
   const pendingOutgoing = useWorkbenchStore(
     (s) => s.pendingOutgoingBySession[sessionKey] ?? EMPTY_PENDING_OUTGOING,
+  );
+  const localContextCards = useWorkbenchStore(
+    (s) => s.localContextCardsBySession[sessionKey] ?? EMPTY_LOCAL_CONTEXT_CARDS,
   );
 
   // Active-only lightweight settle poll: while the thinking bubble or live preview is displayed,
@@ -1730,6 +1742,9 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   turnsRef.current = turns;
   const prevPendingIdsRef = useRef<string[]>(
     pendingOutgoing.map((p) => p.clientId),
+  );
+  const prevLocalCtxIdsRef = useRef<string[]>(
+    localContextCards.map((c) => c.id),
   );
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
@@ -2070,7 +2085,14 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     prevShowThinkingRef.current = showThinking;
     prevLiveStreamRef.current = liveStreamPreview;
     prevPendingIdsRef.current = pendingOutgoing.map((p) => p.clientId);
-    if (turns.length === 0 && pendingOutgoing.length === 0 && !showThinking && !liveStreamPreview) {
+    prevLocalCtxIdsRef.current = localContextCards.map((c) => c.id);
+    if (
+      turns.length === 0 &&
+      pendingOutgoing.length === 0 &&
+      localContextCards.length === 0 &&
+      !showThinking &&
+      !liveStreamPreview
+    ) {
       initialScrolledSessionRef.current = null;
     }
   }, [sessionKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2097,16 +2119,22 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     const hasNewPendingOutgoing = pendingOutgoing.some(
       (p) => !prevPendingSet.has(p.clientId),
     );
+    const prevLocalCtxSet = new Set(prevLocalCtxIdsRef.current);
+    const hasNewLocalCtxCard = localContextCards.some(
+      (c) => !prevLocalCtxSet.has(c.id),
+    );
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
     prevLiveStreamRef.current = liveStreamPreview;
     prevPendingIdsRef.current = pendingOutgoing.map((p) => p.clientId);
+    prevLocalCtxIdsRef.current = localContextCards.map((c) => c.id);
 
     const el = scrollPaneRef.current;
     if (
       !el ||
       (turns.length === 0 &&
         pendingOutgoing.length === 0 &&
+        localContextCards.length === 0 &&
         !showThinking &&
         !liveStreamPreview)
     ) {
@@ -2121,8 +2149,8 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
       return;
     }
 
-    // Always scroll to bottom immediately when the user just sent a new message
-    if (hasNewPendingOutgoing) {
+    // Always scroll to bottom immediately when the user just sent a new message or ran /context
+    if (hasNewPendingOutgoing || hasNewLocalCtxCard) {
       el.scrollTop = el.scrollHeight;
       isNearBottomRef.current = true;
       setShowJumpBottom(false);
@@ -2149,7 +2177,15 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     } else if (turnsChanged || (liveStreamChanged && Boolean(liveStreamPreview))) {
       setShowJumpBottom(true);
     }
-  }, [sessionKey, turns, pendingOutgoing, showThinking, liveStreamPreview, pendingSelection]);
+  }, [
+    sessionKey,
+    turns,
+    pendingOutgoing,
+    localContextCards,
+    showThinking,
+    liveStreamPreview,
+    pendingSelection,
+  ]);
 
   // Apply Chromium CSS Custom Highlights API (zero DOM mutation)
   useEffect(() => {
@@ -2297,7 +2333,11 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
       >
-        {visibleTurns.length === 0 && pendingOutgoing.length === 0 && !showThinking && !liveStreamPreview ? (
+        {visibleTurns.length === 0 &&
+        pendingOutgoing.length === 0 &&
+        localContextCards.length === 0 &&
+        !showThinking &&
+        !liveStreamPreview ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
@@ -2386,6 +2426,20 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
                 visibleTurns={visibleTurns}
                 onJumpToTurn={handleJumpToTurn}
                 onPreviewImage={handlePreviewImage}
+              />
+            ))}
+
+            {localContextCards.map((entry) => (
+              <LocalContextCard
+                key={entry.id}
+                entry={entry}
+                onInspectPopover={() => {
+                  setContextPopoverOpen(true);
+                  void fetchSessionContext(serverId, sessionName);
+                }}
+                onDismiss={() =>
+                  dismissLocalContextCard(serverId, sessionName, entry.id)
+                }
               />
             ))}
 

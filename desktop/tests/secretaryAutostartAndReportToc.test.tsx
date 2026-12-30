@@ -152,8 +152,7 @@ describe('Secretary EXITED / STARTING status & autostart feedback UX', () => {
       });
     });
 
-    expect(screen.getByTestId('topbar-status-capsule')).toHaveAttribute('data-status', 'idle');
-    expect(screen.getByTestId('topbar-status-capsule')).toHaveTextContent('待命');
+    expect(screen.queryByTestId('topbar-status-capsule')).not.toBeInTheDocument();
     expect(within(pinnedSec).queryByTestId('session-status-badge')).not.toBeInTheDocument();
   });
 

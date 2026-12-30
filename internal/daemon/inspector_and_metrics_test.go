@@ -594,3 +594,124 @@ func TestRemoteInspectorDynamicTTLAndNewerLocalSteps(t *testing.T) {
 		t.Fatalf("expected cached Remote Step v2 to override older local steps.json, got %+v", insp5["steps"])
 	}
 }
+
+func TestSessionContextEndpointRealMetricsEmptyAndAuth(t *testing.T) {
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, "claude-cfg")
+	projDir := filepath.Join(claudeDir, "projects", "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+
+	line := `{"type":"assistant","timestamp":"2026-12-30T07:00:00Z","message":{"id":"msg-ctx-1","model":"claude-sonnet-4-6","usage":{"input_tokens":10000,"cache_creation_input_tokens":6000,"cache_creation":{"ephemeral_5m_input_tokens":4000,"ephemeral_1h_input_tokens":2000},"cache_read_input_tokens":84000,"output_tokens":2000}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, "worker-ctx-sid.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := registry.New(home)
+	if err := reg.Update(func(r *registry.Registry) error {
+		r.Workers["w-metrics"] = registry.Worker{
+			"name":    "w-metrics",
+			"agent":   "claude",
+			"model":   "claude-sonnet-4-6",
+			"status":  "PROGRESS",
+			"session": "worker-ctx-sid",
+		}
+		r.Workers["w-empty"] = registry.Worker{
+			"name":   "w-empty",
+			"agent":  "agy",
+			"model":  "gemini-4-neon-high",
+			"status": "STARTING",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Options{
+		Home:             home,
+		DisableFSWatch:   true,
+		DisableLifecycle: true,
+		DisableRemoteMux: true,
+	})
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	// 1. Unauthorized request -> 401
+	unauthResp, _ := doHTTP(t, "GET", d.URL()+"/api/sessions/w-metrics/context", "", nil, nil)
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauthResp.StatusCode)
+	}
+
+	// 2. Worker with real Claude JSONL usage -> full metrics, remaining tokens, 5m/1h split, cost, session_id
+	resp, raw := doHTTP(t, "GET", d.URL()+"/api/sessions/w-metrics/context", d.Token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /context w-metrics: %d %s", resp.StatusCode, string(raw))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["ok"] != true || payload["has_data"] != true {
+		t.Fatalf("expected ok=true has_data=true, got %+v", payload)
+	}
+	if payload["session"] != "w-metrics" || payload["session_id"] != "worker-ctx-sid" {
+		t.Fatalf("unexpected session/session_id: %+v", payload)
+	}
+	if payload["context_tokens"] != float64(100000) || payload["context_window"] != float64(200000) || payload["remaining_tokens"] != float64(100000) {
+		t.Fatalf("unexpected context numbers: %+v", payload)
+	}
+	if payload["context_pct"] != float64(50) || payload["cache_hit_rate"] != float64(84) {
+		t.Fatalf("unexpected pct/cache_hit: %+v", payload)
+	}
+	if payload["estimated_cost_usd"] != float64(0.1122) {
+		t.Fatalf("expected estimated_cost_usd=0.1122, got %v", payload["estimated_cost_usd"])
+	}
+	bd, _ := payload["token_breakdown"].(map[string]any)
+	if bd == nil || bd["cache_creation_5m_tokens"] != float64(4000) || bd["cache_creation_1h_tokens"] != float64(2000) {
+		t.Fatalf("expected 5m/1h breakdown, got %+v", payload["token_breakdown"])
+	}
+
+	// 3. Worker with no usage data yet -> 200 OK with has_data=false and nil metrics (never fabricated)
+	respEmpty, rawEmpty := doHTTP(t, "GET", d.URL()+"/api/sessions/w-empty/context", d.Token, nil, nil)
+	if respEmpty.StatusCode != http.StatusOK {
+		t.Fatalf("GET /context w-empty: %d %s", respEmpty.StatusCode, string(rawEmpty))
+	}
+	var emptyPayload map[string]any
+	if err := json.Unmarshal(rawEmpty, &emptyPayload); err != nil {
+		t.Fatal(err)
+	}
+	if emptyPayload["has_data"] != false || emptyPayload["context_pct"] != nil || emptyPayload["token_breakdown"] != nil {
+		t.Fatalf("expected empty context metrics, got %+v", emptyPayload)
+	}
+	if emptyPayload["model"] != "gemini-4-neon-high" || emptyPayload["engine"] != "agy" {
+		t.Fatalf("expected model/engine preserved on empty context, got %+v", emptyPayload)
+	}
+
+	// 4. GET /api/state exposes session_id on workers too
+	stateResp, stateRaw := doHTTP(t, "GET", d.URL()+"/api/state", d.Token, nil, nil)
+	if stateResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state: %d %s", stateResp.StatusCode, string(stateRaw))
+	}
+	var statePayload map[string]any
+	if err := json.Unmarshal(stateRaw, &statePayload); err != nil {
+		t.Fatal(err)
+	}
+	sessions, _ := statePayload["sessions"].([]any)
+	foundWorkerSID := false
+	for _, s := range sessions {
+		sm, _ := s.(map[string]any)
+		if sm["name"] == "w-metrics" && sm["session_id"] == "worker-ctx-sid" {
+			foundWorkerSID = true
+		}
+	}
+	if !foundWorkerSID {
+		t.Fatalf("expected w-metrics session_id in /api/state sessions, got %+v", sessions)
+	}
+}

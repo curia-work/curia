@@ -88,6 +88,11 @@ type SessionMetricsProvider interface {
 	SessionMetrics(home, engine, sessionID, model, transcriptPath string) *usage.SessionMetrics
 }
 
+// SessionContextProvider is an optional extension on UsageProvider for rich real-time per-session context details.
+type SessionContextProvider interface {
+	SessionContext(home, engine, sessionID, model, transcriptPath string, customPrices map[string][usage.UsageParts]float64) *usage.SessionContext
+}
+
 // PluginProvider abstracts Phase 2A's `internal/plugins/` models, commands, and CLI actions.
 type PluginProvider interface {
 	ListModels(home, engine string, refresh bool) (map[string]any, error)
@@ -998,6 +1003,15 @@ func defaultUsageDirs() (agyDir string, claudeDirs, codexDirs []string) {
 }
 
 func (p *RealUsageProvider) SessionMetrics(home, engine, sessionID, model, transcriptPath string) *usage.SessionMetrics {
+	ctx := p.SessionContext(home, engine, sessionID, model, transcriptPath, nil)
+	if ctx == nil || (ctx.TokensTotal == nil && ctx.ContextTokens == nil) {
+		return nil
+	}
+	m := ctx.SessionMetrics
+	return &m
+}
+
+func (p *RealUsageProvider) SessionContext(home, engine, sessionID, model, transcriptPath string, customPrices map[string][usage.UsageParts]float64) *usage.SessionContext {
 	if strings.TrimSpace(sessionID) == "" && strings.TrimSpace(transcriptPath) == "" {
 		return nil
 	}
@@ -1006,20 +1020,25 @@ func (p *RealUsageProvider) SessionMetrics(home, engine, sessionID, model, trans
 	if home != "" {
 		extraRoots = []string{home}
 	}
-	m := p.collector.CollectSessionMetrics(usage.SessionCollectOptions{
-		Engine:         engine,
-		SessionID:      sessionID,
-		Model:          model,
-		TranscriptPath: transcriptPath,
-		AgyDir:         agyDir,
-		ClaudeDirs:     claudeDirs,
-		CodexDirs:      codexDirs,
-		ExtraRoots:     extraRoots,
-	})
-	if m.TokensTotal == nil && m.ContextTokens == nil {
+	claudeSettingsPath := ""
+	if len(claudeDirs) > 0 && claudeDirs[0] != "" {
+		claudeSettingsPath = filepath.Join(claudeDirs[0], "settings.json")
+	}
+	sc := p.collector.CollectSessionContext(usage.SessionCollectOptions{
+		Engine:             engine,
+		SessionID:          sessionID,
+		Model:              model,
+		TranscriptPath:     transcriptPath,
+		AgyDir:             agyDir,
+		ClaudeDirs:         claudeDirs,
+		CodexDirs:          codexDirs,
+		ClaudeSettingsPath: claudeSettingsPath,
+		ExtraRoots:         extraRoots,
+	}, customPrices)
+	if sc.TokensTotal == nil && sc.ContextTokens == nil {
 		return nil
 	}
-	return &m
+	return &sc
 }
 
 func (p *RealUsageProvider) InvalidateTodayCache() {

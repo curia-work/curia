@@ -24,6 +24,7 @@ import type {
   ReviewSubmitPayload,
   ServerInfo,
   SessionCommandsResponse,
+  SessionContextResponse,
   SessionDialogAnswerRequest,
   SessionDialogAnswerResponse,
   SessionInspector,
@@ -309,6 +310,7 @@ export interface DaemonClient {
     sessionName: string,
     opts?: { after?: string; limit?: number },
   ): Promise<SessionTurnsResponse>;
+  getSessionContext?(sessionName: string): Promise<SessionContextResponse>;
   getSessionInspector(sessionName: string): Promise<SessionInspector>;
   getFileContent(filePath: string): Promise<FileContentResponse>;
   getImagePreviewUrl?(filePath: string): string;
@@ -769,6 +771,13 @@ export class HttpDaemonClient implements DaemonClient {
       return { ...res, tui_state: nextTui };
     }
     return res;
+  }
+
+  async getSessionContext(sessionName: string): Promise<SessionContextResponse> {
+    return this.request<SessionContextResponse>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(sessionName)}/context`,
+    );
   }
 
   async getSessionInspector(sessionName: string): Promise<SessionInspector> {

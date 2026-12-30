@@ -19,10 +19,12 @@ import (
 
 // TokenBreakdown breaks down a session or daily token count.
 type TokenBreakdown struct {
-	InputTokens         int64 `json:"input_tokens"`
-	CacheCreationTokens int64 `json:"cache_creation_tokens"`
-	CacheReadTokens     int64 `json:"cache_read_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
+	InputTokens           int64 `json:"input_tokens"`
+	CacheCreationTokens   int64 `json:"cache_creation_tokens"`
+	CacheCreation5mTokens int64 `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation1hTokens int64 `json:"cache_creation_1h_tokens,omitempty"`
+	CacheReadTokens       int64 `json:"cache_read_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
 }
 
 // SessionMetrics holds per-session context and cache-hit metrics.
@@ -33,6 +35,14 @@ type SessionMetrics struct {
 	CacheHitRate   *float64        `json:"cache_hit_rate"`
 	TokensTotal    *int64          `json:"tokens_total"`
 	TokenBreakdown *TokenBreakdown `json:"token_breakdown"`
+}
+
+// SessionContext holds real-time detailed per-session context window, breakdown, and cost metrics.
+type SessionContext struct {
+	SessionMetrics
+	Model            string   `json:"model,omitempty"`
+	RemainingTokens  *int64   `json:"remaining_tokens"`
+	EstimatedCostUSD *float64 `json:"estimated_cost_usd"`
 }
 
 // TodaySummary holds aggregated daily spend, tokens, and cache hit rate.
@@ -996,6 +1006,12 @@ func (c *Collector) collectRawSessionSince(engine, sid, transcriptPath, agyDir s
 
 // CollectSessionMetrics collects per-session context and cache-hit metrics.
 func (c *Collector) CollectSessionMetrics(opts SessionCollectOptions) SessionMetrics {
+	return c.CollectSessionContext(opts, nil).SessionMetrics
+}
+
+// CollectSessionContext collects detailed per-session context window, breakdown, model,
+// remaining tokens, and estimated USD cost metrics from real transcript/DB usage data.
+func (c *Collector) CollectSessionContext(opts SessionCollectOptions, customPrices map[string][UsageParts]float64) SessionContext {
 	raw := c.collectRawSession(
 		opts.Engine,
 		opts.SessionID,
@@ -1006,10 +1022,14 @@ func (c *Collector) CollectSessionMetrics(opts SessionCollectOptions) SessionMet
 		opts.ExtraRoots,
 	)
 	if raw == nil {
-		return SessionMetrics{}
+		return SessionContext{
+			Model: strings.TrimSpace(opts.Model),
+		}
 	}
 	inp := raw.totals[0]
-	cacheCreation := raw.totals[1] + raw.totals[2]
+	cacheW5m := raw.totals[1]
+	cacheW1h := raw.totals[2]
+	cacheCreation := cacheW5m + cacheW1h
 	cacheRead := raw.totals[3]
 	output := raw.totals[4]
 	totalTokens := inp + cacheCreation + cacheRead + output
@@ -1034,25 +1054,64 @@ func (c *Collector) CollectSessionMetrics(opts SessionCollectOptions) SessionMet
 	if ctxTokens != nil {
 		ctxWindow = ResolveContextWindow(effModel, opts.Engine, raw.reportedWindow, safeSettings, raw.latestCtx)
 	}
+	var remainingTokens *int64
+	if ctxTokens != nil && ctxWindow != nil && *ctxWindow > 0 {
+		rem := maxInt64(0, *ctxWindow-*ctxTokens)
+		remainingTokens = &rem
+	}
 	var totalPtr *int64
 	var bd *TokenBreakdown
 	if totalTokens > 0 {
 		v := totalTokens
 		totalPtr = &v
 		bd = &TokenBreakdown{
-			InputTokens:         inp,
-			CacheCreationTokens: cacheCreation,
-			CacheReadTokens:     cacheRead,
-			OutputTokens:        output,
+			InputTokens:           inp,
+			CacheCreationTokens:   cacheCreation,
+			CacheCreation5mTokens: cacheW5m,
+			CacheCreation1hTokens: cacheW1h,
+			CacheReadTokens:       cacheRead,
+			OutputTokens:          output,
 		}
 	}
-	return SessionMetrics{
-		ContextPct:     CalcContextPct(ctxTokens, ctxWindow),
-		ContextTokens:  ctxTokens,
-		ContextWindow:  ctxWindow,
-		CacheHitRate:   CalcCacheHitPct(inp, cacheCreation, cacheRead),
-		TokensTotal:    totalPtr,
-		TokenBreakdown: bd,
+
+	var estUSD *float64
+	var sumUSD float64
+	priced := false
+	for bkey, v := range raw.buckets {
+		if !anyNonZero(v) {
+			continue
+		}
+		parts := strings.Split(bkey, "|")
+		model := "unknown"
+		speed := "standard"
+		if len(parts) > 1 {
+			model = parts[1]
+		}
+		if len(parts) > 2 {
+			speed = parts[2]
+		}
+		if usd, ok := CostOf(v, model, speed, customPrices); ok {
+			sumUSD += usd
+			priced = true
+		}
+	}
+	if priced {
+		v := math.RoundToEven(sumUSD*10000.0) / 10000.0
+		estUSD = &v
+	}
+
+	return SessionContext{
+		SessionMetrics: SessionMetrics{
+			ContextPct:     CalcContextPct(ctxTokens, ctxWindow),
+			ContextTokens:  ctxTokens,
+			ContextWindow:  ctxWindow,
+			CacheHitRate:   CalcCacheHitPct(inp, cacheCreation, cacheRead),
+			TokensTotal:    totalPtr,
+			TokenBreakdown: bd,
+		},
+		Model:            effModel,
+		RemainingTokens:  remainingTokens,
+		EstimatedCostUSD: estUSD,
 	}
 }
 
@@ -1298,10 +1357,12 @@ func (c *Collector) CollectTodaySummary(opts TodaySummaryOptions) TodaySummary {
 		v := tokensToday
 		tokPtr = &v
 		bd = &TokenBreakdown{
-			InputTokens:         totInp,
-			CacheCreationTokens: totWrite,
-			CacheReadTokens:     totRead,
-			OutputTokens:        totOut,
+			InputTokens:           totInp,
+			CacheCreationTokens:   totWrite,
+			CacheCreation5mTokens: totW5m,
+			CacheCreation1hTokens: totW1h,
+			CacheReadTokens:       totRead,
+			OutputTokens:          totOut,
 		}
 	}
 

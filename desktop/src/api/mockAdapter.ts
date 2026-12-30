@@ -22,6 +22,7 @@ import type {
   ServerInfo,
   ServerProfile,
   SessionCommandsResponse,
+  SessionContextResponse,
   SessionDialogAnswerRequest,
   SessionDialogAnswerResponse,
   SessionInspector,
@@ -1335,6 +1336,71 @@ export class MockServerAdapter implements DaemonClient {
       engine: 'claude',
       turns: [],
       tui_state: { status: 'idle' },
+    };
+  }
+
+  async getSessionContext(sessionName: string): Promise<SessionContextResponse> {
+    const sess = this.data.state.sessions.find((s) => s.name === sessionName);
+    const turns = this.data.turnsBySession[sessionName];
+    const m = turns?.live_metrics ?? sess?.metrics ?? null;
+    const context_tokens =
+      typeof m?.context_tokens === 'number'
+        ? m.context_tokens
+        : (sess?.context_tokens ?? null);
+    const context_window =
+      typeof m?.context_window === 'number'
+        ? m.context_window
+        : (sess?.context_window ?? null);
+    const context_pct =
+      typeof m?.context_pct === 'number'
+        ? m.context_pct
+        : (sess?.context_pct ?? null);
+    const cache_hit_rate =
+      typeof m?.cache_hit_rate === 'number'
+        ? m.cache_hit_rate
+        : (sess?.cache_hit_rate ?? null);
+    const tokens_total =
+      typeof m?.tokens_total === 'number'
+        ? m.tokens_total
+        : (sess?.tokens_total ?? null);
+    const token_breakdown = m?.token_breakdown ?? sess?.token_breakdown ?? null;
+    const remaining_tokens =
+      typeof context_tokens === 'number' &&
+      typeof context_window === 'number' &&
+      context_window > 0
+        ? Math.max(0, context_window - context_tokens)
+        : null;
+    const has_data =
+      context_pct !== null ||
+      context_tokens !== null ||
+      tokens_total !== null ||
+      cache_hit_rate !== null;
+    return {
+      ok: true,
+      session: sessionName,
+      engine: sess?.engine ?? turns?.engine ?? 'claude',
+      model: turns?.live_model || sess?.model || '',
+      session_id: sess?.session_id || `demo-${sessionName}`,
+      updated_at: new Date().toISOString(),
+      has_data,
+      context_pct,
+      context_tokens,
+      context_window,
+      remaining_tokens,
+      cache_hit_rate,
+      tokens_total,
+      estimated_cost_usd: null,
+      token_breakdown,
+      metrics: has_data
+        ? {
+            context_pct,
+            context_tokens,
+            context_window,
+            cache_hit_rate,
+            tokens_total,
+            token_breakdown,
+          }
+        : null,
     };
   }
 

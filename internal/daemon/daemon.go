@@ -2464,6 +2464,89 @@ func (d *Daemon) enrichTurnsWithMetrics(sname, eng string, meta registry.Worker,
 	resp["metrics"] = merged
 }
 
+func (d *Daemon) sessionContextSnapshot(sname string) map[string]any {
+	meta, eng := d.sessionMetaAndEngine(sname)
+	sid := ""
+	model := ""
+	tp := ""
+	if meta != nil {
+		sid = strings.TrimSpace(meta.String("session_id"))
+		if sid == "" {
+			sid = strings.TrimSpace(meta.String("session"))
+		}
+		model = strings.TrimSpace(meta.String("model"))
+		tp = strings.TrimSpace(meta.String("transcript_path"))
+		if eng == "" {
+			eng = strings.TrimSpace(meta.String("agent"))
+		}
+	}
+	if tp == "" && d.Providers.Transcript != nil {
+		if resolver, ok := d.Providers.Transcript.(TranscriptPathResolver); ok {
+			tp = strings.TrimSpace(resolver.ResolveTranscriptPath(d.Home, sname, eng, meta))
+		}
+	}
+
+	cfg := config.Load(d.Home)
+	customPrices := usage.CustomPricesFromRaw(cfg.Raw)
+
+	var metrics usage.SessionMetrics
+	var remainingTokens *int64
+	var estimatedCostUSD *float64
+	effectiveModel := model
+
+	if scp, ok := d.Providers.Usage.(SessionContextProvider); ok {
+		if sc := scp.SessionContext(d.Home, eng, sid, model, tp, customPrices); sc != nil {
+			metrics = sc.SessionMetrics
+			remainingTokens = sc.RemainingTokens
+			estimatedCostUSD = sc.EstimatedCostUSD
+			if strings.TrimSpace(sc.Model) != "" {
+				effectiveModel = strings.TrimSpace(sc.Model)
+			}
+		}
+	} else if smp, ok := d.Providers.Usage.(SessionMetricsProvider); ok {
+		if m := smp.SessionMetrics(d.Home, eng, sid, model, tp); m != nil {
+			metrics = *m
+		}
+	}
+
+	if remainingTokens == nil && metrics.ContextTokens != nil && metrics.ContextWindow != nil && *metrics.ContextWindow > 0 {
+		rem := *metrics.ContextWindow - *metrics.ContextTokens
+		if rem < 0 {
+			rem = 0
+		}
+		remainingTokens = &rem
+	}
+
+	hasData := metrics.ContextPct != nil ||
+		metrics.ContextTokens != nil ||
+		metrics.TokensTotal != nil ||
+		metrics.CacheHitRate != nil
+
+	var metricsPayload any
+	if hasData {
+		metricsPayload = metrics
+	}
+
+	return map[string]any{
+		"ok":                 true,
+		"session":            sname,
+		"engine":             eng,
+		"model":              effectiveModel,
+		"session_id":         sid,
+		"updated_at":         time.Now().UTC().Format(time.RFC3339),
+		"has_data":           hasData,
+		"context_pct":        metrics.ContextPct,
+		"context_tokens":     metrics.ContextTokens,
+		"context_window":     metrics.ContextWindow,
+		"remaining_tokens":   remainingTokens,
+		"cache_hit_rate":     metrics.CacheHitRate,
+		"tokens_total":       metrics.TokensTotal,
+		"estimated_cost_usd": estimatedCostUSD,
+		"token_breakdown":    metrics.TokenBreakdown,
+		"metrics":            metricsPayload,
+	}
+}
+
 func readJSONStatusField(path string) string {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -2624,11 +2707,14 @@ func (d *Daemon) listSessions(cfg *config.Config, reg *registry.Registry) []map[
 				"host_alias":   w.String("host_alias"),
 				"last_summary": w.String("last_summary"),
 			}
+			sid := strings.TrimSpace(w.String("session_id"))
+			if sid == "" {
+				sid = strings.TrimSpace(w.String("session"))
+			}
+			if sid != "" {
+				item["session_id"] = sid
+			}
 			if smp, ok := d.Providers.Usage.(SessionMetricsProvider); ok {
-				sid := w.String("session_id")
-				if sid == "" {
-					sid = w.String("session")
-				}
 				if m := smp.SessionMetrics(d.Home, eng, sid, w.String("model"), w.String("transcript_path")); m != nil {
 					attachSessionMetrics(item, m)
 				}

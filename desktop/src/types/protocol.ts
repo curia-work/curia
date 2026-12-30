@@ -86,6 +86,8 @@ export interface RemoteHostNode {
 export interface TokenBreakdown {
   input_tokens: number;
   cache_creation_tokens: number;
+  cache_creation_5m_tokens?: number;
+  cache_creation_1h_tokens?: number;
   cache_read_tokens: number;
   output_tokens: number;
 }
@@ -99,11 +101,31 @@ export interface SessionMetrics {
   token_breakdown?: TokenBreakdown | null;
 }
 
+export interface SessionContextResponse {
+  ok?: boolean;
+  session: string;
+  engine?: EngineKind;
+  model?: string;
+  session_id?: string;
+  updated_at?: string;
+  has_data?: boolean;
+  context_pct?: number | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  remaining_tokens?: number | null;
+  cache_hit_rate?: number | null;
+  tokens_total?: number | null;
+  estimated_cost_usd?: number | null;
+  token_breakdown?: TokenBreakdown | null;
+  metrics?: SessionMetrics | null;
+}
+
 export interface SessionSummary {
   name: string;
   role: 'secretary' | 'worker';
   engine: EngineKind;
   model?: string;
+  session_id?: string;
   status: SessionStatus;
   dir: string;
   repo_root?: string;

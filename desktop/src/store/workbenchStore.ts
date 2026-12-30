@@ -38,6 +38,7 @@ import type {
   ServerProfile,
   ServerRuntimeEntry,
   SessionCommandsResponse,
+  SessionContextResponse,
   SessionDialogAnswerRequest,
   SessionInspector,
   SessionMetrics,
@@ -133,6 +134,149 @@ export interface PendingOutgoingMessage {
   reviewId?: string;
   baselineTurnIds?: string[];
   baselineTurnCount?: number;
+}
+
+export interface LocalContextCardEntry {
+  id: string;
+  sessionName: string;
+  createdAt: string;
+  loading: boolean;
+  source: 'live' | 'fallback';
+  data: SessionContextResponse;
+}
+
+const MAX_LOCAL_CONTEXT_CARDS_PER_SESSION = 20;
+let localContextCardCounter = 0;
+
+/**
+ * Exact slash command matcher for `/context` (allows leading/trailing whitespace,
+ * case-sensitive per CLI slash-command conventions, no attachments).
+ */
+export function isLocalContextSlashCommand(
+  text: string,
+  attachments?: UploadedAttachment[],
+): boolean {
+  if (attachments && attachments.length > 0) return false;
+  return text.trim() === '/context';
+}
+
+function isFiniteMetricNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+export function buildFallbackSessionContext(
+  serverId: string,
+  sessionName: string,
+  state: Pick<WorkbenchState, 'servers' | 'turnsCache' | 'sessionContextCache'>,
+): SessionContextResponse {
+  const key = sessionCacheKey(serverId, sessionName);
+  const cached = state.sessionContextCache[key];
+  const sessionMeta = state.servers[serverId]?.state?.sessions.find(
+    (s) => s.name === sessionName,
+  );
+  const turnsResp = state.turnsCache[key];
+  const live = turnsResp?.live_metrics ?? turnsResp?.metrics ?? null;
+  const metaNested = sessionMeta?.metrics ?? null;
+
+  const pickMetaNum = (
+    topVal: number | null | undefined,
+    nestedVal: number | null | undefined,
+  ): number | null =>
+    isFiniteMetricNumber(topVal)
+      ? topVal
+      : isFiniteMetricNumber(nestedVal)
+        ? nestedVal
+        : null;
+
+  const metaTotal = pickMetaNum(sessionMeta?.tokens_total, metaNested?.tokens_total);
+  const liveTotal = isFiniteMetricNumber(live?.tokens_total) ? live.tokens_total : null;
+  const metaCtxPct = pickMetaNum(sessionMeta?.context_pct, metaNested?.context_pct);
+  const liveCtxPct = isFiniteMetricNumber(live?.context_pct) ? live.context_pct : null;
+
+  const preferLive =
+    (liveTotal !== null && (metaTotal === null || liveTotal >= metaTotal)) ||
+    (liveTotal === null && liveCtxPct !== null && metaCtxPct === null);
+
+  const pick = (
+    metaVal: number | null,
+    liveVal: number | null | undefined,
+    cachedVal: number | null | undefined,
+  ): number | null => {
+    const first = preferLive ? liveVal : metaVal;
+    const second = preferLive ? metaVal : liveVal;
+    if (isFiniteMetricNumber(first)) return first;
+    if (isFiniteMetricNumber(second)) return second;
+    if (isFiniteMetricNumber(cachedVal)) return cachedVal;
+    return null;
+  };
+
+  const context_pct = pick(metaCtxPct, live?.context_pct, cached?.context_pct);
+  const context_tokens = pick(
+    pickMetaNum(sessionMeta?.context_tokens, metaNested?.context_tokens),
+    live?.context_tokens,
+    cached?.context_tokens,
+  );
+  const context_window = pick(
+    pickMetaNum(sessionMeta?.context_window, metaNested?.context_window),
+    live?.context_window,
+    cached?.context_window,
+  );
+  const cache_hit_rate = pick(
+    pickMetaNum(sessionMeta?.cache_hit_rate, metaNested?.cache_hit_rate),
+    live?.cache_hit_rate,
+    cached?.cache_hit_rate,
+  );
+  const tokens_total = pick(metaTotal, live?.tokens_total, cached?.tokens_total);
+  const metaBreakdown =
+    sessionMeta?.token_breakdown ?? metaNested?.token_breakdown ?? null;
+  const token_breakdown = preferLive
+    ? (live?.token_breakdown ?? metaBreakdown ?? cached?.token_breakdown ?? null)
+    : (metaBreakdown ?? live?.token_breakdown ?? cached?.token_breakdown ?? null);
+
+  const remaining_tokens =
+    context_tokens !== null && context_window !== null && context_window > 0
+      ? Math.max(0, context_window - context_tokens)
+      : isFiniteMetricNumber(cached?.remaining_tokens)
+        ? cached.remaining_tokens
+        : null;
+
+  const estimated_cost_usd = isFiniteMetricNumber(cached?.estimated_cost_usd)
+    ? cached.estimated_cost_usd
+    : null;
+
+  const has_data =
+    context_pct !== null ||
+    context_tokens !== null ||
+    tokens_total !== null ||
+    cache_hit_rate !== null;
+
+  return {
+    ok: true,
+    session: sessionName,
+    engine: sessionMeta?.engine || turnsResp?.engine || cached?.engine || '',
+    model: turnsResp?.live_model || sessionMeta?.model || cached?.model || '',
+    session_id: sessionMeta?.session_id || cached?.session_id || '',
+    updated_at: cached?.updated_at || new Date().toISOString(),
+    has_data,
+    context_pct,
+    context_tokens,
+    context_window,
+    remaining_tokens,
+    cache_hit_rate,
+    tokens_total,
+    estimated_cost_usd,
+    token_breakdown,
+    metrics: has_data
+      ? {
+          context_pct,
+          context_tokens,
+          context_window,
+          cache_hit_rate,
+          tokens_total,
+          token_breakdown,
+        }
+      : null,
+  };
 }
 
 interface PendingDialogNotificationEntry {
@@ -1787,6 +1931,19 @@ export function getDaemonClient(serverId?: string): DaemonClient | undefined {
   return singleActiveClient;
 }
 
+export function setDaemonClientForTest(
+  serverId: string | null,
+  client?: DaemonClient | null,
+): void {
+  if (!serverId || !client) {
+    singleActiveClient = null;
+    singleActiveServerId = '';
+    return;
+  }
+  singleActiveServerId = serverId;
+  singleActiveClient = client;
+}
+
 export function isRemoteServerProfile(profile?: ServerProfile | null): boolean {
   return Boolean(profile && (profile.kind === 'ssh' || profile.kind === 'direct_url'));
 }
@@ -2040,11 +2197,15 @@ interface WorkbenchState {
   addServerModalOpen: boolean;
   spawnModalOpen: boolean;
   modelPickerOpen: boolean;
+  contextPopoverOpen: boolean;
   settingsModalOpen: boolean;
   settingsTab: SettingsTab;
   helpModalOpen: boolean;
   helpModalTab: HelpModalTab;
   turnsCache: Record<string, SessionTurnsResponse>;
+  sessionContextCache: Record<string, SessionContextResponse>;
+  sessionContextLoading: Record<string, boolean>;
+  localContextCardsBySession: Record<string, LocalContextCardEntry[]>;
   pendingReplyBySession: Record<string, PendingReplyEntry>;
   pendingOutgoingBySession: Record<string, PendingOutgoingMessage[]>;
   replyTargetBySession: Record<string, ReplyTarget>;
@@ -2125,6 +2286,20 @@ interface WorkbenchState {
   setAddServerModalOpen: (open: boolean) => void;
   setSpawnModalOpen: (open: boolean) => void;
   setModelPickerOpen: (open: boolean) => void;
+  setContextPopoverOpen: (open: boolean) => void;
+  fetchSessionContext: (
+    serverId?: string,
+    sessionName?: string,
+  ) => Promise<{ data: SessionContextResponse; source: 'live' | 'fallback' }>;
+  runLocalContextCommand: (
+    serverId?: string,
+    sessionName?: string,
+  ) => Promise<LocalContextCardEntry>;
+  dismissLocalContextCard: (
+    serverId: string,
+    sessionName: string,
+    cardId: string,
+  ) => void;
   openSettingsModal: (tab?: SettingsTab) => void;
   setSettingsModalOpen: (open: boolean) => void;
   closeAllOverlays: () => void;
@@ -2258,6 +2433,10 @@ const EMPTY_PER_SERVER_STATE = {
   activeShellTabId: null as string | null,
   creatingShell: false,
   turnsCache: {} as Record<string, SessionTurnsResponse>,
+  contextPopoverOpen: false,
+  sessionContextCache: {} as Record<string, SessionContextResponse>,
+  sessionContextLoading: {} as Record<string, boolean>,
+  localContextCardsBySession: {} as Record<string, LocalContextCardEntry[]>,
   pendingReplyBySession: {} as Record<string, PendingReplyEntry>,
   pendingOutgoingBySession: {} as Record<string, PendingOutgoingMessage[]>,
   replyTargetBySession: {} as Record<string, ReplyTarget>,
@@ -2306,11 +2485,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   addServerModalOpen: false,
   spawnModalOpen: false,
   modelPickerOpen: false,
+  contextPopoverOpen: false,
   settingsModalOpen: false,
   settingsTab: 'appearance',
   helpModalOpen: false,
   helpModalTab: 'shortcuts',
   turnsCache: {},
+  sessionContextCache: {},
+  sessionContextLoading: {},
+  localContextCardsBySession: {},
   pendingReplyBySession: {},
   pendingOutgoingBySession: {},
   replyTargetBySession: {},
@@ -3448,6 +3631,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({
       selectedServerId: serverId,
       activeSessionName: sessionName,
+      contextPopoverOpen: false,
       loadingSession: true,
       selectedReportPath: null,
       turnsCache: touchLruRecord(state.turnsCache, selectedKey),
@@ -4020,6 +4204,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (open) {
       set({
         modelPickerOpen: true,
+        contextPopoverOpen: false,
         settingsModalOpen: false,
         memoryInsightsOpen: false,
         commandPaletteOpen: false,
@@ -4031,6 +4216,244 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ modelPickerOpen: false });
   },
 
+  setContextPopoverOpen(open) {
+    if (open) {
+      set({
+        contextPopoverOpen: true,
+        modelPickerOpen: false,
+      });
+      return;
+    }
+    set({ contextPopoverOpen: false });
+  },
+
+  async fetchSessionContext(serverIdArg, sessionNameArg) {
+    const targetServerId = serverIdArg ?? get().selectedServerId;
+    const targetSessionName = sessionNameArg ?? get().activeSessionName;
+    const key = sessionCacheKey(targetServerId, targetSessionName);
+    const client = getDaemonClient(targetServerId);
+
+    set((s) => ({
+      sessionContextLoading: {
+        ...s.sessionContextLoading,
+        [key]: true,
+      },
+    }));
+
+    try {
+      if (client && typeof client.getSessionContext === 'function') {
+        const res = await client.getSessionContext(targetSessionName);
+        const nowIso = new Date().toISOString();
+        const fallback = buildFallbackSessionContext(
+          targetServerId,
+          targetSessionName,
+          get(),
+        );
+        const metrics: SessionMetrics = {
+          context_pct: isFiniteMetricNumber(res.context_pct)
+            ? res.context_pct
+            : isFiniteMetricNumber(res.metrics?.context_pct)
+              ? res.metrics!.context_pct!
+              : null,
+          context_tokens: isFiniteMetricNumber(res.context_tokens)
+            ? res.context_tokens
+            : isFiniteMetricNumber(res.metrics?.context_tokens)
+              ? res.metrics!.context_tokens!
+              : null,
+          context_window: isFiniteMetricNumber(res.context_window)
+            ? res.context_window
+            : isFiniteMetricNumber(res.metrics?.context_window)
+              ? res.metrics!.context_window!
+              : null,
+          cache_hit_rate: isFiniteMetricNumber(res.cache_hit_rate)
+            ? res.cache_hit_rate
+            : isFiniteMetricNumber(res.metrics?.cache_hit_rate)
+              ? res.metrics!.cache_hit_rate!
+              : null,
+          tokens_total: isFiniteMetricNumber(res.tokens_total)
+            ? res.tokens_total
+            : isFiniteMetricNumber(res.metrics?.tokens_total)
+              ? res.metrics!.tokens_total!
+              : null,
+          token_breakdown:
+            res.token_breakdown ?? res.metrics?.token_breakdown ?? null,
+        };
+        const hasLiveMetrics = hasAnyFiniteSessionMetric(metrics);
+        const remainingTokens = isFiniteMetricNumber(res.remaining_tokens)
+          ? res.remaining_tokens
+          : isFiniteMetricNumber(metrics.context_tokens) &&
+              isFiniteMetricNumber(metrics.context_window) &&
+              metrics.context_window > 0
+            ? Math.max(0, metrics.context_window - metrics.context_tokens)
+            : null;
+        const normalized: SessionContextResponse = {
+          ok: res.ok ?? true,
+          session: res.session || targetSessionName,
+          engine: res.engine || fallback.engine || '',
+          model: res.model || fallback.model || '',
+          session_id: res.session_id || fallback.session_id || '',
+          updated_at: res.updated_at || nowIso,
+          has_data: res.has_data ?? hasLiveMetrics,
+          context_pct: metrics.context_pct ?? null,
+          context_tokens: metrics.context_tokens ?? null,
+          context_window: metrics.context_window ?? null,
+          remaining_tokens: remainingTokens,
+          cache_hit_rate: metrics.cache_hit_rate ?? null,
+          tokens_total: metrics.tokens_total ?? null,
+          estimated_cost_usd: isFiniteMetricNumber(res.estimated_cost_usd)
+            ? res.estimated_cost_usd
+            : null,
+          token_breakdown: metrics.token_breakdown ?? null,
+          metrics: hasLiveMetrics ? metrics : null,
+        };
+
+        set((s) => {
+          const activeKey = sessionCacheKey(
+            s.selectedServerId,
+            s.activeSessionName,
+          );
+          const nextServers = hasLiveMetrics
+            ? applySessionMetricsToServers(
+                s.servers,
+                targetServerId,
+                targetSessionName,
+                metrics,
+              )
+            : s.servers;
+          return {
+            servers: nextServers,
+            sessionContextCache: upsertLruRecord(
+              s.sessionContextCache,
+              key,
+              normalized,
+              MAX_CACHED_SESSIONS,
+              activeKey,
+            ),
+            sessionContextLoading: {
+              ...s.sessionContextLoading,
+              [key]: false,
+            },
+          };
+        });
+        return { data: normalized, source: 'live' };
+      }
+    } catch {
+      // Gracefully fall back to locally cached store metrics below
+    }
+
+    const fallback = {
+      ...buildFallbackSessionContext(targetServerId, targetSessionName, get()),
+      updated_at: new Date().toISOString(),
+    };
+    set((s) => {
+      const activeKey = sessionCacheKey(
+        s.selectedServerId,
+        s.activeSessionName,
+      );
+      return {
+        sessionContextCache: upsertLruRecord(
+          s.sessionContextCache,
+          key,
+          fallback,
+          MAX_CACHED_SESSIONS,
+          activeKey,
+        ),
+        sessionContextLoading: {
+          ...s.sessionContextLoading,
+          [key]: false,
+        },
+      };
+    });
+    return { data: fallback, source: 'fallback' };
+  },
+
+  async runLocalContextCommand(serverIdArg, sessionNameArg) {
+    const targetServerId = serverIdArg ?? get().selectedServerId;
+    const targetSessionName = sessionNameArg ?? get().activeSessionName;
+    const key = sessionCacheKey(targetServerId, targetSessionName);
+    const createdAt = new Date().toISOString();
+    localContextCardCounter += 1;
+    const cardId = `local-ctx-${Date.now()}-${localContextCardCounter}`;
+    const initialSnapshot = buildFallbackSessionContext(
+      targetServerId,
+      targetSessionName,
+      get(),
+    );
+    const client = getDaemonClient(targetServerId);
+    const canFetch = Boolean(
+      client && typeof client.getSessionContext === 'function',
+    );
+
+    const initialEntry: LocalContextCardEntry = {
+      id: cardId,
+      sessionName: targetSessionName,
+      createdAt,
+      loading: canFetch,
+      source: 'fallback',
+      data: initialSnapshot,
+    };
+
+    set((s) => {
+      const existing = s.localContextCardsBySession[key] ?? [];
+      const nextList = [...existing, initialEntry].slice(
+        -MAX_LOCAL_CONTEXT_CARDS_PER_SESSION,
+      );
+      return {
+        localContextCardsBySession: {
+          ...s.localContextCardsBySession,
+          [key]: nextList,
+        },
+      };
+    });
+
+    const { data, source } = await get().fetchSessionContext(
+      targetServerId,
+      targetSessionName,
+    );
+    const finalEntry: LocalContextCardEntry = {
+      id: cardId,
+      sessionName: targetSessionName,
+      createdAt,
+      loading: false,
+      source,
+      data,
+    };
+    set((s) => {
+      const existing = s.localContextCardsBySession[key] ?? [];
+      if (!existing.some((c) => c.id === cardId)) {
+        return s;
+      }
+      return {
+        localContextCardsBySession: {
+          ...s.localContextCardsBySession,
+          [key]: existing.map((c) => (c.id === cardId ? finalEntry : c)),
+        },
+      };
+    });
+    return finalEntry;
+  },
+
+  dismissLocalContextCard(serverId, sessionName, cardId) {
+    const key = sessionCacheKey(serverId, sessionName);
+    set((s) => {
+      const existing = s.localContextCardsBySession[key];
+      if (!existing || existing.length === 0) return s;
+      const filtered = existing.filter((c) => c.id !== cardId);
+      if (filtered.length === existing.length) return s;
+      if (filtered.length === 0) {
+        const next = { ...s.localContextCardsBySession };
+        delete next[key];
+        return { localContextCardsBySession: next };
+      }
+      return {
+        localContextCardsBySession: {
+          ...s.localContextCardsBySession,
+          [key]: filtered,
+        },
+      };
+    });
+  },
+
   openSettingsModal(tab = 'appearance') {
     set({
       settingsModalOpen: true,
@@ -4040,6 +4463,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       addServerModalOpen: false,
       simModalOpen: false,
       modelPickerOpen: false,
+      contextPopoverOpen: false,
     });
   },
 
@@ -4052,6 +4476,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         addServerModalOpen: false,
         simModalOpen: false,
         modelPickerOpen: false,
+        contextPopoverOpen: false,
       });
       return;
     }
@@ -4063,6 +4488,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       settingsModalOpen: false,
       memoryInsightsOpen: false,
       tidyMemoryDialogOpen: false,
+      contextPopoverOpen: false,
       tidyMemoryDialogServerId: null,
       commandPaletteOpen: false,
       addServerModalOpen: false,
@@ -4128,9 +4554,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async sendMessage(text, attachments, opts) {
     const targetServerId = get().selectedServerId;
     const targetSessionName = get().activeSessionName;
-    const client = getDaemonClient(targetServerId);
     const cleanText = text.trim();
     const attList = attachments ?? [];
+    if (isLocalContextSlashCommand(text, attList)) {
+      await get().runLocalContextCommand(targetServerId, targetSessionName);
+      return;
+    }
+    const client = getDaemonClient(targetServerId);
     if (!client || (!cleanText && attList.length === 0)) return;
 
     for (const att of attList) {
