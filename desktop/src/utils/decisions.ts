@@ -85,7 +85,7 @@ export function normalizeDecisionItem(
 
   const rawStatus = String(raw.status ?? '').trim().toLowerCase();
   const status: DecisionItem['status'] =
-    rawStatus === 'answered' || rawStatus === 'done'
+    CLOSED_DECISION_STATUSES.has(rawStatus)
       ? 'answered'
       : rawStatus === 'doing' ||
           rawStatus === 'todo' ||
