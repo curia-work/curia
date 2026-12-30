@@ -672,6 +672,7 @@ export type WsEventType =
   | 'decision_answered'
   | 'todo_done'
   | 'reminder_cancelled'
+  | 'plugin.widgets.updated'
   | 'umb_event';
 
 export interface WsEventMessage {
@@ -934,4 +935,82 @@ export interface ShellCreateResponse {
 export interface ShellDeleteResponse {
   ok: boolean;
   id: string;
+}
+
+// ---------- Declarative Plugin UI Widget Types (curia.plugin.stdio.v1 §4.4) ----------
+
+export type PluginWidgetStatus =
+  | 'ok'
+  | 'warn'
+  | 'error'
+  | 'offline'
+  | 'info'
+  | 'unknown'
+  | '';
+
+export type PluginWidgetSlot = 'sidebar' | 'statusbar';
+
+export interface PluginWidgetSummary {
+  text: string;
+  status?: PluginWidgetStatus;
+  tooltip?: string;
+}
+
+export interface PluginWidgetMetric {
+  label: string;
+  value: string;
+  percent?: number | null;
+  status?: PluginWidgetStatus;
+}
+
+export interface PluginWidgetItem {
+  id?: string;
+  title: string;
+  subtitle?: string;
+  status?: PluginWidgetStatus;
+  badge?: string;
+  error?: string;
+  metrics?: PluginWidgetMetric[];
+}
+
+export interface PluginWidgetData {
+  title?: string;
+  subtitle?: string;
+  status?: PluginWidgetStatus;
+  badge?: string;
+  summary?: string;
+  statusbar?: PluginWidgetSummary | null;
+  metrics?: PluginWidgetMetric[];
+  items?: PluginWidgetItem[];
+  updated_at?: string;
+  empty_text?: string;
+  error?: string;
+}
+
+export interface PluginWidgetEntry {
+  plugin: string;
+  plugin_version?: string;
+  id: string;
+  title: string;
+  slots: PluginWidgetSlot[];
+  refresh_seconds: number;
+  timeout_ms: number;
+  loading: boolean;
+  stale: boolean;
+  updated_at?: string;
+  error?: string;
+  circuit_open?: boolean;
+  circuit_open_until?: string;
+  data?: PluginWidgetData | null;
+}
+
+export interface PluginWidgetsResponse {
+  ok: boolean;
+  widgets: PluginWidgetEntry[];
+}
+
+export interface PluginWidgetRefreshResponse {
+  ok: boolean;
+  rate_limited?: boolean;
+  widget?: PluginWidgetEntry;
 }

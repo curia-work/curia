@@ -116,6 +116,7 @@ type Daemon struct {
 	RemoteMux     *remote.Manager
 	Workbench     *workbench.Service
 	PluginManager *plugins.Manager
+	pluginWidgets *pluginWidgetHub
 
 	opts                     Options
 	controlSock              string
@@ -341,6 +342,7 @@ func New(opts Options) (*Daemon, error) {
 	if prp, ok := d.Providers.Plugins.(PluginRegistryProvider); ok {
 		d.PluginManager = prp.Manager()
 	}
+	d.pluginWidgets = newPluginWidgetHub(d)
 
 	// Mount Phase 3A Workbench (go:embed Web/PWA UI + /api/v1/workbench/*) unless explicitly disabled.
 	// Enforce Daemon Bearer AuthToken and StrictSameOrigin so neither cross-port browser pages
@@ -1298,6 +1300,9 @@ func (d *Daemon) Stop() error {
 		d.stopped.Store(true)
 		d.stopAllLiveStreams()
 		d.stopPendingStateBroadcast()
+		if d.pluginWidgets != nil {
+			d.pluginWidgets.Stop()
+		}
 		if d.cancel != nil {
 			d.cancel()
 		}

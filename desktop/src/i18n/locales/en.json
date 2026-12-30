@@ -1013,5 +1013,14 @@
   "voice.toastEnabled": "Voice dictation enabled in composer",
   "voice.toastDisabled": "Voice dictation disabled",
   "voice.toastSaved": "Voice dictation settings saved",
-  "voice.toastApiKeyCleared": "Voice API key cleared"
+  "voice.toastApiKeyCleared": "Voice API key cleared",
+
+  "plugins.widgetRefreshAria": "Refresh {title}",
+  "plugins.widgetRefreshTitle": "Refresh {title} now",
+  "plugins.widgetUpdatedAt": "Updated {time}",
+  "plugins.widgetLoading": "Refreshing widget...",
+  "plugins.widgetEmpty": "No data available",
+  "plugins.widgetCircuitOpen": "Auto-refresh paused after repeated errors; click refresh to retry",
+  "plugins.widgetFocusSidebar": "Show in Sidebar",
+  "plugins.widgetStatusbarAria": "Open {title} details"
 }

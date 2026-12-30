@@ -13,6 +13,7 @@ import {
   type DaemonClient,
 } from '../api/client';
 import { t, useI18nStore } from '../i18n';
+import { notifyPluginWidgetsUpdated } from '../components/PluginWidgets';
 import {
   buildOptimisticBatchReviewMarkdown,
   extractBatchReviewId,
@@ -6102,6 +6103,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const sessionName = event.session || String(payload.session || '');
+
+    if (event.type === 'plugin.widgets.updated') {
+      notifyPluginWidgetsUpdated(serverId);
+      return;
+    }
 
     if (event.type === 'sessions_updated' && Array.isArray(payload.sessions)) {
       const rawSessions = payload.sessions as SessionSummary[];

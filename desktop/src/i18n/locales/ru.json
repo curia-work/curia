@@ -1013,5 +1013,14 @@
   "voice.toastEnabled": "Голосовая диктовка включена в поле ввода",
   "voice.toastDisabled": "Голосовая диктовка выключена",
   "voice.toastSaved": "Настройки голосовой диктовки сохранены",
-  "voice.toastApiKeyCleared": "API Key голосовой диктовки очищен"
+  "voice.toastApiKeyCleared": "API Key голосовой диктовки очищен",
+
+  "plugins.widgetRefreshAria": "Обновить {title}",
+  "plugins.widgetRefreshTitle": "Обновить {title} сейчас",
+  "plugins.widgetUpdatedAt": "Обновлено в {time}",
+  "plugins.widgetLoading": "Обновление виджета...",
+  "plugins.widgetEmpty": "Нет данных",
+  "plugins.widgetCircuitOpen": "Автообновление приостановлено после серии ошибок; нажмите «Обновить» для повтора",
+  "plugins.widgetFocusSidebar": "Показать в боковой панели",
+  "plugins.widgetStatusbarAria": "Открыть подробности {title}"
 }

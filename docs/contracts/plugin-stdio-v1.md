@@ -136,9 +136,78 @@ Plugins that declare `"host_callbacks": true` and request explicit permissions i
     "host_callbacks": true,
     "timeout_overrides": {
       "watchdog_tick_ms": 15000
-    }
+    },
+    "widgets": [
+      {
+        "id": "remote-hosts",
+        "title": "Remote Hosts",
+        "slots": ["sidebar", "statusbar"],
+        "command": "check",
+        "args": ["--widget-json"],
+        "refresh_seconds": 60,
+        "timeout_ms": 10000
+      }
+    ]
   }
   ```
+
+### 4.4 Declarative Workbench UI Widgets (Optional, Zero-JS Sandbox)
+Plugins may optionally declare safe, declarative UI widgets in `plugin.describe` (`widgets` array) and mirror them in static `plugin.json`. Legacy plugins without `widgets` continue to work with zero changes.
+
+**Manifest `widgets[]` item schema**:
+- `id` *(required, `^[a-z0-9][a-z0-9_-]{0,63}$`)*: plugin-scoped widget identifier.
+- `title` *(required, string)*: display title for cards and popovers.
+- `slots` *(optional, string[])* / `slot` *(optional, string)*: supported Workbench mount points:
+  - `"sidebar"` — Right Inspector card.
+  - `"statusbar"` — Compact bottom statusbar pill with expandable detail popover.
+  - Defaults to `["sidebar"]` when omitted.
+- `command` *(required, string)*: plugin subcommand executed via `command.exec` (e.g. `"check"`).
+- `args` *(optional, string[])*: arguments passed in `params.argv` (e.g. `["--widget-json"]`).
+- `refresh_seconds` *(optional, int)*: recommended background refresh interval in seconds. Host enforces a safety floor of **`>= 15s`** (default `60s`, max `3600s`).
+- `timeout_ms` *(optional, int)*: per-refresh timeout budget in milliseconds. Host clamps to **`1000..30000 ms`** (default `10000 ms`).
+
+**Declarative Widget JSON Payload (`command.exec` `result.stdout`)**:
+When refreshed, the daemon invokes `method: "command.exec"` with `{"subcommand": widget.command, "argv": widget.args}` inside the same sanitized plugin sandbox. `result.stdout` MUST be a single UTF-8 JSON object conforming to the declarative schema:
+```json
+{
+  "title": "Remote Hosts",
+  "subtitle": "2/2 online",
+  "status": "ok",
+  "badge": "2/2 online",
+  "summary": "dev-box 12% · 25%",
+  "statusbar": {
+    "text": "dev-box 12% · 25%",
+    "status": "ok",
+    "tooltip": "dev-box: CPU 12.5%, Mem 25%"
+  },
+  "metrics": [
+    { "label": "Average Load", "value": "0.35", "status": "ok" }
+  ],
+  "items": [
+    {
+      "id": "dev-box",
+      "title": "dev-box",
+      "subtitle": "up 7d 12h",
+      "status": "ok",
+      "badge": "ONLINE",
+      "metrics": [
+        { "label": "Load", "value": "0.35 / 0.28 / 0.21", "status": "ok" },
+        { "label": "CPU", "value": "4c 12.5%", "percent": 12.5, "status": "ok" },
+        { "label": "Mem", "value": "4.0G / 16.0G", "percent": 25.0, "status": "ok" },
+        { "label": "Disk", "value": "25G / 100G", "percent": 25.0, "status": "ok" }
+      ]
+    }
+  ],
+  "empty_text": "No remote hosts configured",
+  "error": ""
+}
+```
+- **Allowed `status` tokens**: `"ok"`, `"warn"`, `"error"`, `"offline"`, `"info"`, `"unknown"`.
+- **Security & Isolation (MUST)**:
+  - Workbench renders all fields strictly as declarative React text/elements — **never** `dangerouslySetInnerHTML`, raw HTML, or plugin-supplied scripts.
+  - Daemon caches widget snapshots in memory, deduplicates concurrent refreshes (singleflight), rate-limits manual refreshes, enforces `timeout_ms`, trips a per-widget circuit breaker after `5` consecutive execution failures (`5 min` cooldown), and **never** blocks `/api/state`.
+  - Background refreshes run on-demand only when Workbench clients request widgets (zero idle polling when no clients are connected).
+  - Daemon endpoints (Bearer-only): `GET /api/plugins/widgets` and `POST /api/plugins/widgets/:plugin/:widgetId/refresh`.
 
 ### 4.2 All 8 Hook Methods
 

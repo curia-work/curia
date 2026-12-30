@@ -827,6 +827,92 @@ func (m *Manager) ExternalAgents(ctx context.Context) []PluginRecord {
 	return out
 }
 
+// WidgetPluginRecord pairs a healthy plugin with its validated widget declarations.
+type WidgetPluginRecord struct {
+	Record  PluginRecord
+	Widgets []WidgetSpec
+}
+
+// DiscoverWidgets returns all healthy discovered plugins that declare at least
+// one valid declarative Workbench UI widget (§4.4).
+func (m *Manager) DiscoverWidgets(ctx context.Context) []WidgetPluginRecord {
+	records, _ := m.DiscoverAndSync(ctx)
+	var out []WidgetPluginRecord
+	for _, rec := range records {
+		if rec.Unhealthy || rec.Manifest == nil {
+			continue
+		}
+		ws := rec.Manifest.ValidWidgets()
+		if len(ws) == 0 {
+			continue
+		}
+		out = append(out, WidgetPluginRecord{
+			Record:  rec,
+			Widgets: ws,
+		})
+	}
+	return out
+}
+
+// RenderWidget executes a plugin's declarative UI widget command via command.exec
+// inside the standard stdio sandbox with host-enforced timeout, parsing and
+// sanitizing the declarative WidgetData JSON output (§4.4).
+func (m *Manager) RenderWidget(ctx context.Context, rec PluginRecord, spec WidgetSpec) (*WidgetData, error) {
+	if rec.Unhealthy || rec.Manifest == nil {
+		return nil, fmt.Errorf("plugin %q is unhealthy", rec.Plugin.Name)
+	}
+	timeout := spec.EffectiveTimeout()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	args := spec.Args
+	if args == nil {
+		args = []string{}
+	}
+	params := map[string]any{
+		"subcommand": spec.Command,
+		"argv":       args,
+	}
+	res, err := m.Invoke(callCtx, rec.Plugin, rec.Manifest, MethodCommandExec, params)
+	if err != nil {
+		return nil, err
+	}
+	if !res.Response.OK {
+		if res.Response.Error != nil {
+			return nil, fmt.Errorf("%s: %s", res.Response.Error.Code, res.Response.Error.Message)
+		}
+		return nil, errors.New("widget command.exec returned ok=false")
+	}
+	var cmdOut struct {
+		ExitCode int    `json:"exit_code"`
+		Stdout   string `json:"stdout"`
+		Stderr   string `json:"stderr"`
+	}
+	if err := json.Unmarshal(res.Response.Result, &cmdOut); err != nil {
+		return nil, fmt.Errorf("invalid command.exec result: %w", err)
+	}
+	if cmdOut.ExitCode != 0 {
+		msg := strings.TrimSpace(cmdOut.Stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(cmdOut.Stdout)
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("widget command %q exited with status %d: %s", spec.Command, cmdOut.ExitCode, clampWidgetText(msg, 160))
+		}
+		return nil, fmt.Errorf("widget command %q exited with status %d", spec.Command, cmdOut.ExitCode)
+	}
+	raw := strings.TrimSpace(cmdOut.Stdout)
+	if raw == "" {
+		return nil, fmt.Errorf("widget command %q returned empty stdout", spec.Command)
+	}
+	var data WidgetData
+	if err := json.Unmarshal([]byte(raw), &data); err != nil {
+		return nil, fmt.Errorf("invalid widget JSON from %s/%s: %w", rec.Plugin.Name, spec.ID, err)
+	}
+	data.Sanitize()
+	return &data, nil
+}
+
 // --- High-level Hook Dispatchers (with on-demand filtering & failure isolation) ---
 
 func (m *Manager) pluginsForHook(ctx context.Context, hookName string) []PluginRecord {

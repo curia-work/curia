@@ -28,6 +28,7 @@ import {
   getQuotaRemainingSeverity,
   resolveQuotaWindow,
 } from '../utils/metrics';
+import { PluginStatusbarWidgets } from './PluginWidgets';
 import { QuotaPopover } from './QuotaPopover';
 
 function getServerDotColor(entry?: ServerRuntimeEntry): string {
@@ -493,6 +494,8 @@ export const BottomStatusBar: React.FC = React.memo(() => {
             )}
           </button>
         )}
+
+        <PluginStatusbarWidgets footerRef={footerRef} />
       </div>
 
       {/* Right: Integrated Shell, Memory, Theme, Settings Action Buttons */}

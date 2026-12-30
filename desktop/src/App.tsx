@@ -6,6 +6,7 @@ import { BottomStatusBar } from './components/BottomStatusBar';
 import { CommandPalette } from './components/CommandPalette';
 import { MainWorkspace } from './components/MainWorkspace';
 import { MemoryInsightsDrawer } from './components/MemoryInsightsDrawer';
+import { useHasSidebarPluginWidgets } from './components/PluginWidgets';
 import { TidyMemoryConfirmDialog } from './components/TidyMemoryConfirmDialog';
 import {
   RightInspector,
@@ -80,9 +81,11 @@ export const App: React.FC = () => {
     })),
   );
 
+  const hasSidebarPluginWidgets = useHasSidebarPluginWidgets();
   // Derived boolean selector: avoids re-rendering App on every WS event / turnsCache tick
   const showRightInspector = useWorkbenchStore((s) => {
     if (!s.rightInspectorOpen) return false;
+    if (hasSidebarPluginWidgets) return true;
     const serverSessions =
       s.servers[s.selectedServerId]?.state?.sessions ?? EMPTY_SESSIONS;
     const activeSessionMeta = serverSessions.find(

@@ -1013,5 +1013,14 @@
   "voice.toastEnabled": "Dictée vocale activée dans la zone de saisie",
   "voice.toastDisabled": "Dictée vocale désactivée",
   "voice.toastSaved": "Configuration de dictée vocale enregistrée",
-  "voice.toastApiKeyCleared": "Clé API vocale effacée"
+  "voice.toastApiKeyCleared": "Clé API vocale effacée",
+
+  "plugins.widgetRefreshAria": "Actualiser {title}",
+  "plugins.widgetRefreshTitle": "Actualiser {title} maintenant",
+  "plugins.widgetUpdatedAt": "Mis à jour à {time}",
+  "plugins.widgetLoading": "Actualisation du widget...",
+  "plugins.widgetEmpty": "Aucune donnée disponible",
+  "plugins.widgetCircuitOpen": "Actualisation auto en pause après des erreurs répétées ; cliquez sur actualiser pour réessayer",
+  "plugins.widgetFocusSidebar": "Afficher dans le panneau latéral",
+  "plugins.widgetStatusbarAria": "Ouvrir les détails de {title}"
 }
