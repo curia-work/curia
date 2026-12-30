@@ -22,6 +22,10 @@ var (
 	agyWorkerReportRe       = regexp.MustCompile(`(?:worker\s+的汇报|汇报)「([^」]+)」`)
 	agyForwardedMsgRe       = regexp.MustCompile(`(?s)\[curia\]\s*(?:秘书转来的消息|(?:worker\s+\S+|\S+)\s*(?:的消息|委托给你的任务))(?:（不是用户在你窗口里打的字）)?[：:]?\s*(.*)`)
 	agyDesktopUserMsgRe     = regexp.MustCompile(`(?s)\[curia\]\s*(?:用户从桌面端发来的消息|User message from desktop)(?:\s*(?:（[^）]*）|\([^)]*\)))?[：:]\s*(.*)`)
+	agyDesktopUserHeaderRe  = regexp.MustCompile(`(?m)^[ \t]*\[curia\]\s*(?:用户从桌面端发来的消息|User message from desktop)(?:\s*(?:（[^）]*）|\([^)]*\)))?[：:]`)
+	agyNonDesktopBoundaryRe = regexp.MustCompile(`(?m)\n[ \t]*\n[ \t]*(?:\[(?:curia|agentsec)(?:\s+(?:通知|进度|提醒|错误|watchdog|notice|error))\]|Task logs are available at:|Log:\s*file://)`)
+	agyRedeliveredNoteRe    = regexp.MustCompile(`^(?:（这一条可能上一轮已贴过一次，那时那一轮因 API 错误中断了）|\(this one may have been shown once already, in a turn that broke off on an API error\))\s*\n?`)
+	agySysTagBoundaryRe     = regexp.MustCompile(`(?i)</?SYSTEM_MESSAGE>`)
 	agyBgTaskIDRe           = regexp.MustCompile(`(?i)^\s*(?:Created At:[^\n]*\n)?Tool is running as a background task with task id:\s*([^\s"'<>]+)`)
 	agyTaskDescStartRe      = regexp.MustCompile(`(?m)^Task Description:\s*`)
 	agyTaskFinishedRe       = regexp.MustCompile(`(?i)Task id "([^"]+)" (finished|was cancel(?:l)?ed) with result:`)
@@ -29,6 +33,8 @@ var (
 	agyConvIDRe             = regexp.MustCompile(`["']?(?:conversationId|conversation_id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:/-]+)["']?`)
 	agyInternalWatchRe      = regexp.MustCompile(`^\s*(?:cd\s+(?:'[^']+'|"[^"]+"|[^\s&;|()<>` + "`" + `]+)\s*&&\s*)?(?:(?:nohup|env|exec)\s+)*(?:(?:-u\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*(?:['"]?(?:[^\s'"&;|()]*/)?python3?(?:\.\d+)?['"]?\s+)?['"]?(?:[^\s'"&;|()]*/)?(?:curia|agentsec|claudesec)['"]?\s+watch(?:\s+[^\s&;|()<>` + "`" + `]+)*\s*(?:(?:[0-9]*>>?|&>>?|<)\s*(?:&[0-9]+|[^\s&;|()<>` + "`" + `]+)\s*)*&?\s*$`)
 	agyWatchOutputRe        = regexp.MustCompile(`(?i)(?:\[(?:curia|agentsec)(?:\s+通知|\s+提醒)?\]|(?:curia|agentsec)-shim:\s*empty response|已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)`)
+	agyWatchDuplicateRe     = regexp.MustCompile(`(?i)(?:已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)`)
+	agySyncWatchUMBRe       = regexp.MustCompile(`(?i)(?:\[(?:curia|agentsec)\s+(?:通知|错误|异常|提醒|notice|error|watchdog)\]|定时提醒|worker\s+report\s+"[^"]+")`)
 	internalBgSysTextRe     = regexp.MustCompile(`(?i)^\s*(?:\[后台事件\]|\[(?:curia|agentsec)(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)`)
 	agySysLeadRe            = regexp.MustCompile(`^The following is a <SYSTEM_MESSAGE> not actually sent by the user[^\n]*\n*`)
 	agySysInnerRe           = regexp.MustCompile(`(?s)<SYSTEM_MESSAGE>(.*)</SYSTEM_MESSAGE>`)
@@ -402,17 +408,96 @@ func extractAgySystemInner(raw string) string {
 	return s
 }
 
+// extractAgyDesktopUserMessages extracts all desktop user messages from an agy
+// SYSTEM_MESSAGE or synchronous `curia watch` tool output. Supports both single
+// messages and coalesced multi-message batches (`FormatEventBatch`) so consecutive
+// desktop messages (including image-only or caption+image) are each preserved as
+// distinct user turns in exact order.
+func extractAgyDesktopUserMessages(raw string) []string {
+	inner := extractAgySystemInner(raw)
+	if inner == "" {
+		return nil
+	}
+	cleaned := strings.ReplaceAll(inner, "\r\n", "\n")
+	cleaned = agySysTagBoundaryRe.ReplaceAllString(cleaned, "\n")
+	cleaned = strings.TrimSpace(agyTrailingLogRe.ReplaceAllString(cleaned, ""))
+	if cleaned == "" {
+		return nil
+	}
+	locs := agyDesktopUserHeaderRe.FindAllStringIndex(cleaned, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(locs))
+	for i, loc := range locs {
+		start := loc[1]
+		end := len(cleaned)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		seg := cleaned[start:end]
+		if b := agyNonDesktopBoundaryRe.FindStringIndex(seg); b != nil {
+			seg = seg[:b[0]]
+		}
+		seg = strings.TrimSpace(agyTrailingLogRe.ReplaceAllString(seg, ""))
+		seg = strings.TrimSpace(agyRedeliveredNoteRe.ReplaceAllString(seg, ""))
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+func nextUniqueAgyTurnID(state *streamState, base string, seq int) string {
+	cand := base
+	if seq > 0 {
+		cand = fmt.Sprintf("%s-%d", base, seq+1)
+	}
+	if _, exists := state.headingByTurn[cand]; !exists {
+		return cand
+	}
+	for n := seq + 2; ; n++ {
+		next := fmt.Sprintf("%s-%d", base, n)
+		if _, exists := state.headingByTurn[next]; !exists {
+			return next
+		}
+	}
+}
+
+func appendAgyDesktopUserTurns(state *streamState, stepKey int, ts string, msgs []string) {
+	if len(msgs) == 0 {
+		return
+	}
+	state.agyBgPendingTurn = nil
+	state.agyBgPromoted = false
+	state.agyBgSilent = false
+	state.agyBgTurnIdx = -1
+	state.agyRoundKind = "user"
+	state.agyUserRoundDone = false
+	state.liveThinking = ""
+	base := fmt.Sprintf("agy-step-%d", stepKey)
+	for i, body := range msgs {
+		blocks, heading := SplitMarkdownBlocks(body, "", 0)
+		turnID := nextUniqueAgyTurnID(state, base, i)
+		state.turns = append(state.turns, &Turn{
+			TurnID:    turnID,
+			Role:      "user",
+			Timestamp: ts,
+			Blocks:    blocks,
+		})
+		state.headingByTurn[turnID] = heading
+	}
+}
+
 func classifyAgySystemMessage(raw string) (string, string) {
 	inner := extractAgySystemInner(raw)
 	if inner == "" {
 		return "hook", ""
 	}
-	cleaned := strings.TrimSpace(agyTrailingLogRe.ReplaceAllString(strings.ReplaceAll(inner, "\r\n", "\n"), ""))
-	if dm := agyDesktopUserMsgRe.FindStringSubmatch(cleaned); dm != nil {
-		if body := strings.TrimSpace(dm[1]); body != "" {
-			return "desktop_user", body
-		}
+	if msgs := extractAgyDesktopUserMessages(raw); len(msgs) > 0 {
+		return "desktop_user", msgs[0]
 	}
+	cleaned := strings.TrimSpace(agyTrailingLogRe.ReplaceAllString(strings.ReplaceAll(inner, "\r\n", "\n"), ""))
 	if fm := agyForwardedMsgRe.FindStringSubmatch(cleaned); fm != nil {
 		if body := strings.TrimSpace(fm[1]); body != "" {
 			return "forwarded", "[秘书转达] " + body
@@ -443,6 +528,13 @@ func classifyAgySystemMessage(raw string) (string, string) {
 		return "bg_event", "[后台事件] 后台任务完成"
 	}
 	return "bg_event", "[后台事件] 系统后台唤醒"
+}
+
+func isSyncWatchUMBEvent(text string) bool {
+	if agySyncWatchUMBRe.MatchString(text) {
+		return true
+	}
+	return agyWorkerReportRe.MatchString(text) || agyForwardedMsgRe.MatchString(text)
 }
 
 func agyToolCallsHaveSilent(rawTCs []any) bool {
@@ -516,6 +608,8 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		}
 		state.agyBgPendingTurn = nil
 		state.agyBgPromoted = false
+		state.agyBgSilent = false
+		state.agyBgTurnIdx = -1
 		state.agyRoundKind = "user"
 		state.agyUserRoundDone = false
 		state.agyPendingTCs = nil
@@ -524,7 +618,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 		if text == "" || isBootstrap {
 			return
 		}
-		turnID := fmt.Sprintf("agy-step-%d", stepKey)
+		turnID := nextUniqueAgyTurnID(state, fmt.Sprintf("agy-step-%d", stepKey), 0)
 		blocks, heading := SplitMarkdownBlocks(text, "", 0)
 		state.turns = append(state.turns, &Turn{
 			TurnID:    turnID,
@@ -581,31 +675,30 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 			}
 		}
 
+		if desktopMsgs := extractAgyDesktopUserMessages(rawContent); len(desktopMsgs) > 0 {
+			appendAgyDesktopUserTurns(state, stepKey, ts, desktopMsgs)
+			return
+		}
 		smKind, smLabel := classifyAgySystemMessage(rawContent)
 		if smKind == "desktop_user" && smLabel != "" {
-			state.agyBgPendingTurn = nil
-			state.agyBgPromoted = false
-			state.agyRoundKind = "user"
-			state.agyUserRoundDone = false
-			state.liveThinking = ""
-			blocks, heading := SplitMarkdownBlocks(smLabel, "", 0)
-			turnID := fmt.Sprintf("agy-step-%d", stepKey)
-			state.turns = append(state.turns, &Turn{
-				TurnID:    turnID,
-				Role:      "user",
-				Timestamp: ts,
-				Blocks:    blocks,
-			})
-			state.headingByTurn[turnID] = heading
+			appendAgyDesktopUserTurns(state, stepKey, ts, []string{smLabel})
 			return
 		}
 		if state.agyRoundKind == "user" && !state.agyUserRoundDone {
+			return
+		}
+		if smKind == "hook" && strings.Contains(innerSys, "PostInvocation hook:") && state.agyRoundKind == "background" && state.agyBgSilent {
+			// PostInvocation hook (e.g. watch_heal) continuing an already-silenced background round:
+			// keep agyBgSilent armed so any trailing acknowledgement text is also suppressed.
+			state.agyBgRoundDone = false
 			return
 		}
 		if state.agyRoundKind != "background" || state.agyBgRoundDone {
 			state.agyRoundKind = "background"
 			state.agyBgRoundDone = false
 			state.agyBgPromoted = false
+			state.agyBgSilent = false
+			state.agyBgTurnIdx = -1
 			state.agyBgPendingTurn = nil
 			state.agyBgPendingHead = ""
 			state.agyBgTriggerLabel = smLabel
@@ -898,6 +991,22 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 
 		var turn *Turn
 		var turnID string
+		if (state.agyRoundKind == "background" || state.agyRoundKind == "") && (hasSilent || state.agyBgSilent) {
+			// Background/non-user round invoked `curia silent`: suppress even when the model
+			// also emitted brief parenthetical text (e.g. "（已静默处理）"), and retroactively
+			// mark any earlier promoted turn from this same background round as silent.
+			state.agyRoundKind = "background"
+			state.agyBgSilent = true
+			state.agyBgRoundDone = true
+			state.agyBgPendingTurn = nil
+			if state.agyBgPromoted && state.agyBgTurnIdx >= 0 && state.agyBgTurnIdx < len(state.turns) {
+				state.turns[state.agyBgTurnIdx].Silent = true
+			}
+			if !isRunningStep {
+				state.liveThinking = ""
+			}
+			return
+		}
 		if state.agyRoundKind == "background" && !state.agyBgPromoted {
 			if !hasText {
 				if state.agyBgPendingTurn == nil {
@@ -942,6 +1051,7 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 				state.turns = append(state.turns, turn)
 				state.headingByTurn[turnID] = ""
 			}
+			state.agyBgTurnIdx = len(state.turns) - 1
 			state.agyBgPromoted = true
 		} else {
 			if len(state.turns) > 0 && state.turns[len(state.turns)-1].Role == "assistant" {
@@ -1097,17 +1207,65 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 			}
 		}
 
+		var watchCmdLine string
+		if matchedTC != nil && (matchedToolName == "run_command" || matchedToolName == "schedule" || matchedToolName == "run_workflow") {
+			watchCmdLine = matchedTC.cmdLine
+		} else if pair, ok := state.agyPendingCmds[effCallID]; ok {
+			watchCmdLine = pair[1]
+		}
+		watchTaskDesc := extractTaskDescription(outText)
+		isWatchResult := isInternalWatchCommand(watchCmdLine, watchTaskDesc)
+
 		var targetTurn *Turn
 		if state.agyRoundKind == "background" && !state.agyBgPromoted && state.agyBgPendingTurn != nil {
 			targetTurn = state.agyBgPendingTurn
 		} else if len(state.turns) > 0 && state.turns[len(state.turns)-1].Role == "assistant" {
 			targetTurn = state.turns[len(state.turns)-1]
-		} else {
-			return
 		}
-		attachToolResultToTurn(targetTurn, callID, outRaw, status, isError)
-		if status == "RUNNING" && len(state.liveActions) > 0 {
-			state.liveActions[len(state.liveActions)-1].Status = "RUNNING"
+		if targetTurn != nil {
+			attachToolResultToTurn(targetTurn, callID, outRaw, status, isError)
+			if status == "RUNNING" && len(state.liveActions) > 0 {
+				state.liveActions[len(state.liveActions)-1].Status = "RUNNING"
+			}
+		}
+		// When `curia watch` returns synchronously (a queued desktop message or UMB event was
+		// already waiting when the secretary re-armed `curia watch`), agy records the watch stdout
+		// in a GENERIC tool result rather than a SYSTEM_MESSAGE. Guard against background-task
+		// handoff outputs (`agyBgTaskIDRe`) so we never double-extract or prematurely reset state.
+		if isWatchResult && !agyBgTaskIDRe.MatchString(outText) {
+			if desktopMsgs := extractAgyDesktopUserMessages(outText); len(desktopMsgs) > 0 {
+				appendAgyDesktopUserTurns(state, stepKey, ts, desktopMsgs)
+			} else if trimmedOut := strings.TrimSpace(outText); trimmedOut != "" && !agyWatchDuplicateRe.MatchString(trimmedOut) && isSyncWatchUMBEvent(trimmedOut) {
+				smKind, smLabel := classifyAgySystemMessage(trimmedOut)
+				if state.agyRoundKind != "user" || state.agyUserRoundDone {
+					state.agyRoundKind = "background"
+				}
+				state.agyBgSilent = false
+				state.agyBgRoundDone = false
+				state.agyBgPromoted = false
+				state.agyBgTurnIdx = -1
+				state.agyBgPendingTurn = nil
+				state.agyBgPendingHead = ""
+				state.agyBgTriggerLabel = smLabel
+				state.agyBgTriggerTS = ts
+				state.agyBgStepKey = stepKey
+				if smKind == "forwarded" && smLabel != "" {
+					blocks, _ := SplitMarkdownBlocks(smLabel, "", 0)
+					for i := range blocks {
+						blocks[i].SectionHeading = ""
+					}
+					turnID := nextUniqueAgyTurnID(state, fmt.Sprintf("agy-step-%d", stepKey), 0)
+					state.turns = append(state.turns, &Turn{
+						TurnID:    turnID,
+						Role:      "system",
+						Timestamp: ts,
+						Blocks:    blocks,
+					})
+					state.headingByTurn[turnID] = ""
+					state.agyBgPromoted = true
+					state.agyBgTriggerLabel = ""
+				}
+			}
 		}
 	}
 }

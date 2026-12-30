@@ -1298,7 +1298,7 @@ export function normalizeOutgoingComparisonText(raw: string): string {
     '',
   );
   text = text.replace(
-    /\n*(?:附图[：:]|\[Attachments\]|\*\*附图\/附件\*\*[：:])\s*(?:\n[ \t]*[-*]\s+[^\n]+)+/gi,
+    /\n*(?:附图[：:]|\[Attachments\]|\*\*附图\/附件\*\*[：:])[ \t]*(?:\n+[ \t]*[-*]\s+[^\n]+)+/gi,
     '',
   );
   text = text.replace(/\n*>\s*附件[：:][^\n]+/g, '');
@@ -1356,17 +1356,74 @@ function batchReviewContentMatches(pendingText: string, serverText: string): boo
   return true;
 }
 
+function extractPendingAttachmentNeedles(
+  attachments: UploadedAttachment[],
+): string[] {
+  const strong: string[] = [];
+  const fallback: string[] = [];
+  const push = (arr: string[], val?: string) => {
+    const clean = String(val || '').trim();
+    if (!clean || /^data:/i.test(clean)) return;
+    if (!arr.includes(clean)) arr.push(clean);
+  };
+  for (const att of attachments) {
+    const prevStrongLen = strong.length;
+    push(strong, att.remote_path);
+    push(strong, att.path);
+    push(strong, att.id);
+    for (const full of [att.remote_path, att.path]) {
+      const s = String(full || '').trim().replace(/\/+$/, '');
+      if (s && s.includes('/')) {
+        push(strong, s.slice(s.lastIndexOf('/') + 1));
+      }
+    }
+    if (strong.length === prevStrongLen) {
+      push(fallback, att.filename);
+    }
+  }
+  return strong.length > 0 ? strong : fallback;
+}
+
+const SERVER_ATTACHMENT_REF_RE =
+  /(?:(?:^|\n)[ \t]*(?:附图[：:]|\[Attachments\]|\*\*附图\/附件\*\*[：:])|(?:\/|~\/)[^\s`"'()]*\/(?:\.user_uploaded|attachments)\/[^\s`"'()]+|(?:^|\n)[ \t]*[-*]\s+`?(?:\/|~\/)[^`\n]+\.(?:png|jpe?g|webp|gif)`?)/i;
+
+function hasServerAttachmentRef(serverRawText: string): boolean {
+  return SERVER_ATTACHMENT_REF_RE.test(serverRawText);
+}
+
+function classifyPendingAttachmentMatch(
+  pending: PendingOutgoingMessage,
+  serverRawText: string,
+): 'match' | 'conflict' | 'none' {
+  if (!pending.attachments || pending.attachments.length === 0) {
+    return 'none';
+  }
+  const needles = extractPendingAttachmentNeedles(pending.attachments);
+  if (needles.length === 0) {
+    return 'none';
+  }
+  if (needles.some((needle) => serverRawText.includes(needle))) {
+    return 'match';
+  }
+  if (hasServerAttachmentRef(serverRawText)) {
+    return 'conflict';
+  }
+  return 'none';
+}
+
 function pendingMatchesServerTurnText(
   pending: PendingOutgoingMessage,
   serverRawText: string,
 ): boolean {
+  const attMatch = classifyPendingAttachmentMatch(pending, serverRawText);
   if (batchReviewContentMatches(pending.text, serverRawText)) {
-    return true;
+    return attMatch !== 'conflict';
   }
   const pNorm = normalizeOutgoingComparisonText(pending.text);
   const sNorm = normalizeOutgoingComparisonText(serverRawText);
 
   if (pNorm && sNorm) {
+    if (attMatch === 'conflict') return false;
     if (sNorm === pNorm) return true;
     const minLen = Math.min(pNorm.length, sNorm.length);
     if (minLen >= 6 && (sNorm.includes(pNorm) || pNorm.includes(sNorm))) {
@@ -1375,19 +1432,16 @@ function pendingMatchesServerTurnText(
     if (minLen >= 16 && commonPrefixLength(pNorm, sNorm) / minLen >= 0.8) {
       return true;
     }
+    if (attMatch === 'match' && (sNorm.includes(pNorm) || pNorm.includes(sNorm))) {
+      return true;
+    }
     return false;
   }
 
   if (!pNorm && pending.attachments.length > 0) {
-    if (!sNorm) return true;
-    for (const att of pending.attachments) {
-      const needles = [att.remote_path, att.path, att.filename, att.id].filter(
-        (v): v is string => Boolean(v && v.trim()),
-      );
-      if (needles.some((needle) => serverRawText.includes(needle))) {
-        return true;
-      }
-    }
+    if (attMatch === 'match') return true;
+    if (attMatch === 'conflict') return false;
+    if (!sNorm && !hasServerAttachmentRef(serverRawText)) return true;
   }
 
   return false;
@@ -1487,6 +1541,9 @@ export function reconcilePendingOutgoing(
       if (cand.turn.role !== 'user') return false;
       if (consumedServerIds.has(cand.turn.turn_id)) return false;
       if (baselineSet && baselineSet.has(cand.turn.turn_id)) return false;
+      if (classifyPendingAttachmentMatch(pending, cand.rawText) === 'conflict') {
+        return false;
+      }
       if (
         cand.isoTsMs !== null &&
         cand.isoTsMs < pending.createdAt - PENDING_OUTGOING_TIME_SKEW_MS

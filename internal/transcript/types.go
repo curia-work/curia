@@ -125,6 +125,8 @@ type streamState struct {
 	agyUserRoundDone  bool
 	agyBgRoundDone    bool
 	agyBgPromoted     bool
+	agyBgSilent       bool
+	agyBgTurnIdx      int
 	agyBgTriggerLabel string
 	agyBgTriggerTS    string
 	agyBgStepKey      int
@@ -157,6 +159,7 @@ func newStreamState(source, path string, ino uint64, hasIno bool) *streamState {
 		codexPendingCmds:  make(map[string][2]string),
 		claudeTasks:       make(map[string]LiveStep),
 		claudeNextTaskID:  1,
+		agyBgTurnIdx:      -1,
 	}
 }
 

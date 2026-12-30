@@ -76,6 +76,112 @@ func (t *TmuxRunner) HasSession(sock, session string) bool {
 	return err == nil
 }
 
+// SessionWindowInspect summarizes live and dead windows in a local tmux session
+// while explicitly guarding secretary windows (pane %0 or secretary role).
+type SessionWindowInspect struct {
+	LiveWindows      map[string]bool
+	DeadWindows      map[string]bool
+	LiveNameToWindow map[string]string
+	DeadNameToWindow map[string]string
+	SecretaryWindows map[string]bool
+}
+
+// InspectSessionWindows inspects all panes in a local tmux session in one tmux call.
+func (t *TmuxRunner) InspectSessionWindows(sock, session string) SessionWindowInspect {
+	res := SessionWindowInspect{
+		LiveWindows:      map[string]bool{},
+		DeadWindows:      map[string]bool{},
+		LiveNameToWindow: map[string]string{},
+		DeadNameToWindow: map[string]string{},
+		SecretaryWindows: map[string]bool{},
+	}
+	if session == "" && t != nil {
+		session = t.Session
+	}
+	if session == "" {
+		return res
+	}
+	raw, err := t.run(nil, sock, "",
+		"list-panes", "-s", "-t", "="+session,
+		"-F", "#{window_id}|#{window_name}|#{pane_id}|#{pane_dead}|#{@curia-role}|#{@curia_role}",
+	)
+	if err != nil {
+		return res
+	}
+	winNames := map[string]string{}
+	hasLiveWorkerPane := map[string]bool{}
+	hasDeadWorkerPane := map[string]bool{}
+	hasSidebarPane := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 6)
+		if len(parts) < 4 {
+			continue
+		}
+		wid := strings.TrimSpace(parts[0])
+		wname := strings.TrimSpace(parts[1])
+		pid := strings.TrimSpace(parts[2])
+		dead := strings.TrimSpace(parts[3]) == "1"
+		role1 := ""
+		role2 := ""
+		if len(parts) >= 5 {
+			role1 = strings.ToLower(strings.TrimSpace(parts[4]))
+		}
+		if len(parts) >= 6 {
+			role2 = strings.ToLower(strings.TrimSpace(parts[5]))
+		}
+		if wid == "" {
+			continue
+		}
+		winNames[wid] = wname
+		role := role1
+		if role == "" {
+			role = role2
+		}
+		if pid == "%0" || role == "secretary" || wname == "secretary" ||
+			role == "notices" || role == "queue" || role == "status" ||
+			role == "reminders" || role == "dashboard" {
+			res.SecretaryWindows[wid] = true
+		}
+		if role == "worker-sidebar" || role == "sidebar" || strings.Contains(role, "sidebar") {
+			hasSidebarPane[wid] = true
+			continue
+		}
+		if role == "notices" || role == "queue" || role == "status" ||
+			role == "reminders" || role == "dashboard" {
+			continue
+		}
+		if dead {
+			hasDeadWorkerPane[wid] = true
+		} else {
+			hasLiveWorkerPane[wid] = true
+		}
+	}
+	for wid := range winNames {
+		if hasLiveWorkerPane[wid] {
+			res.LiveWindows[wid] = true
+			if !res.SecretaryWindows[wid] {
+				if wn := winNames[wid]; wn != "" {
+					if _, exists := res.LiveNameToWindow[wn]; !exists {
+						res.LiveNameToWindow[wn] = wid
+					}
+				}
+			}
+		} else if !res.SecretaryWindows[wid] && (hasDeadWorkerPane[wid] || hasSidebarPane[wid]) {
+			res.DeadWindows[wid] = true
+			if wn := winNames[wid]; wn != "" {
+				if _, exists := res.DeadNameToWindow[wn]; !exists {
+					res.DeadNameToWindow[wn] = wid
+				}
+			}
+		}
+	}
+	return res
+}
+
 // AliveWindows returns a map of live window IDs (e.g. "@1") across the session (or server if session == "").
 func (t *TmuxRunner) AliveWindows(sock, session string) map[string]bool {
 	out := map[string]bool{}
@@ -350,7 +456,8 @@ func (t *TmuxRunner) ResolveWorkerPane(sock, windowID string) string {
 		if first == "" {
 			first = pid
 		}
-		if role != "sidebar" {
+		rl := strings.ToLower(strings.TrimSpace(role))
+		if rl != "sidebar" && rl != "worker-sidebar" && !strings.Contains(rl, "sidebar") {
 			return pid
 		}
 	}

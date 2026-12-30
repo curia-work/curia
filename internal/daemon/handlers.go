@@ -1478,6 +1478,7 @@ func (d *Daemon) workerManager() *worker.Manager {
 	d.tmuxMu.RUnlock()
 	return worker.NewManager(worker.Options{
 		Home:        d.Home,
+		CuriaBin:    d.opts.CuriaBin,
 		Registry:    d.Registry,
 		TmuxBridge:  bridge,
 		TmuxSocket:  cfg.TmuxSocket,

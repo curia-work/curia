@@ -1212,7 +1212,11 @@ export const RightInspector: React.FC = React.memo(() => {
                 >
                   <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600, flexWrap: 'wrap' }}>
-                      <span className={`status-dot ${child.status}`} />
+                      <span
+                        className={`status-dot ${child.status}`}
+                        title={t(`status.tooltip.${child.status}`)}
+                        aria-hidden="true"
+                      />
                       <span>{child.name}</span>
                       {child.engine && <span className="tag mono">{child.engine}</span>}
                       {child.host && <span className="tag host">{child.host}</span>}

@@ -7,11 +7,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/curia-work/curia/internal/agents"
 	"github.com/curia-work/curia/internal/config"
+	"github.com/curia-work/curia/internal/lifecycle"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/remote"
+	"github.com/curia-work/curia/internal/worker"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -209,6 +213,7 @@ func (d *Daemon) ensureHostMux(rt resolvedRemoteTarget, remoteBin string) (*remo
 	if d.RemoteMux == nil || d.UDS == nil {
 		return nil, fmt.Errorf("remote mux or UDS server not initialized")
 	}
+	var muxRef atomic.Pointer[remote.HostMux]
 	muxOpts := remote.HostMuxOptions{
 		Target:            rt.dialTarget(),
 		Dial:              d.buildRemoteDialOptions(rt),
@@ -218,6 +223,13 @@ func (d *Daemon) ensureHostMux(rt resolvedRemoteTarget, remoteBin string) (*remo
 		AutoReconnect:     true,
 		OnStateChange: func(connected bool, reason string) {
 			d.broadcastStateAsync(false, "remote_host."+reason, true)
+			if connected {
+				hk := ""
+				if m := muxRef.Load(); m != nil {
+					hk = m.HostKey()
+				}
+				d.triggerRemoteViewRestore(hk)
+			}
 		},
 	}
 	// Only deploy automatically if no explicit remote binary path was provided;
@@ -226,7 +238,269 @@ func (d *Daemon) ensureHostMux(rt resolvedRemoteTarget, remoteBin string) (*remo
 		muxOpts.Deploy = &remote.DeployOptions{}
 	}
 	mux, _, err := d.RemoteMux.GetOrCreate(muxOpts)
+	if mux != nil {
+		muxRef.Store(mux)
+	}
 	return mux, err
+}
+
+const defaultRemoteViewRestoreThrottle = 15 * time.Second
+
+func autoRestoreRemoteViewEnabled(cfg *config.Config) bool {
+	if cfg == nil || cfg.Raw == nil {
+		return true
+	}
+	for _, key := range []string{"auto_restore_remote_view", "remote_view_auto_restore"} {
+		v, ok := cfg.Raw[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case bool:
+			return x
+		case string:
+			return !agents.SettingOff(x)
+		case float64:
+			return x != 0
+		case int:
+			return x != 0
+		}
+	}
+	return true
+}
+
+func (d *Daemon) remoteViewRestoreThrottle() time.Duration {
+	if d.opts.RemoteViewRestoreThrottle > 0 {
+		return d.opts.RemoteViewRestoreThrottle
+	}
+	return defaultRemoteViewRestoreThrottle
+}
+
+func (d *Daemon) startRemoteViewRestoreLoop() {
+	if d.remoteViewRestoreRunning.Swap(true) {
+		return
+	}
+	d.wg.Add(1)
+	go d.remoteViewRestoreLoop()
+}
+
+// triggerRemoteViewRestore schedules a debounced, non-blocking check to restore
+// missing local tmux mirror tabs for alive remote workers on targetHostKey (or all
+// connected remote hosts when targetHostKey == "").
+func (d *Daemon) triggerRemoteViewRestore(targetHostKey string) {
+	if d.opts.DisableRemoteMux || d.opts.DisableRemoteViewAutoRestore || d.RemoteMux == nil || d.isStopped() {
+		return
+	}
+	d.remoteViewPendingMu.Lock()
+	if strings.TrimSpace(targetHostKey) == "" {
+		d.remoteViewRestoreAll = true
+	} else {
+		if d.remoteViewPendingHosts == nil {
+			d.remoteViewPendingHosts = map[string]bool{}
+		}
+		d.remoteViewPendingHosts[targetHostKey] = true
+	}
+	d.remoteViewPendingMu.Unlock()
+
+	select {
+	case d.remoteViewRestoreCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) remoteViewRestoreLoop() {
+	defer d.wg.Done()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-d.remoteViewRestoreCh:
+			// Brief coalesce window to absorb reconnect bursts before inspecting tmux.
+			timer := time.NewTimer(150 * time.Millisecond)
+			select {
+			case <-d.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			d.remoteViewPendingMu.Lock()
+			all := d.remoteViewRestoreAll
+			d.remoteViewRestoreAll = false
+			hosts := make([]string, 0, len(d.remoteViewPendingHosts))
+			for hk := range d.remoteViewPendingHosts {
+				hosts = append(hosts, hk)
+				delete(d.remoteViewPendingHosts, hk)
+			}
+			d.remoteViewPendingMu.Unlock()
+
+			if all {
+				_ = d.restoreRemoteViewTabs(d.ctx, "")
+			} else {
+				for _, hk := range hosts {
+					if d.ctx.Err() != nil {
+						return
+					}
+					_ = d.restoreRemoteViewTabs(d.ctx, hk)
+				}
+			}
+		}
+	}
+}
+
+// restoreRemoteViewTabs idempotently recreates missing/dead local tmux mirror tabs
+// (`<worker>@<host>`) for remote workers that are active in registry.json (non-shelved,
+// non-closed) and confirmed alive on a connected remote HostMux, without ever stealing
+// focus or touching the secretary window/pane (%0).
+func (d *Daemon) restoreRemoteViewTabs(ctx context.Context, targetHostKey string) int {
+	if d.isStopped() || d.opts.DisableRemoteMux || d.opts.DisableRemoteViewAutoRestore || d.RemoteMux == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = d.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return 0
+	}
+
+	cfg := config.Load(d.Home)
+	if !autoRestoreRemoteViewEnabled(cfg) {
+		return 0
+	}
+
+	d.remoteViewRestoreMu.Lock()
+	defer d.remoteViewRestoreMu.Unlock()
+
+	mgr := d.workerManager()
+	defer mgr.Shutdown()
+
+	sock := cfg.TmuxSocket
+	sess := cfg.TmuxSession
+	if sess == "" || !mgr.Tmux.HasSession(sock, sess) {
+		return 0
+	}
+
+	reg, err := d.Registry.Read()
+	if err != nil || reg == nil || len(reg.Workers) == 0 {
+		return 0
+	}
+
+	inspect := mgr.Tmux.InspectSessionWindows(sock, sess)
+	throttle := d.remoteViewRestoreThrottle()
+	now := time.Now()
+
+	type candidate struct {
+		name string
+		w    registry.Worker
+		mux  *remote.HostMux
+	}
+	var cands []candidate
+	for name, w := range reg.Workers {
+		if w == nil {
+			continue
+		}
+		host := strings.TrimSpace(w.String("host"))
+		win := strings.TrimSpace(w.String("window"))
+		if host == "" || win == "" {
+			continue
+		}
+		st := strings.ToUpper(strings.TrimSpace(w.String("status")))
+		if st == "SHELVED" || st == "CLOSED" {
+			continue
+		}
+		mux := d.lookupHostMuxForWorker(w, cfg)
+		if mux == nil || !mux.Connected() {
+			continue
+		}
+		if targetHostKey != "" && mux.HostKey() != targetHostKey {
+			continue
+		}
+		// Already has a live local mirror window -> nothing to do.
+		if lw := strings.TrimSpace(w.String("local_window")); lw != "" && inspect.LiveWindows[lw] && !inspect.SecretaryWindows[lw] {
+			continue
+		}
+		// Existing live window with exact `<worker>@<host>` tab name -> persist local_window idempotently.
+		tabName := worker.RemoteViewTabName(name, w.String("host_alias"), host)
+		if byName := inspect.LiveNameToWindow[tabName]; byName != "" && !inspect.SecretaryWindows[byName] {
+			_ = d.Registry.Update(func(r *registry.Registry) error {
+				if rw := r.Workers[name]; rw != nil {
+					rw["local_window"] = byName
+				}
+				return nil
+			})
+			continue
+		}
+		// Per-worker throttle guard prevents rapid duplicate spawns on flaky links.
+		if lastAt := d.remoteViewRestoreAt[name]; !lastAt.IsZero() && now.Sub(lastAt) < throttle {
+			continue
+		}
+		cands = append(cands, candidate{name: name, w: w, mux: mux})
+	}
+
+	if len(cands) == 0 {
+		return 0
+	}
+
+	type hostSessKey struct {
+		hostKey string
+		sess    string
+	}
+	type listRes struct {
+		out string
+		err string
+	}
+	remoteLists := map[hostSessKey]listRes{}
+	restored := 0
+
+	for _, c := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		remoteSess := strings.TrimSpace(c.w.String("remote_session"))
+		k := hostSessKey{hostKey: c.mux.HostKey(), sess: remoteSess}
+		lr, ok := remoteLists[k]
+		if !ok {
+			cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			resp, herr := c.mux.SendHostCommand(cmdCtx, "tmux.list_windows", map[string]any{"session": remoteSess})
+			cancel()
+			if herr != nil {
+				lr.err = herr.Error()
+			} else if resp != nil {
+				if !resp.OK && resp.Error != "" {
+					lr.err = resp.Error
+				} else if resp.Payload != nil {
+					lr.out, _ = resp.Payload["output"].(string)
+					lr.err, _ = resp.Payload["error"].(string)
+				}
+			}
+			remoteLists[k] = lr
+		}
+		check := lifecycle.ParseTmuxWindowCheckOutput(lr.out, lr.err, strings.TrimSpace(c.w.String("window")), strings.TrimSpace(c.w.String("host")))
+		if check.Status != lifecycle.WindowStatusAlive {
+			continue
+		}
+		if d.testBeforeRemoteViewOpen != nil {
+			d.testBeforeRemoteViewOpen(c.name)
+		}
+		freshW, _ := d.Registry.Lookup(c.name, false)
+		if freshW == nil {
+			continue
+		}
+		freshSt := strings.ToUpper(strings.TrimSpace(freshW.String("status")))
+		if freshSt == "SHELVED" || freshSt == "CLOSED" {
+			continue
+		}
+		if strings.TrimSpace(freshW.String("host")) == "" || strings.TrimSpace(freshW.String("window")) == "" {
+			continue
+		}
+		d.remoteViewRestoreAt[c.name] = time.Now()
+		if lw := mgr.OpenRemoteViewTab(c.name, freshW, cfg, false); lw != "" {
+			restored++
+		}
+	}
+	return restored
 }
 
 // triggerRemoteReconcile schedules an asynchronous remote HostMux reconciliation
