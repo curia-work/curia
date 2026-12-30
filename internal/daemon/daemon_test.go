@@ -1417,3 +1417,160 @@ func TestWSPTYForwardEscapeAndArrowKeysToTmuxPane(t *testing.T) {
 	}
 	t.Fatalf("timed out waiting for /ws/pty Escape/Arrow bytes; got %x (%q), want substring %x", []byte(raw.String()), raw.String(), []byte(wantSeq))
 }
+
+func TestStateAndDecisionsIncludeAskedDoingAndTodoQueueItems(t *testing.T) {
+	home := t.TempDir()
+	// Pre-populate queue.md with the exact `curia queue add --asked` format under `## 待答`
+	// plus a `## 待问` item and `## 搁置` / `## 记录` items.
+	queueMD := `# 决策队列
+
+## 记录
+
+- #150 记录一条备忘
+
+## 搁置
+
+- #151 [curia] 以后再看的问题
+
+## 待问（按优先级）
+
+- #163 [worker-a] 是否开启自动清理？（高）
+
+## 待答
+
+- #162 [curia] 2026-12-30 已问：Workbench 右栏是否展示待答条目？
+
+## 已处理
+
+- #140 2026-12-29 旧决策（用户答：好的）
+`
+	if err := os.WriteFile(filepath.Join(home, "queue.md"), []byte(queueMD), 0o644); err != nil {
+		t.Fatalf("write queue.md: %v", err)
+	}
+
+	// Also add another `--asked` item via queue.Store.AddQueueItem to verify CLI-produced format round-trips cleanly.
+	qs := queue.NewStore(home)
+	qs.LanguageOverride = "zh"
+	added, err := qs.AddQueueItem("是否保留旧版兼容字段？", queue.AddQueueOptions{
+		Worker:  "curia",
+		Section: "doing",
+		Today:   "2026-12-30",
+	})
+	if err != nil {
+		t.Fatalf("AddQueueItem doing: %v", err)
+	}
+	if added.Num == nil {
+		t.Fatalf("expected assigned number for added doing item")
+	}
+
+	d := startTestDaemon(t, Options{Home: home})
+
+	resp, raw := doHTTP(t, "GET", d.URL()+"/api/state", d.Token, nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /api/state: %d %s", resp.StatusCode, string(raw))
+	}
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("unmarshal /api/state: %v", err)
+	}
+
+	qMap, ok := state["queue"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected queue object in /api/state, got %T", state["queue"])
+	}
+	doingList, _ := qMap["doing"].([]any)
+	todoList, _ := qMap["todo"].([]any)
+	if len(doingList) != 2 || len(todoList) != 1 {
+		t.Fatalf("expected queue.doing=2 and queue.todo=1, got doing=%d todo=%d (%s)", len(doingList), len(todoList), string(raw))
+	}
+
+	decs, ok := state["decisions"].([]any)
+	if !ok {
+		t.Fatalf("expected decisions array in /api/state, got %T", state["decisions"])
+	}
+	if len(decs) != 3 {
+		t.Fatalf("expected 3 decisions (2 doing + 1 todo), got %d: %+v", len(decs), decs)
+	}
+
+	byNum := map[int]map[string]any{}
+	for _, entry := range decs {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			t.Fatalf("decision entry is not object: %T", entry)
+		}
+		num := int(m["number"].(float64))
+		byNum[num] = m
+	}
+
+	d162, ok := byNum[162]
+	if !ok {
+		t.Fatalf("expected #162 (doing/待答) in /api/state decisions, got %+v", decs)
+	}
+	if d162["section"] != "doing" {
+		t.Fatalf("expected #162 section=doing, got %v", d162["section"])
+	}
+	if d162["status"] != "pending" {
+		t.Fatalf("expected #162 status=pending, got %v", d162["status"])
+	}
+	if d162["asked_at"] != "2026-12-30" {
+		t.Fatalf("expected #162 asked_at=2026-12-30, got %v", d162["asked_at"])
+	}
+	if d162["worker"] != "curia" {
+		t.Fatalf("expected #162 worker=curia, got %v", d162["worker"])
+	}
+	if d162["question"] != "Workbench 右栏是否展示待答条目？" || d162["text"] != "Workbench 右栏是否展示待答条目？" {
+		t.Fatalf("expected #162 question & text to match parsed body, got question=%q text=%q", d162["question"], d162["text"])
+	}
+	if _, ok := d162["details"].([]any); !ok {
+		t.Fatalf("expected #162 details array, got %T", d162["details"])
+	}
+	if _, ok := d162["options"].([]any); !ok {
+		t.Fatalf("expected #162 options array, got %T", d162["options"])
+	}
+
+	dAdded, ok := byNum[*added.Num]
+	if !ok {
+		t.Fatalf("expected CLI-added doing #%d in decisions, got %+v", *added.Num, decs)
+	}
+	if dAdded["section"] != "doing" || dAdded["asked_at"] != "2026-12-30" || dAdded["status"] != "pending" {
+		t.Fatalf("unexpected CLI-added doing decision: %+v", dAdded)
+	}
+
+	d163, ok := byNum[163]
+	if !ok {
+		t.Fatalf("expected #163 (todo/待问) in decisions, got %+v", decs)
+	}
+	if d163["section"] != "todo" || d163["status"] != "pending" || d163["question"] != "是否开启自动清理？" {
+		t.Fatalf("unexpected #163 decision: %+v", d163)
+	}
+
+	// Verify /api/decisions matches /api/state decisions
+	resp2, raw2 := doHTTP(t, "GET", d.URL()+"/api/decisions", d.Token, nil, nil)
+	if resp2.StatusCode != 200 {
+		t.Fatalf("GET /api/decisions: %d %s", resp2.StatusCode, string(raw2))
+	}
+	var decResp map[string]any
+	if err := json.Unmarshal(raw2, &decResp); err != nil {
+		t.Fatalf("unmarshal /api/decisions: %v", err)
+	}
+	if got, _ := decResp["decisions"].([]any); len(got) != 3 {
+		t.Fatalf("expected 3 items from /api/decisions, got %d", len(got))
+	}
+
+	// Answering #162 removes it from decisions and queue.doing
+	resp3, raw3 := doHTTP(t, "POST", d.URL()+"/api/queue/162/decide", d.Token, map[string]any{"answer": "必须展示"}, nil)
+	if resp3.StatusCode != 200 {
+		t.Fatalf("POST /api/queue/162/decide: %d %s", resp3.StatusCode, string(raw3))
+	}
+	resp4, raw4 := doHTTP(t, "GET", d.URL()+"/api/state", d.Token, nil, nil)
+	if resp4.StatusCode != 200 {
+		t.Fatalf("GET /api/state after decide: %d %s", resp4.StatusCode, string(raw4))
+	}
+	var after map[string]any
+	if err := json.Unmarshal(raw4, &after); err != nil {
+		t.Fatalf("unmarshal /api/state after decide: %v", err)
+	}
+	if afterDecs, _ := after["decisions"].([]any); len(afterDecs) != 2 {
+		t.Fatalf("expected 2 decisions after answering #162, got %d: %+v", len(afterDecs), afterDecs)
+	}
+}

@@ -4,6 +4,11 @@ import {
   normalizeTuiKeys,
   normalizeTuiState,
 } from '../utils/tuiKeys';
+import {
+  getPendingDecisions,
+  isPendingDecision,
+  normalizeDecisionList,
+} from '../utils/decisions';
 import { getDesktopBridge } from '../api/bridge';
 import {
   DaemonHttpError,
@@ -5598,7 +5603,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     for (const sid of visibleIds) {
       const state = servers[sid]?.state;
       const sessions = state?.sessions ?? [];
-      const decisions = state?.decisions ?? [];
+      const decisions = getPendingDecisions(state);
       for (const sess of sessions) {
         if (
           isClosableDoneWorker(sess, sessions, {
@@ -6151,12 +6156,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (event.type === 'state.updated' && payload.state) {
       const rawNextState = payload.state as DaemonState;
-      const nextState: DaemonState = Array.isArray(rawNextState.sessions)
-        ? {
-            ...rawNextState,
-            sessions: rawNextState.sessions.map(normalizeSessionStatus),
-          }
-        : rawNextState;
+      const nextState: DaemonState = {
+        ...rawNextState,
+        ...(Array.isArray(rawNextState.sessions)
+          ? { sessions: rawNextState.sessions.map(normalizeSessionStatus) }
+          : {}),
+        decisions: normalizeDecisionList(rawNextState.decisions),
+      };
       let stateChanged = false;
       set((s) => {
         const entry = s.servers[serverId];
@@ -6399,7 +6405,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (event.type === 'queue.updated' && (Array.isArray(payload.decisions) || payload.queue)) {
       const incomingDecisions = Array.isArray(payload.decisions)
-        ? (payload.decisions as DaemonState['decisions'])
+        ? normalizeDecisionList(payload.decisions)
         : undefined;
       const incomingTodos = Array.isArray(payload.todos)
         ? (payload.todos as DaemonState['todos'])
@@ -7067,17 +7073,13 @@ export function isSessionBlockedOrPermission(
   return turnsResp?.tui_state?.status === 'waiting_permission' && !isAutoHandled;
 }
 
-const UNRESOLVED_DECISION_STATUSES = new Set(['pending', 'todo', 'doing']);
-
 function hasUnresolvedDecisionForWorker(
   workerName: string,
   decisions?: DaemonState['decisions'],
 ): boolean {
   return Boolean(
     decisions?.some(
-      (d) =>
-        d.worker === workerName &&
-        UNRESOLVED_DECISION_STATUSES.has(String(d.status || '').toLowerCase()),
+      (d) => d.worker === workerName && isPendingDecision(d),
     ),
   );
 }
@@ -7091,7 +7093,7 @@ export function isSessionNeedsFocus(
   if (resolveEffectiveSessionStatus(session, turnsResp) === 'needs_attention') {
     return true;
   }
-  if (hasUnresolvedDecisionForWorker(session.name, serverState?.decisions)) {
+  if (hasUnresolvedDecisionForWorker(session.name, getPendingDecisions(serverState))) {
     return true;
   }
   return false;

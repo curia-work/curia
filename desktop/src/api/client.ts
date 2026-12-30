@@ -2,12 +2,12 @@ import type {
   DaemonLocaleItemResponse,
   DaemonLocaleListResponse,
 } from '../i18n/types';
+import { normalizeDecisionList } from '../utils/decisions';
 import type {
   AttachmentUploadRequest,
   CreateReminderRequest,
   CreateShellRequest,
   DaemonState,
-  DecisionItem,
   FileContentResponse,
   InsightsResponse,
   InteractiveShellSession,
@@ -605,6 +605,7 @@ export function normalizeDaemonState(
     return {
       ...state,
       sessions: state.sessions.map(normalizeSessionStatus),
+      decisions: normalizeDecisionList(state.decisions),
     };
   }
 
@@ -677,7 +678,7 @@ export function normalizeDaemonState(
     }),
   ];
 
-  const decisions = Array.isArray(raw.decisions) ? (raw.decisions as DecisionItem[]) : [];
+  const decisions = normalizeDecisionList(raw.decisions);
   const todos = Array.isArray(raw.todos) ? (raw.todos as TodoItem[]) : [];
 
   return {
