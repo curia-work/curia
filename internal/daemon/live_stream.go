@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,12 +35,34 @@ var (
 type liveStreamEntry struct {
 	session   string
 	text      string
+	tools     []transcript.ToolCall
+	toolsSig  string
 	updatedAt string
 	watching  bool
 	isRemote  bool
 	gen       uint64
 	cancel    context.CancelFunc
 	triggered time.Time
+}
+
+func cloneToolCallsSlice(in []transcript.ToolCall) []transcript.ToolCall {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]transcript.ToolCall, len(in))
+	copy(out, in)
+	return out
+}
+
+func liveToolsFingerprint(tools []transcript.ToolCall) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(tools)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 type remoteHostKeyCacheEntry struct {
@@ -98,12 +121,17 @@ func (d *Daemon) ActiveLiveStreamWatcherCount() int {
 }
 
 func (d *Daemon) liveStreamSnapshot(session string) (text, updatedAt string) {
+	text, _, updatedAt = d.liveStreamFullSnapshot(session)
+	return text, updatedAt
+}
+
+func (d *Daemon) liveStreamFullSnapshot(session string) (text string, tools []transcript.ToolCall, updatedAt string) {
 	d.liveStreamMu.Lock()
 	defer d.liveStreamMu.Unlock()
 	if e := d.liveStreams[session]; e != nil {
-		return e.text, e.updatedAt
+		return e.text, cloneToolCallsSlice(e.tools), e.updatedAt
 	}
-	return "", ""
+	return "", nil, ""
 }
 
 func (d *Daemon) isSessionViewedForLiveStream(session string) bool {
@@ -398,6 +426,13 @@ func (d *Daemon) readAgyPersistedContext(session, engine string, meta registry.W
 	return "", "", false
 }
 
+func (d *Daemon) readAgyPersistedOpenRoundTools(session, engine string, meta registry.Worker) []transcript.ToolCall {
+	if p, ok := d.Providers.Transcript.(AgyStreamToolsProvider); ok {
+		return p.AgyLiveStreamOpenRoundTools(d.Home, session, engine, meta)
+	}
+	return nil
+}
+
 // convergeRemoteLiveStreamsOnView stops remote live-stream samplers for sessions the user
 // has navigated away from, preventing background SSH/HostMux polling of unviewed remote workers.
 func (d *Daemon) convergeRemoteLiveStreamsOnView(activeSession string) {
@@ -514,7 +549,7 @@ func (d *Daemon) stopLiveStream(session string, broadcastClear bool, reason stri
 		return
 	}
 	var cancel context.CancelFunc
-	hadText := false
+	hadPreview := false
 
 	d.liveStreamMu.Lock()
 	if e := d.liveStreams[s]; e != nil {
@@ -522,9 +557,11 @@ func (d *Daemon) stopLiveStream(session string, broadcastClear bool, reason stri
 		e.cancel = nil
 		e.watching = false
 		e.gen++
-		if e.text != "" {
-			hadText = true
+		if e.text != "" || len(e.tools) > 0 {
+			hadPreview = true
 			e.text = ""
+			e.tools = nil
+			e.toolsSig = ""
 			e.updatedAt = ""
 		}
 	}
@@ -533,10 +570,11 @@ func (d *Daemon) stopLiveStream(session string, broadcastClear bool, reason stri
 	if cancel != nil {
 		cancel()
 	}
-	if broadcastClear && hadText && !d.isStopped() && d.Events.ClientCount() > 0 {
+	if broadcastClear && hadPreview && !d.isStopped() && d.Events.ClientCount() > 0 {
 		d.Events.Broadcast("live_stream.updated", map[string]any{
 			"session":                s,
 			"live_stream_text":       "",
+			"live_stream_tools":      []transcript.ToolCall{},
 			"live_stream_updated_at": "",
 			"reason":                 reason,
 		}, s)
@@ -558,6 +596,8 @@ func (d *Daemon) stopAllLiveStreams() {
 		e.watching = false
 		e.gen++
 		e.text = ""
+		e.tools = nil
+		e.toolsSig = ""
 		e.updatedAt = ""
 	}
 	d.liveStreamMu.Unlock()
@@ -581,6 +621,8 @@ func (d *Daemon) stopAllLiveStreamsOnNoClients() {
 		e.watching = false
 		e.gen++
 		e.text = ""
+		e.tools = nil
+		e.toolsSig = ""
 		e.updatedAt = ""
 	}
 	d.liveStreamMu.Unlock()
@@ -602,10 +644,12 @@ func (d *Daemon) onSessionTranscriptUpdated(session string) {
 	}
 	d.liveStreamMu.Lock()
 	e := d.liveStreams[s]
-	hasActivity := e != nil && (e.watching || e.text != "")
+	hasActivity := e != nil && (e.watching || e.text != "" || len(e.tools) > 0)
 	curText := ""
+	var curTools []transcript.ToolCall
 	if e != nil {
 		curText = e.text
+		curTools = cloneToolCallsSlice(e.tools)
 	}
 	d.liveStreamMu.Unlock()
 	if !hasActivity {
@@ -626,10 +670,26 @@ func (d *Daemon) onSessionTranscriptUpdated(session string) {
 			d.liveStreamMu.Lock()
 			if cur := d.liveStreams[s]; cur != nil && cur.text == curText {
 				cur.text = ""
-				cur.updatedAt = ""
+				if len(cur.tools) == 0 {
+					cur.updatedAt = ""
+				}
 			}
 			d.liveStreamMu.Unlock()
 		}
+	}
+	if len(curTools) > 0 {
+		persistedTools := d.readAgyPersistedOpenRoundTools(s, eng, meta)
+		remainingTools := transcript.DeduplicateAgyLiveStreamTools(curTools, persistedTools)
+		nextSig := liveToolsFingerprint(remainingTools)
+		d.liveStreamMu.Lock()
+		if cur := d.liveStreams[s]; cur != nil && cur.toolsSig == liveToolsFingerprint(curTools) {
+			cur.tools = remainingTools
+			cur.toolsSig = nextSig
+			if cur.text == "" && len(cur.tools) == 0 {
+				cur.updatedAt = ""
+			}
+		}
+		d.liveStreamMu.Unlock()
 	}
 }
 
@@ -772,16 +832,23 @@ func (d *Daemon) runLiveStreamLoop(ctx context.Context, session string, gen uint
 			LastAssistantText: lastAssistant,
 			RoundDone:         roundDone,
 		}
+		newerTurn := false
 		if roundDone && transcript.HasNewerAgyUserTurn(screen, lastUser) {
 			// A new user prompt has appeared after the previous completed round's
 			// lastUserText, meaning the new round's USER_INPUT has not landed in
 			// transcript.jsonl yet. Do not suppress via RoundDone or anchor/dedup
 			// against the previous round.
 			streamOpts = transcript.AgyLiveStreamOptions{}
+			newerTurn = true
 		}
 		extracted := transcript.ExtractAgyLiveStreamTextWithOptions(screen, streamOpts)
+		extractedTools := transcript.ExtractAgyLiveStreamToolsWithOptions(screen, streamOpts)
+		if !newerTurn && !streamOpts.RoundDone && len(extractedTools) > 0 {
+			persistedTools := d.readAgyPersistedOpenRoundTools(session, eng, meta)
+			extractedTools = transcript.DeduplicateAgyLiveStreamTools(extractedTools, persistedTools)
+		}
 
-		d.updateLiveStreamIfGen(session, gen, extracted, tuiState)
+		d.updateLiveStreamIfGen(session, gen, extracted, extractedTools, tuiState)
 		return true
 	}
 
@@ -805,21 +872,24 @@ func (d *Daemon) runLiveStreamLoop(ctx context.Context, session string, gen uint
 }
 
 func (d *Daemon) clearLiveStreamIfGen(session string, gen uint64, broadcast bool, reason string, tuiState map[string]any) bool {
-	hadText := false
+	hadPreview := false
 	d.liveStreamMu.Lock()
 	if e := d.liveStreams[session]; e != nil && e.gen == gen {
-		if e.text != "" {
-			hadText = true
+		if e.text != "" || len(e.tools) > 0 {
+			hadPreview = true
 			e.text = ""
+			e.tools = nil
+			e.toolsSig = ""
 			e.updatedAt = ""
 		}
 	}
 	d.liveStreamMu.Unlock()
 
-	if broadcast && hadText && !d.isStopped() && d.Events.ClientCount() > 0 {
+	if broadcast && hadPreview && !d.isStopped() && d.Events.ClientCount() > 0 {
 		payload := map[string]any{
 			"session":                session,
 			"live_stream_text":       "",
+			"live_stream_tools":      []transcript.ToolCall{},
 			"live_stream_updated_at": "",
 			"reason":                 reason,
 		}
@@ -828,19 +898,22 @@ func (d *Daemon) clearLiveStreamIfGen(session string, gen uint64, broadcast bool
 		}
 		d.Events.Broadcast("live_stream.updated", payload, session)
 	}
-	return hadText
+	return hadPreview
 }
 
-func (d *Daemon) updateLiveStreamIfGen(session string, gen uint64, nextText string, tuiState map[string]any) {
+func (d *Daemon) updateLiveStreamIfGen(session string, gen uint64, nextText string, nextTools []transcript.ToolCall, tuiState map[string]any) {
 	nowStr := ""
-	if nextText != "" {
+	if nextText != "" || len(nextTools) > 0 {
 		nowStr = time.Now().UTC().Format(time.RFC3339Nano)
 	}
+	nextSig := liveToolsFingerprint(nextTools)
 	changed := false
 	d.liveStreamMu.Lock()
 	if e := d.liveStreams[session]; e != nil && e.gen == gen {
-		if e.text != nextText {
+		if e.text != nextText || e.toolsSig != nextSig {
 			e.text = nextText
+			e.tools = cloneToolCallsSlice(nextTools)
+			e.toolsSig = nextSig
 			e.updatedAt = nowStr
 			changed = true
 		}
@@ -848,9 +921,14 @@ func (d *Daemon) updateLiveStreamIfGen(session string, gen uint64, nextText stri
 	d.liveStreamMu.Unlock()
 
 	if changed && !d.isStopped() && d.Events.ClientCount() > 0 {
+		outTools := cloneToolCallsSlice(nextTools)
+		if outTools == nil {
+			outTools = []transcript.ToolCall{}
+		}
 		payload := map[string]any{
 			"session":                session,
 			"live_stream_text":       nextText,
+			"live_stream_tools":      outTools,
 			"live_stream_updated_at": nowStr,
 		}
 		if tuiState != nil {
@@ -860,15 +938,17 @@ func (d *Daemon) updateLiveStreamIfGen(session string, gen uint64, nextText stri
 	}
 }
 
-// enrichTurnsWithLiveStream attaches live_stream_text & live_stream_updated_at to a
-// GET /api/sessions/<name>/turns response and arms active-only live stream sampling
-// when an agy session is actively running and at least one frontend WS client is subscribed.
+// enrichTurnsWithLiveStream attaches live_stream_text, live_stream_tools &
+// live_stream_updated_at to a GET /api/sessions/<name>/turns response and arms
+// active-only live stream sampling when an agy session is actively running and
+// at least one frontend WS client is subscribed.
 func (d *Daemon) enrichTurnsWithLiveStream(session, engine string, meta registry.Worker, resp map[string]any) {
 	if resp == nil {
 		return
 	}
 	d.convergeRemoteLiveStreamsOnView(session)
 	resp["live_stream_text"] = ""
+	resp["live_stream_tools"] = []transcript.ToolCall{}
 	resp["live_stream_updated_at"] = ""
 	if !isAgyLiveStreamSession(engine, meta) {
 		return
@@ -887,21 +967,29 @@ func (d *Daemon) enrichTurnsWithLiveStream(session, engine string, meta registry
 		d.maybeStartLiveStream(session, false)
 	}
 
-	text, updatedAt := d.liveStreamSnapshot(session)
-	if text == "" {
+	text, tools, updatedAt := d.liveStreamFullSnapshot(session)
+	if text == "" && len(tools) == 0 {
 		return
 	}
 
-	// Ensure we never return stale live_stream_text that is already covered by the
+	// Ensure we never return stale live preview that is already covered by the
 	// persisted turns in this exact HTTP response (skipping when roundDone==true so
 	// an unpersisted newer round isn't deduped against the previous completed round).
 	_, lastAssistant, roundDone := d.readAgyPersistedContext(session, engine, meta)
-	if !roundDone && lastAssistant != "" {
+	if !roundDone && lastAssistant != "" && text != "" {
 		text = transcript.DeduplicateAgyLiveStreamText(text, lastAssistant)
-		if text == "" {
-			updatedAt = ""
-		}
+	}
+	if !roundDone && len(tools) > 0 {
+		persistedTools := d.readAgyPersistedOpenRoundTools(session, engine, meta)
+		tools = transcript.DeduplicateAgyLiveStreamTools(tools, persistedTools)
+	}
+	if text == "" && len(tools) == 0 {
+		updatedAt = ""
+	}
+	if tools == nil {
+		tools = []transcript.ToolCall{}
 	}
 	resp["live_stream_text"] = text
+	resp["live_stream_tools"] = tools
 	resp["live_stream_updated_at"] = updatedAt
 }

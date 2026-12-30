@@ -73,6 +73,18 @@ func setupAgySecretaryDaemonForLiveStream(t *testing.T, captureFn func(ctx conte
 	return d, transcriptPath
 }
 
+func dialSubscribedTestWS(t *testing.T, d *Daemon) *testWS {
+	t.Helper()
+	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	// Consume initial hello frame so d.Events.Subscribe has completed before
+	// subsequent GET /turns calls inspect d.Events.ClientCount().
+	ev := ws.recvJSON(t, 2*time.Second)
+	if ev["type"] != "hello" {
+		t.Fatalf("expected initial hello frame on /ws/events, got %+v", ev)
+	}
+	return ws
+}
+
 func fetchTurnsJSON(t *testing.T, d *Daemon, session string) map[string]any {
 	t.Helper()
 	req, _ := http.NewRequest("GET", d.URL()+"/api/sessions/"+session+"/turns", nil)
@@ -111,7 +123,7 @@ func TestDaemonLiveStream_ZeroSamplingWhenIdleOrNoSubscribers(t *testing.T) {
 	})
 
 	// 1. Connect WS subscriber while session is IDLE and fetch /turns once.
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	body := fetchTurnsJSON(t, d, "secretary")
@@ -180,7 +192,7 @@ func TestDaemonLiveStream_StreamsIncrementallyAndClearsAtomicallyOnPersist(t *te
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Initial GET /turns while agy is in pure thinking phase arms the active watcher
@@ -330,7 +342,7 @@ func TestDaemonLiveStream_ClearsOnInterruptAndDialog(t *testing.T) {
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Arm via GET /turns while streaming.
@@ -549,7 +561,7 @@ func TestDaemonLiveStream_P1_1_RemoteSocketCacheConcurrencyBackoffAndSwitchConve
 	}
 	t.Cleanup(func() { _ = d.Stop() })
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// 1. Verify tmux_socket is forwarded on GET /turns and live stream arms for rw1.
@@ -672,7 +684,7 @@ func TestDaemonLiveStream_P1_2_RoundDoneSuppressesReplayAndDetectsNewUnpersisted
 	_ = f.Close()
 	time.Sleep(120 * time.Millisecond)
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Arm watcher while screen still shows Round 1 with stale spinner -> RoundDone=true MUST suppress replay!
@@ -730,7 +742,7 @@ func TestDaemonLiveStream_P2_2_SecretaryIdleClearsSilentlyWithoutFlashBroadcast(
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Seed secretary state as busy and arm live stream.
@@ -777,5 +789,217 @@ func TestDaemonLiveStream_P2_2_SecretaryIdleClearsSilentlyWithoutFlashBroadcast(
 	}
 	if d.ActiveLiveStreamWatcherCount() != 0 {
 		t.Fatalf("expected 0 active watchers after secretary.idle, got %d", d.ActiveLiveStreamWatcherCount())
+	}
+}
+
+func TestDaemonLiveStream_StreamsRunningToolPreviewAndClearsOnPersist(t *testing.T) {
+	var screenMu sync.RWMutex
+	curScreen := strings.Join([]string{
+		"> 请帮我分析构建日志",
+		"○ Thought for 2s",
+		"● Ran (TOKEN=secret123456 go test ./internal/daemon/...)",
+		"  ⎿  Running...",
+		"⣾ Running command...",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel",
+	}, "\n")
+
+	d, transcriptPath := setupAgySecretaryDaemonForLiveStream(t, func(_ context.Context, _ string) string {
+		screenMu.RLock()
+		defer screenMu.RUnlock()
+		return curScreen
+	})
+
+	ws := dialSubscribedTestWS(t, d)
+	defer ws.Close()
+
+	// Arm watcher via GET /turns while agy is actively executing a tool.
+	_ = fetchTurnsJSON(t, d, "secretary")
+
+	// Wait for live_stream.updated carrying live_stream_tools with redacted command and RUNNING status.
+	deadline := time.Now().Add(3 * time.Second)
+	gotLiveTool := false
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] != "live_stream.updated" {
+			continue
+		}
+		p, _ := ev["payload"].(map[string]any)
+		if p == nil || p["session"] != "secretary" {
+			continue
+		}
+		tools, _ := p["live_stream_tools"].([]any)
+		if len(tools) == 0 {
+			continue
+		}
+		first, _ := tools[0].(map[string]any)
+		cmd, _ := first["command"].(string)
+		status, _ := first["status"].(string)
+		if first["name"] == "run_command" && status == "RUNNING" && strings.Contains(cmd, "TOKEN=[REDACTED]") && !strings.Contains(cmd, "secret123456") {
+			if first["args"] != nil {
+				t.Fatalf("expected WS live_stream_tools[0].args to be nil, got %#v", first["args"])
+			}
+			wsJSON, _ := json.Marshal(ev)
+			if strings.Contains(string(wsJSON), "secret123456") {
+				t.Fatalf("plaintext secret leaked in WS live_stream.updated JSON: %s", string(wsJSON))
+			}
+			gotLiveTool = true
+			break
+		}
+	}
+	if !gotLiveTool {
+		t.Fatalf("timed out waiting for live_stream.updated with redacted RUNNING tool preview")
+	}
+
+	// GET /turns while still running returns the live_stream_tools snapshot without raw args or plaintext secrets.
+	midBody := fetchTurnsJSON(t, d, "secretary")
+	midTools, _ := midBody["live_stream_tools"].([]any)
+	if len(midTools) != 1 {
+		t.Fatalf("expected 1 live_stream_tool on mid-stream /turns, got %+v", midBody["live_stream_tools"])
+	}
+	midFirst, _ := midTools[0].(map[string]any)
+	if midFirst["args"] != nil {
+		t.Fatalf("expected HTTP GET /turns live_stream_tools[0].args to be nil, got %#v", midFirst["args"])
+	}
+	midBodyJSON, _ := json.Marshal(midBody)
+	if strings.Contains(string(midBodyJSON), "secret123456") {
+		t.Fatalf("plaintext secret leaked in HTTP GET /turns JSON: %s", string(midBodyJSON))
+	}
+
+	// Now persist PLANNER_RESPONSE (with rich toolSummary + CommandLine) + final reply to transcript.jsonl.
+	f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(
+		`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-29T09:00:02Z","status":"DONE","tool_calls":[{"id":"tc-live-1","name":"run_command","args":{"toolSummary":"运行 daemon 单测","CommandLine":"TOKEN=secret123456 go test ./internal/daemon/..."}}]}` + "\n" +
+			`{"type":"GENERIC","step_index":3,"created_at":"2026-12-29T09:00:04Z","status":"DONE","tool_call_id":"tc-live-1","content":"ok internal/daemon"}` + "\n" +
+			`{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-29T09:00:05Z","status":"DONE","content":"测试已全部通过。"}` + "\n",
+	)
+	_ = f.Close()
+
+	// Wait for turns.updated and verify persisted turn carries purpose + redacted command while live_stream_tools clears.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] == "turns.updated" {
+			break
+		}
+	}
+
+	finalBody := fetchTurnsJSON(t, d, "secretary")
+	if finalTools, _ := finalBody["live_stream_tools"].([]any); len(finalTools) != 0 {
+		t.Fatalf("expected live_stream_tools cleared after persist, got %+v", finalTools)
+	}
+	turns, _ := finalBody["turns"].([]any)
+	if len(turns) < 2 {
+		t.Fatalf("expected persisted assistant turn, got %+v", turns)
+	}
+	asst, _ := turns[len(turns)-1].(map[string]any)
+	blocks, _ := asst["blocks"].([]any)
+	if len(blocks) == 0 {
+		t.Fatalf("expected blocks on persisted assistant turn")
+	}
+	b0, _ := blocks[0].(map[string]any)
+	tcs, _ := b0["tool_calls"].([]any)
+	if len(tcs) != 1 {
+		t.Fatalf("expected 1 persisted tool call, got %+v", tcs)
+	}
+	tc0, _ := tcs[0].(map[string]any)
+	if tc0["purpose"] != "运行 daemon 单测" {
+		t.Fatalf("expected persisted purpose, got %+v", tc0)
+	}
+	if cmd, _ := tc0["command"].(string); !strings.Contains(cmd, "TOKEN=[REDACTED]") || strings.Contains(cmd, "secret123456") {
+		t.Fatalf("expected redacted persisted command, got %q", cmd)
+	}
+}
+
+func TestDaemonLiveStream_TUIStateNoSpinnerLineRedactsSpinnerTextAndPayloads(t *testing.T) {
+	// Screen intentionally omits any spinner line (e.g. "⣾ Running command...") so
+	// tui.Projector falls back to st.SpinnerText = activeTool.
+	const secret = "secret987654"
+	curScreen := strings.Join([]string{
+		"> 请帮我分析构建日志",
+		"○ Thought for 2s",
+		"● Ran (TOKEN=" + secret + " go test ./internal/daemon/...)",
+		"  ⎿  Running...",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel",
+	}, "\n")
+
+	d, _ := setupAgySecretaryDaemonForLiveStream(t, func(_ context.Context, _ string) string {
+		return curScreen
+	})
+
+	ws := dialSubscribedTestWS(t, d)
+	defer ws.Close()
+
+	// 1. HTTP GET /api/sessions/secretary/turns: tui_state.spinner_text (fallback from activeTool)
+	//    and the entire HTTP JSON payload must contain zero plaintext credentials.
+	httpBody := fetchTurnsJSON(t, d, "secretary")
+	httpTUI, _ := httpBody["tui_state"].(map[string]any)
+	if httpTUI == nil {
+		t.Fatalf("expected tui_state in HTTP GET /turns response, got %+v", httpBody)
+	}
+	if gotStatus, _ := httpTUI["status"].(string); gotStatus != "tool_running" {
+		t.Fatalf("expected HTTP tui_state.status=tool_running, got %q", gotStatus)
+	}
+	httpSpinner, _ := httpTUI["spinner_text"].(string)
+	if !strings.Contains(httpSpinner, "TOKEN=[REDACTED]") || strings.Contains(httpSpinner, secret) {
+		t.Fatalf("expected redacted HTTP tui_state.spinner_text, got %q", httpSpinner)
+	}
+	httpActiveTool, _ := httpTUI["active_tool"].(string)
+	if !strings.Contains(httpActiveTool, "TOKEN=[REDACTED]") || strings.Contains(httpActiveTool, secret) {
+		t.Fatalf("expected redacted HTTP tui_state.active_tool, got %q", httpActiveTool)
+	}
+	httpJSON, err := json.Marshal(httpBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(httpJSON), secret) {
+		t.Fatalf("plaintext secret leaked in HTTP GET /turns JSON: %s", string(httpJSON))
+	}
+
+	// 2. WS live_stream.updated: tui_state.spinner_text and the entire WS JSON payload
+	//    must contain zero plaintext credentials.
+	deadline := time.Now().Add(3 * time.Second)
+	gotWSEvent := false
+	for time.Now().Before(deadline) {
+		ev := ws.recvJSON(t, time.Until(deadline))
+		if ev["type"] != "live_stream.updated" {
+			continue
+		}
+		p, _ := ev["payload"].(map[string]any)
+		if p == nil || p["session"] != "secretary" {
+			continue
+		}
+		wsTUI, _ := p["tui_state"].(map[string]any)
+		if wsTUI == nil {
+			continue
+		}
+		wsSpinner, _ := wsTUI["spinner_text"].(string)
+		if !strings.Contains(wsSpinner, "TOKEN=[REDACTED]") || strings.Contains(wsSpinner, secret) {
+			t.Fatalf("expected redacted WS tui_state.spinner_text, got %q", wsSpinner)
+		}
+		wsActiveTool, _ := wsTUI["active_tool"].(string)
+		if !strings.Contains(wsActiveTool, "TOKEN=[REDACTED]") || strings.Contains(wsActiveTool, secret) {
+			t.Fatalf("expected redacted WS tui_state.active_tool, got %q", wsActiveTool)
+		}
+		wsJSON, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(wsJSON), secret) {
+			t.Fatalf("plaintext secret leaked in WS live_stream.updated JSON: %s", string(wsJSON))
+		}
+		gotWSEvent = true
+		break
+	}
+	if !gotWSEvent {
+		t.Fatalf("timed out waiting for WS live_stream.updated with redacted tui_state.spinner_text")
 	}
 }

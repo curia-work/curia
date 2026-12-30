@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -1269,4 +1270,270 @@ func DeduplicateAgyLiveStreamText(candidate, persisted string) string {
 		}
 	}
 	return candidate
+}
+
+var (
+	agyToolLineLeadRe    = regexp.MustCompile(`^\s*([●⏺•◉○✓✔✗✘])\s+(.+?)\s*$`)
+	agyToolCallParenRe   = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_.:-]*)\s*\((.*)\)(?:\s*(?:\(ctrl\+o to expand\)|\(.*\)|\d+(?:\.\d+)?m?s))*\s*$`)
+	agyToolVerbSpaceRe   = regexp.MustCompile(`^(?i)(Ran|Running|Executing|Read|Reading|Write|Wrote|Writing|Created|Edit|Edited|Editing|Searching|Listing|Checking|Fetching|Explored|Updated|Bash|Grep|Glob|WebSearch|WebFetch)\s+(.+?)\s*$`)
+	agyToolRunningSubRe  = regexp.MustCompile(`(?i)\b(?:Running|Executing|Reading|Writing|Editing|Searching|Fetching|Loading|Waiting)\b|\.{3}\s*$`)
+	agyToolDurationSufRe = regexp.MustCompile(`\s*(?:\(ctrl\+o to expand\)|\d+(?:\.\d+)?m?s)\s*$`)
+)
+
+func parseAgyLiveToolLine(line string) (ToolCall, bool) {
+	if !agyStreamToolHeaderRe.MatchString(line) || agyStreamBgTaskLineRe.MatchString(line) {
+		return ToolCall{}, false
+	}
+	lm := agyToolLineLeadRe.FindStringSubmatch(line)
+	if lm == nil {
+		return ToolCall{}, false
+	}
+	glyph := lm[1]
+	rest := strings.TrimSpace(agyToolDurationSufRe.ReplaceAllString(lm[2], ""))
+	if rest == "" {
+		return ToolCall{}, false
+	}
+
+	toolName := ""
+	args := map[string]any{}
+
+	if pm := agyToolCallParenRe.FindStringSubmatch(rest); pm != nil {
+		head := strings.TrimSpace(pm[1])
+		inner := strings.TrimSpace(pm[2])
+		switch strings.ToLower(head) {
+		case "ran", "running", "executing", "bash", "shell", "run_command", "exec_command":
+			toolName = "run_command"
+			args["CommandLine"] = inner
+		case "read", "reading", "read_file", "view_file":
+			toolName = "read_file"
+			args["Path"] = strings.Trim(inner, "`\"'")
+		case "write", "wrote", "writing", "write_file", "create_file":
+			toolName = "write_file"
+			args["Path"] = strings.Trim(inner, "`\"'")
+		case "edit", "edited", "editing", "edit_file":
+			toolName = "edit_file"
+			args["Path"] = strings.Trim(inner, "`\"'")
+		case "grep", "grep_search":
+			toolName = "grep"
+			args["pattern"] = inner
+		case "glob", "find_by_name":
+			toolName = "glob"
+			args["pattern"] = inner
+		case "websearch", "web_search", "search_web", "search":
+			toolName = "search_web"
+			args["query"] = inner
+		case "webfetch", "web_fetch":
+			toolName = "webfetch"
+			args["url"] = inner
+		default:
+			toolName = head
+			if inner != "" {
+				args["detail"] = inner
+			}
+		}
+	} else if vm := agyToolVerbSpaceRe.FindStringSubmatch(rest); vm != nil {
+		verb := strings.ToLower(strings.TrimSpace(vm[1]))
+		arg := strings.TrimSpace(vm[2])
+		arg = strings.TrimPrefix(arg, "shell command ")
+		arg = strings.TrimPrefix(arg, "command ")
+		switch verb {
+		case "ran", "running", "executing", "bash":
+			toolName = "run_command"
+			if strings.HasPrefix(arg, "(") && strings.HasSuffix(arg, ")") && len(arg) >= 2 {
+				arg = strings.TrimSpace(arg[1 : len(arg)-1])
+			}
+			args["CommandLine"] = arg
+		case "read", "reading":
+			toolName = "read_file"
+			args["Path"] = strings.Trim(arg, "`\"'")
+		case "write", "wrote", "writing", "created":
+			toolName = "write_file"
+			args["Path"] = strings.Trim(arg, "`\"'")
+		case "edit", "edited", "editing":
+			toolName = "edit_file"
+			args["Path"] = strings.Trim(arg, "`\"'")
+		case "grep":
+			toolName = "grep"
+			args["pattern"] = arg
+		case "glob", "explored", "listing":
+			toolName = "glob"
+			args["pattern"] = arg
+		case "searching", "websearch":
+			toolName = "search_web"
+			args["query"] = arg
+		case "fetching", "webfetch":
+			toolName = "webfetch"
+			args["url"] = arg
+		case "updated":
+			if strings.HasPrefix(strings.ToLower(arg), "step") || strings.HasPrefix(strings.ToLower(arg), "plan") || strings.HasPrefix(strings.ToLower(arg), "todo") {
+				toolName = "update_steps"
+				args["description"] = rest
+			} else {
+				toolName = "edit_file"
+				args["Path"] = strings.Trim(arg, "`\"'")
+			}
+		default:
+			toolName = verb
+			args["detail"] = arg
+		}
+	} else {
+		return ToolCall{}, false
+	}
+
+	if toolName == "" {
+		return ToolCall{}, false
+	}
+	preview := BuildToolPreview(toolName, args)
+	status := "DONE"
+	isError := false
+	switch glyph {
+	case "✗", "✘":
+		status = "ERROR"
+		isError = true
+	case "○":
+		status = "RUNNING"
+	}
+	return ToolCall{
+		Name:       toolName,
+		Args:       nil, // Never expose raw unredacted PTY args over WS/HTTP JSON; preview fields carry sanitized metadata.
+		Purpose:    preview.Purpose,
+		Summary:    preview.Summary,
+		Command:    preview.Command,
+		Detail:     preview.Detail,
+		TargetPath: preview.TargetPath,
+		Status:     status,
+		IsError:    isError,
+	}, true
+}
+
+// ExtractAgyLiveStreamToolsWithOptions extracts active/in-progress tool calls from
+// the current round of a raw agy tmux capture-pane snapshot, applying the same
+// redaction, truncation, and structured preview logic as JSONL transcript parsing.
+func ExtractAgyLiveStreamToolsWithOptions(screen string, opts AgyLiveStreamOptions) []ToolCall {
+	if opts.RoundDone || strings.TrimSpace(screen) == "" {
+		return nil
+	}
+	projState := tui.NewProjector().Project(screen, "agy")
+	if projState.PromptDialog != nil || projState.Status == "waiting_permission" || projState.Status == "interrupted" {
+		return nil
+	}
+
+	screenLines := splitAgyScreenLines(screen)
+	hasActiveSpinner := false
+	for i := len(screenLines) - 1; i >= 0 && i >= len(screenLines)-12; i-- {
+		if isAgySpinnerLine(screenLines[i].plain) {
+			hasActiveSpinner = true
+			break
+		}
+	}
+
+	region := trimAgyBottomChrome(screenLines)
+	if len(region) == 0 || looksLikeAgyPermissionModal(region) {
+		return nil
+	}
+	region = trimAgyTopBanner(region)
+	if len(region) == 0 {
+		return nil
+	}
+	region, _ = sliceAfterLastAgyUserTurn(region, opts.LastUserText)
+	if len(region) == 0 {
+		return nil
+	}
+
+	var tools []ToolCall
+	inCodeFence := false
+	for i := 0; i < len(region); i++ {
+		line := region[i].plain
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inCodeFence = !inCodeFence
+			continue
+		}
+		if inCodeFence || trimmed == "" || isAgyChromeLine(line) || isAgySpinnerLine(line) {
+			continue
+		}
+		tc, ok := parseAgyLiveToolLine(line)
+		if !ok {
+			continue
+		}
+		if tc.Name == "update_steps" {
+			continue
+		}
+		hasSubOutput := false
+		subRunning := false
+		for j := i + 1; j < len(region); j++ {
+			nextPlain := region[j].plain
+			nextTrim := strings.TrimSpace(nextPlain)
+			if nextTrim == "" {
+				break
+			}
+			if agyStreamTreeSubRe.MatchString(nextPlain) || agyStreamChecklistRowRe.MatchString(nextPlain) ||
+				strings.HasPrefix(nextPlain, "  ") || strings.HasPrefix(nextPlain, "\t") {
+				hasSubOutput = true
+				if agyToolRunningSubRe.MatchString(nextTrim) {
+					subRunning = true
+				}
+				continue
+			}
+			break
+		}
+		if !tc.IsError && subRunning {
+			tc.Status = "RUNNING"
+		}
+		tc.ID = fmt.Sprintf("live-tc-%d", len(tools))
+		tools = append(tools, tc)
+		if !hasSubOutput && hasActiveSpinner && !tc.IsError {
+			tools[len(tools)-1].Status = "RUNNING"
+		}
+	}
+
+	if len(tools) > 0 && hasActiveSpinner {
+		last := &tools[len(tools)-1]
+		if !last.IsError && (projState.Status == "tool_running" || projState.Status == "tool") {
+			last.Status = "RUNNING"
+		}
+	}
+	return tools
+}
+
+func toolCallDedupKey(tc ToolCall) string {
+	base := canonicalToolBaseName(tc.Name)
+	arg := strings.ToLower(strings.TrimSpace(tc.Command))
+	if arg == "" {
+		arg = strings.ToLower(strings.TrimSpace(tc.Detail))
+	}
+	if arg == "" {
+		arg = strings.ToLower(strings.TrimSpace(tc.Summary))
+	}
+	return base + "\x00" + arg
+}
+
+// DeduplicateAgyLiveStreamTools removes live PTY tool calls already covered by
+// persisted transcript.jsonl tool calls in the current open round so handoff has zero duplicates.
+func DeduplicateAgyLiveStreamTools(liveTools, persistedTools []ToolCall) []ToolCall {
+	if len(liveTools) == 0 {
+		return nil
+	}
+	if len(persistedTools) == 0 {
+		out := make([]ToolCall, len(liveTools))
+		copy(out, liveTools)
+		return out
+	}
+	counts := make(map[string]int, len(persistedTools))
+	for _, pt := range persistedTools {
+		counts[toolCallDedupKey(pt)]++
+	}
+	out := make([]ToolCall, 0, len(liveTools))
+	for _, lt := range liveTools {
+		k := toolCallDedupKey(lt)
+		if counts[k] > 0 {
+			counts[k]--
+			continue
+		}
+		out = append(out, lt)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

@@ -18,13 +18,18 @@ import {
   Clock,
   CornerUpLeft,
   FileCode2,
+  FilePenLine,
+  FilePlus2,
   FileText,
   GitFork,
   Image as ImageIcon,
+  ListChecks,
   Loader2,
   Maximize2,
   Paperclip,
+  Search,
   Sparkles,
+  Terminal,
   Wrench,
   X,
   XCircle,
@@ -57,13 +62,27 @@ import {
   getSessionPromptDialog,
   resolveEffectiveSessionStatus,
   resolveLiveStreamPreview,
+  resolveLiveStreamTools,
   sessionCacheKey,
   shouldShowThinkingBubble,
   useWorkbenchStore,
   type LocalContextCardEntry,
   type PendingOutgoingMessage,
 } from '../store/workbenchStore';
-import type { ReviewItem, SessionStatus, Turn, TurnBlock, UploadedAttachment } from '../types/protocol';
+import type {
+  ReviewItem,
+  SessionStatus,
+  ToolCallItem,
+  Turn,
+  TurnBlock,
+  UploadedAttachment,
+} from '../types/protocol';
+import {
+  buildToolGroupHeaderSummary,
+  isSubtaskToolName,
+  resolveToolCallDisplay,
+  type ToolCategory,
+} from '../utils/toolCallPreview';
 import {
   extractChatChoices,
   formatQuickChoiceReply,
@@ -152,6 +171,7 @@ export function isSilentAssistantTurn(
       if (!SHELL_TOOL_NAMES.has(name)) continue;
       const candidates = [
         tc.summary,
+        tc.command,
         tc.detail,
         tc.args?.CommandLine,
         tc.args?.command,
@@ -430,111 +450,236 @@ const ChatImageThumb: React.FC<{
 });
 ChatImageThumb.displayName = 'ChatImageThumb';
 
-const SUBTASK_TOOL_NAMES = new Set([
-  'invoke_subagent',
-  'agent',
-  'task',
-  'delegate',
-  'spawn_agent',
-  'subagent',
-  'swarm',
-]);
+const ToolCategoryIcon: React.FC<{ category: ToolCategory }> = React.memo(
+  ({ category }) => {
+    switch (category) {
+      case 'shell':
+        return <Terminal size={11} aria-hidden="true" />;
+      case 'read':
+        return <FileText size={11} aria-hidden="true" />;
+      case 'write':
+        return <FilePlus2 size={11} aria-hidden="true" />;
+      case 'edit':
+        return <FilePenLine size={11} aria-hidden="true" />;
+      case 'search':
+        return <Search size={11} aria-hidden="true" />;
+      case 'subagent':
+        return <Bot size={11} aria-hidden="true" />;
+      case 'plan':
+        return <ListChecks size={11} aria-hidden="true" />;
+      default:
+        return <Wrench size={11} aria-hidden="true" />;
+    }
+  },
+);
+ToolCategoryIcon.displayName = 'ToolCategoryIcon';
 
-function isSubtaskToolName(name: string): boolean {
-  return SUBTASK_TOOL_NAMES.has(String(name || '').trim().toLowerCase());
-}
+const ToolGroupBlock: React.FC<{ block: TurnBlock; isLivePreview?: boolean }> = React.memo(
+  ({ block, isLivePreview = false }) => {
+    const { t } = useI18n();
+    const [expanded, setExpanded] = useState(isLivePreview);
+    const [expandedRowKeys, setExpandedRowKeys] = useState<Record<string, boolean>>({});
+    const calls = block.tool_calls ?? EMPTY_TOOL_CALLS;
 
-const ToolGroupBlock: React.FC<{ block: TurnBlock }> = React.memo(({ block }) => {
-  const { t } = useI18n();
-  const [expanded, setExpanded] = useState(false);
-  const calls = block.tool_calls ?? EMPTY_TOOL_CALLS;
-  const subtaskCalls = useMemo(
-    () => calls.filter((c) => isSubtaskToolName(c.name)),
-    [calls],
-  );
-  const hasSubtasks = subtaskCalls.length > 0;
+    const resolvedCalls = useMemo(
+      () => calls.map((c) => resolveToolCallDisplay(c, t)),
+      [calls, t],
+    );
+    const subtaskCount = useMemo(
+      () => calls.filter((c) => isSubtaskToolName(c.name)).length,
+      [calls],
+    );
+    const hasSubtasks = subtaskCount > 0;
+    const headerSummary = useMemo(
+      () => buildToolGroupHeaderSummary(calls, t),
+      [calls, t],
+    );
+    const isAnyRunning = headerSummary.runningCount > 0;
 
-  return (
-    <div className="tool-group" data-testid="tool-group-block">
-      <button
-        type="button"
-        className="tool-group-summary"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+    const toggleRowDetail = useCallback((rowKey: string) => {
+      setExpandedRowKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+    }, []);
+
+    return (
+      <div
+        className={`tool-group${isAnyRunning ? ' is-running' : ''}${
+          isLivePreview ? ' is-live-preview' : ''
+        }`}
+        data-testid={isLivePreview ? 'live-tool-group-block' : 'tool-group-block'}
       >
-        <span className="tool-group-title">
-          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          {hasSubtasks ? (
-            <GitFork size={13} style={{ color: 'var(--purple)' }} />
-          ) : (
-            <Wrench size={13} />
-          )}
-          <span>{t('stream.toolGroupTitle', { count: calls.length })}</span>
-          {hasSubtasks && (
-            <span className="tag tool-group-subtask-pill">
-              {t('stream.toolSubtaskBadge', { count: subtaskCalls.length })}
+        <button
+          type="button"
+          className="tool-group-summary"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <span className="tool-group-title">
+            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {hasSubtasks ? (
+              <GitFork size={13} style={{ color: 'var(--purple)' }} />
+            ) : isAnyRunning ? (
+              <Loader2 size={13} className="spin" style={{ color: 'var(--accent)' }} />
+            ) : (
+              <Wrench size={13} />
+            )}
+            <span>{t('stream.toolGroupTitle', { count: calls.length })}</span>
+            {hasSubtasks && (
+              <span className="tag tool-group-subtask-pill">
+                {t('stream.toolSubtaskBadge', { count: subtaskCount })}
+              </span>
+            )}
+          </span>
+          {headerSummary.text && (
+            <span
+              className="tool-group-names"
+              title={headerSummary.title || headerSummary.text}
+              data-testid="tool-group-header-summary"
+            >
+              {headerSummary.text}
             </span>
           )}
-        </span>
-        <span className="mono tool-group-names">
-          {hasSubtasks
-            ? subtaskCalls
-                .map((c) => (c.summary ? `${c.name}: ${c.summary}` : c.name))
-                .slice(0, 2)
-                .join(' · ')
-            : calls
-                .map((c) => c.name)
-                .slice(0, 3)
-                .join(' · ')}
-        </span>
-      </button>
+        </button>
 
-      {expanded && (
-        <div className="tool-group-list">
-          {calls.map((c, idx) => {
-            const preview = c.output_preview || '';
-            const isSub = isSubtaskToolName(c.name);
-            return (
-              <div
-                key={c.id || idx}
-                className={`tool-call-item ${isSub ? 'is-subtask-call' : ''}`}
-              >
-                <div className="tool-call-row">
-                  <span className="tool-call-main">
-                    {c.status === 'done' ? (
-                      <CheckCircle2 size={13} style={{ color: 'var(--green)', flexShrink: 0 }} />
-                    ) : c.status === 'error' ? (
-                      <XCircle size={13} style={{ color: 'var(--red)', flexShrink: 0 }} />
-                    ) : (
-                      <Loader2 size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                    )}
-                    {isSub && (
-                      <Bot size={12} style={{ color: 'var(--purple)', flexShrink: 0 }} />
-                    )}
-                    <code className="mono">{c.name}</code>
-                    {c.summary && (
-                      <span className="tool-call-detail">{c.summary}</span>
-                    )}
-                  </span>
-                  {c.duration_ms !== undefined && (
-                    <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11, flexShrink: 0 }}>
-                      <Clock size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
-                      {c.duration_ms}ms
+        {expanded && (
+          <div className="tool-group-list">
+            {calls.map((c, idx) => {
+              const disp = resolvedCalls[idx];
+              const rowKey = c.id || `${idx}-${c.name}`;
+              const isRowDetailOpen = Boolean(expandedRowKeys[rowKey]);
+              const canExpandDetail = Boolean(disp.isDetailTruncated && disp.fullDetail);
+
+              return (
+                <div
+                  key={rowKey}
+                  className={`tool-call-item${disp.isSubtask ? ' is-subtask-call' : ''}${
+                    disp.status === 'running' ? ' is-running' : ''
+                  }${disp.status === 'error' ? ' is-error' : ''}`}
+                  data-testid="tool-call-item"
+                  data-tool-status={disp.status}
+                  data-tool-name={disp.rawName}
+                >
+                  <div className="tool-call-row">
+                    <span className="tool-call-main">
+                      {disp.status === 'done' ? (
+                        <CheckCircle2
+                          size={13}
+                          className="tool-call-status-icon is-done"
+                          aria-hidden="true"
+                        />
+                      ) : disp.status === 'error' ? (
+                        <XCircle
+                          size={13}
+                          className="tool-call-status-icon is-error"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Loader2
+                          size={13}
+                          className="tool-call-status-icon is-running spin"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span
+                        className={`tool-call-kind is-${disp.category}`}
+                        title={disp.rawName}
+                      >
+                        <ToolCategoryIcon category={disp.category} />
+                        <span>{disp.toolTag}</span>
+                      </span>
+                      <span
+                        className="tool-call-purpose"
+                        title={disp.purpose}
+                        data-testid="tool-call-purpose"
+                      >
+                        {disp.purpose}
+                      </span>
+                      {disp.detail && (
+                        canExpandDetail ? (
+                          <button
+                            type="button"
+                            className="tool-call-command-btn mono"
+                            title={disp.fullDetail}
+                            aria-expanded={isRowDetailOpen}
+                            aria-label={
+                              isRowDetailOpen
+                                ? t('stream.toolCollapseDetailAria')
+                                : t('stream.toolExpandDetailAria')
+                            }
+                            data-testid="tool-call-command"
+                            onClick={() => toggleRowDetail(rowKey)}
+                          >
+                            {disp.detail}
+                          </button>
+                        ) : (
+                          <code
+                            className="tool-call-command mono"
+                            title={disp.fullDetail || disp.detail}
+                            data-testid="tool-call-command"
+                          >
+                            {disp.detail}
+                          </code>
+                        )
+                      )}
                     </span>
+                    {c.duration_ms !== undefined && (
+                      <span
+                        className="mono tool-call-duration"
+                      >
+                        <Clock size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+                        {c.duration_ms}ms
+                      </span>
+                    )}
+                  </div>
+                  {canExpandDetail && isRowDetailOpen && (
+                    <pre
+                      className="tool-call-full-detail mono"
+                      data-testid="tool-call-full-detail"
+                    >
+                      {disp.fullDetail}
+                    </pre>
+                  )}
+                  {disp.outputPreview && (
+                    <pre className="tool-call-output mono">{disp.outputPreview}</pre>
                   )}
                 </div>
-                {preview && (
-                  <pre className="tool-call-output mono">{preview}</pre>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  },
+);
+ToolGroupBlock.displayName = 'ToolGroupBlock';
+
+const LiveStreamToolsBubble: React.FC<{
+  tools: ToolCallItem[];
+}> = React.memo(({ tools }) => {
+  const block = useMemo<TurnBlock>(
+    () => ({
+      block_index: 0,
+      type: 'tool_group',
+      raw_markdown: '',
+      tool_calls: tools,
+    }),
+    [tools],
+  );
+  return (
+    <div
+      className="turn-row assistant live-stream-tools-row"
+      data-testid="live-stream-tools"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="turn-bubble-wrap">
+        <article className="turn-card assistant turn-card-tool-only">
+          <ToolGroupBlock block={block} isLivePreview />
+        </article>
+      </div>
     </div>
   );
 });
-ToolGroupBlock.displayName = 'ToolGroupBlock';
+LiveStreamToolsBubble.displayName = 'LiveStreamToolsBubble';
 
 interface LightboxState {
   src: string;
@@ -1633,6 +1778,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   const {
     showThinking,
     liveStreamPreview,
+    liveStreamTools,
     hasActiveQuestionDialog,
     sessionStatus,
     connectionStatus,
@@ -1664,6 +1810,13 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
           pendingReply: hasPendingReply,
           baselineAssistantTurnId: pendingReplyEntry?.baselineAssistantTurnId ?? null,
         }),
+        liveStreamTools: resolveLiveStreamTools({
+          session: sessionMeta,
+          tuiState,
+          turns,
+          liveStreamTools: turnsResp?.live_stream_tools,
+          pendingReply: hasPendingReply,
+        }),
         hasActiveQuestionDialog: activeDialog?.kind === 'question',
         sessionStatus: sessionMeta
           ? resolveEffectiveSessionStatus(sessionMeta, turnsResp)
@@ -1672,7 +1825,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
       };
     }),
   );
-  const hasLiveStreamPreview = Boolean(liveStreamPreview);
+  const hasLiveStreamPreview = Boolean(liveStreamPreview) || liveStreamTools.length > 0;
   const pendingOutgoing = useWorkbenchStore(
     (s) => s.pendingOutgoingBySession[sessionKey] ?? EMPTY_PENDING_OUTGOING,
   );
@@ -2337,7 +2490,7 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
         pendingOutgoing.length === 0 &&
         localContextCards.length === 0 &&
         !showThinking &&
-        !liveStreamPreview ? (
+        !liveStreamPreview && liveStreamTools.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
@@ -2443,13 +2596,20 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
               />
             ))}
 
+            {liveStreamTools.length > 0 && (
+              <LiveStreamToolsBubble tools={liveStreamTools} />
+            )}
+
             {liveStreamPreview ? (
               <LiveStreamBubble
                 text={liveStreamPreview}
                 scrollRootRef={scrollPaneRef}
               />
             ) : (
-              showThinking && <ThinkingBubble scrollRootRef={scrollPaneRef} />
+              showThinking &&
+              liveStreamTools.length === 0 && (
+                <ThinkingBubble scrollRootRef={scrollPaneRef} />
+              )
             )}
           </>
         )}

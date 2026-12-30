@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -18,7 +17,11 @@ type ToolCall struct {
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`
 	Args          map[string]any `json:"args"`
+	Purpose       string         `json:"purpose,omitempty"`
+	Summary       string         `json:"summary,omitempty"`
+	Command       string         `json:"command,omitempty"`
 	Detail        string         `json:"detail"`
+	TargetPath    string         `json:"target_path,omitempty"`
 	Status        string         `json:"status"`
 	ResultPreview string         `json:"result_preview"`
 	IsError       bool           `json:"is_error"`
@@ -272,107 +275,7 @@ func unwrapAgyArg(val any) any {
 }
 
 func summarizeToolDetail(name string, args any) string {
-	if s, ok := args.(string); ok {
-		var parsed map[string]any
-		if json.Unmarshal([]byte(s), &parsed) == nil && parsed != nil {
-			args = parsed
-		}
-	}
-	m, ok := args.(map[string]any)
-	if !ok {
-		if args == nil {
-			return ""
-		}
-		return truncateRunes(collapseSpaces(fmt.Sprint(args)), 64)
-	}
-	unwrapped := make(map[string]any, len(m))
-	for k, v := range m {
-		unwrapped[k] = unwrapAgyArg(v)
-	}
-	lname := strings.ToLower(name)
-	firstNonEmpty := func(keys ...string) any {
-		for _, k := range keys {
-			if v, exists := unwrapped[k]; exists && v != nil {
-				if s, ok := v.(string); ok && s == "" {
-					continue
-				}
-				return v
-			}
-		}
-		return nil
-	}
-
-	switch lname {
-	case "read_file", "edit_file", "write_file", "read", "edit", "write", "view_file":
-		if p := firstNonEmpty("Path", "path", "file_path"); p != nil {
-			ps := fmt.Sprint(p)
-			if ps != "" {
-				return filepath.Base(ps)
-			}
-		}
-		return ""
-	case "run_command", "bash", "shell", "exec_command", "local_shell_call":
-		cmd := firstNonEmpty("toolSummary", "CommandLine", "command", "cmd")
-		if cmd == nil {
-			return ""
-		}
-		if sl, ok := cmd.([]any); ok {
-			parts := make([]string, len(sl))
-			for i, x := range sl {
-				parts[i] = fmt.Sprint(x)
-			}
-			return truncateRunes(collapseSpaces(strings.Join(parts, " ")), 64)
-		}
-		return truncateRunes(collapseSpaces(fmt.Sprint(cmd)), 64)
-	case "search_web", "grep", "grep_search", "glob", "find_by_name":
-		if q := firstNonEmpty("query", "pattern", "Pattern"); q != nil {
-			return truncateRunes(collapseSpaces(fmt.Sprint(q)), 64)
-		}
-		return ""
-	case "invoke_subagent":
-		role := strings.TrimSpace(strVal(unwrapped["Role"]))
-		tname := strings.TrimSpace(strVal(unwrapped["TypeName"]))
-		label := role
-		if role != "" && tname != "" && !strings.EqualFold(role, tname) {
-			label = fmt.Sprintf("%s (%s)", role, tname)
-		} else if label == "" {
-			label = tname
-		}
-		return truncateRunes(collapseSpaces(label), 64)
-	case "agent", "task", "spawn_agent", "subagent":
-		desc := strings.TrimSpace(strVal(firstNonEmpty("description", "role")))
-		stype := strings.TrimSpace(strVal(firstNonEmpty("subagent_type", "type")))
-		label := desc
-		if label == "" {
-			label = stype
-		}
-		if label == "" {
-			label = strVal(unwrapped["prompt"])
-		}
-		return truncateRunes(collapseSpaces(label), 64)
-	case "swarm":
-		act := strings.TrimSpace(strVal(unwrapped["action"]))
-		nm := strings.TrimSpace(strVal(unwrapped["name"]))
-		return truncateRunes(collapseSpaces(act+" "+nm), 64)
-	case "todowrite", "update_steps", "update_plan":
-		if items := firstNonEmpty("todos", "steps", "plan"); items != nil {
-			if sl, ok := items.([]any); ok {
-				return fmt.Sprintf("%d steps", len(sl))
-			}
-		}
-	case "taskcreate", "taskupdate":
-		if subj := firstNonEmpty("subject", "description", "status"); subj != nil {
-			return truncateRunes(collapseSpaces(fmt.Sprint(subj)), 64)
-		}
-		return ""
-	}
-
-	for _, v := range unwrapped {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			return truncateRunes(collapseSpaces(s), 64)
-		}
-	}
-	return ""
+	return BuildToolPreview(name, args).Detail
 }
 
 func normalizeStepStatus(raw any) string {
@@ -441,6 +344,45 @@ func reindexTurnBlocks(turn *Turn) {
 func appendToolCallToTurn(turn *Turn, call ToolCall, sectionHeading string) {
 	n := len(turn.Blocks)
 	if n > 0 && turn.Blocks[n-1].Type == "tool_group" {
+		if call.ID != "" {
+			for i := len(turn.Blocks[n-1].ToolCalls) - 1; i >= 0; i-- {
+				existing := &turn.Blocks[n-1].ToolCalls[i]
+				if existing.ID == call.ID {
+					if call.Name != "" {
+						existing.Name = call.Name
+					}
+					if len(call.Args) > 0 {
+						existing.Args = call.Args
+					}
+					if call.Purpose != "" {
+						existing.Purpose = call.Purpose
+					}
+					if call.Summary != "" {
+						existing.Summary = call.Summary
+					}
+					if call.Command != "" {
+						existing.Command = call.Command
+					}
+					if call.Detail != "" {
+						existing.Detail = call.Detail
+					}
+					if call.TargetPath != "" {
+						existing.TargetPath = call.TargetPath
+					}
+					if call.Status != "" {
+						existing.Status = call.Status
+					}
+					if call.ResultPreview != "" {
+						existing.ResultPreview = call.ResultPreview
+					}
+					if call.IsError {
+						existing.IsError = true
+					}
+					turn.Blocks[n-1].RawMarkdown = makeToolGroupSummary(turn.Blocks[n-1].ToolCalls)
+					return
+				}
+			}
+		}
 		turn.Blocks[n-1].ToolCalls = append(turn.Blocks[n-1].ToolCalls, call)
 		turn.Blocks[n-1].RawMarkdown = makeToolGroupSummary(turn.Blocks[n-1].ToolCalls)
 	} else {
@@ -461,6 +403,7 @@ func attachToolResultToTurn(turn *Turn, callID string, output any, status string
 	if isError {
 		finalStatus = "ERROR"
 	}
+	isTerminal := !strings.EqualFold(finalStatus, "RUNNING")
 	if callID != "" {
 		for bi := len(turn.Blocks) - 1; bi >= 0; bi-- {
 			if turn.Blocks[bi].Type != "tool_group" {
@@ -469,7 +412,9 @@ func attachToolResultToTurn(turn *Turn, callID string, output any, status string
 			for ti := len(turn.Blocks[bi].ToolCalls) - 1; ti >= 0; ti-- {
 				tc := &turn.Blocks[bi].ToolCalls[ti]
 				if tc.ID != "" && tc.ID == callID {
-					tc.resolved = true
+					if isTerminal {
+						tc.resolved = true
+					}
 					tc.Status = finalStatus
 					tc.IsError = isError
 					if preview != "" {
@@ -487,7 +432,9 @@ func attachToolResultToTurn(turn *Turn, callID string, output any, status string
 		for ti := range turn.Blocks[bi].ToolCalls {
 			tc := &turn.Blocks[bi].ToolCalls[ti]
 			if !tc.resolved {
-				tc.resolved = true
+				if isTerminal {
+					tc.resolved = true
+				}
 				tc.Status = finalStatus
 				tc.IsError = isError
 				if preview != "" {

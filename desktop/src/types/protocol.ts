@@ -296,13 +296,19 @@ export interface DaemonState {
 export interface ToolCallItem {
   id?: string;
   name: string;
+  purpose?: string;
   summary?: string;
+  command?: string;
   detail?: string;
+  target_path?: string;
   args?: Record<string, unknown>;
-  status: 'running' | 'done' | 'error';
+  input?: Record<string, unknown>;
+  status: 'running' | 'done' | 'error' | string;
+  is_error?: boolean;
   duration_ms?: number;
   input_preview?: string;
   output_preview?: string;
+  result_preview?: string;
 }
 
 export type TurnBlockType = 'markdown' | 'code' | 'tool_group' | 'report';
@@ -421,6 +427,7 @@ export interface SessionTurnsResponse {
   live_subtasks?: WorkerSubtask[];
   live_thinking?: string;
   live_stream_text?: string;
+  live_stream_tools?: ToolCallItem[];
   live_stream_updated_at?: string;
   live_model?: string;
   live_metrics?: SessionMetrics | null;

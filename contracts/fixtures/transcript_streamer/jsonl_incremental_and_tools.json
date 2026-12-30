@@ -94,6 +94,9 @@
                           }
                         ]
                       },
+                      "purpose": "Update steps",
+                      "summary": "Update steps",
+                      "command": "2 steps · Audit daemon endpoints",
                       "detail": "2 steps",
                       "status": "DONE",
                       "result_preview": "",
@@ -105,6 +108,8 @@
                       "args": {
                         "CommandLine": "/home/dev/.curia/bin/curia watch"
                       },
+                      "summary": "/home/dev/.curia/bin/curia watch",
+                      "command": "/home/dev/.curia/bin/curia watch",
                       "detail": "/home/dev/.curia/bin/curia watch",
                       "status": "DONE",
                       "result_preview": "",
@@ -116,7 +121,11 @@
                       "args": {
                         "Path": "/repo/core/daemon.py"
                       },
-                      "detail": "daemon.py",
+                      "purpose": "Read file",
+                      "summary": "Read core/daemon.py",
+                      "command": "core/daemon.py",
+                      "detail": "core/daemon.py",
+                      "target_path": "/repo/core/daemon.py",
                       "status": "DONE",
                       "result_preview": "",
                       "is_error": false
@@ -149,7 +158,7 @@
             },
             {
               "tool": "read_file",
-              "detail": "daemon.py",
+              "detail": "core/daemon.py",
               "status": "DONE"
             }
           ],
@@ -221,6 +230,9 @@
                           }
                         ]
                       },
+                      "purpose": "Update steps",
+                      "summary": "Update steps",
+                      "command": "2 steps · Audit daemon endpoints",
                       "detail": "2 steps",
                       "status": "DONE",
                       "result_preview": "Steps updated",
@@ -232,6 +244,8 @@
                       "args": {
                         "CommandLine": "/home/dev/.curia/bin/curia watch"
                       },
+                      "summary": "/home/dev/.curia/bin/curia watch",
+                      "command": "/home/dev/.curia/bin/curia watch",
                       "detail": "/home/dev/.curia/bin/curia watch",
                       "status": "DONE",
                       "result_preview": "Showing lines 1-50 of daemon.py",
@@ -243,7 +257,11 @@
                       "args": {
                         "Path": "/repo/core/daemon.py"
                       },
-                      "detail": "daemon.py",
+                      "purpose": "Read file",
+                      "summary": "Read core/daemon.py",
+                      "command": "core/daemon.py",
+                      "detail": "core/daemon.py",
+                      "target_path": "/repo/core/daemon.py",
                       "status": "DONE",
                       "result_preview": "",
                       "is_error": false
@@ -404,7 +422,11 @@
                       "args": {
                         "file_path": "/repo/core/daemon.py"
                       },
-                      "detail": "daemon.py",
+                      "purpose": "Read file",
+                      "summary": "Read core/daemon.py",
+                      "command": "core/daemon.py",
+                      "detail": "core/daemon.py",
+                      "target_path": "/repo/core/daemon.py",
                       "status": "DONE",
                       "result_preview": "",
                       "is_error": false
@@ -415,6 +437,8 @@
                       "args": {
                         "command": "python3 -m unittest"
                       },
+                      "summary": "python3 -m unittest",
+                      "command": "python3 -m unittest",
                       "detail": "python3 -m unittest",
                       "status": "DONE",
                       "result_preview": "",
@@ -434,7 +458,7 @@
           "live_actions": [
             {
               "tool": "Read",
-              "detail": "daemon.py",
+              "detail": "core/daemon.py",
               "status": "DONE"
             },
             {
@@ -480,7 +504,11 @@
                       "args": {
                         "file_path": "/repo/core/daemon.py"
                       },
-                      "detail": "daemon.py",
+                      "purpose": "Read file",
+                      "summary": "Read core/daemon.py",
+                      "command": "core/daemon.py",
+                      "detail": "core/daemon.py",
+                      "target_path": "/repo/core/daemon.py",
                       "status": "DONE",
                       "result_preview": "OK lines 1-20",
                       "is_error": false
@@ -491,6 +519,8 @@
                       "args": {
                         "command": "python3 -m unittest"
                       },
+                      "summary": "python3 -m unittest",
+                      "command": "python3 -m unittest",
                       "detail": "python3 -m unittest",
                       "status": "ERROR",
                       "result_preview": "AssertionError: boom",
@@ -548,7 +578,11 @@
                       "args": {
                         "file_path": "/repo/core/daemon.py"
                       },
-                      "detail": "daemon.py",
+                      "purpose": "Read file",
+                      "summary": "Read core/daemon.py",
+                      "command": "core/daemon.py",
+                      "detail": "core/daemon.py",
+                      "target_path": "/repo/core/daemon.py",
                       "status": "DONE",
                       "result_preview": "OK lines 1-20",
                       "is_error": false
@@ -559,6 +593,8 @@
                       "args": {
                         "command": "python3 -m unittest"
                       },
+                      "summary": "python3 -m unittest",
+                      "command": "python3 -m unittest",
                       "detail": "python3 -m unittest",
                       "status": "ERROR",
                       "result_preview": "AssertionError: boom",
@@ -585,7 +621,7 @@
           "live_actions": [
             {
               "tool": "Read",
-              "detail": "daemon.py",
+              "detail": "core/daemon.py",
               "status": "DONE"
             },
             {
@@ -703,6 +739,8 @@
                       "args": {
                         "cmd": "go build ./..."
                       },
+                      "summary": "go build ./...",
+                      "command": "go build ./...",
                       "detail": "go build ./...",
                       "status": "ERROR",
                       "result_preview": "{\"output\": \"exit status 2\", \"metadata\": {\"exit_code\": 2}}",

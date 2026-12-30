@@ -781,9 +781,16 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 				continue
 			}
 			tname := strVal(tc["name"])
-			targs, _ := tc["args"].(map[string]any)
+			rawArgVal := tc["args"]
+			if rawArgVal == nil {
+				rawArgVal = tc["input"]
+			}
+			if rawArgVal == nil {
+				rawArgVal = tc["arguments"]
+			}
+			targs, _ := rawArgVal.(map[string]any)
 			if targs == nil {
-				if unwrapped, ok := unwrapAgyArg(tc["args"]).(map[string]any); ok {
+				if unwrapped, ok := unwrapAgyArg(rawArgVal).(map[string]any); ok {
 					targs = unwrapped
 				}
 			}
@@ -806,7 +813,8 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 			if tcID == "" {
 				tcID = fmt.Sprintf("agy-tc-%d-%d", stepKey, tcI)
 			}
-			detail := summarizeToolDetail(tname, unwrappedArgs)
+			preview := BuildToolPreview(tname, unwrappedArgs)
+			detail := preview.Detail
 			status := strings.ToUpper(strVal(entry["status"]))
 			if status == "" {
 				status = "DONE"
@@ -969,11 +977,15 @@ func (s *Streamer) consumeAgyEntry(state *streamState, entry map[string]any, lin
 				cmdLine:    pendingCmdLine,
 			})
 			parsedCalls = append(parsedCalls, ToolCall{
-				ID:     tcID,
-				Name:   tname,
-				Args:   unwrappedArgs,
-				Detail: detail,
-				Status: status,
+				ID:         tcID,
+				Name:       tname,
+				Args:       unwrappedArgs,
+				Purpose:    preview.Purpose,
+				Summary:    preview.Summary,
+				Command:    preview.Command,
+				Detail:     detail,
+				TargetPath: preview.TargetPath,
+				Status:     status,
 			})
 			if tname != "" && tname != "update_steps" {
 				state.liveActions = append(state.liveActions, LiveAction{
@@ -1666,7 +1678,8 @@ func (s *Streamer) consumeClaudeEntry(state *streamState, entry map[string]any, 
 				if tuID == "" {
 					tuID = fmt.Sprintf("claude-tu-%d-%d", lineNo, partI)
 				}
-				detail := summarizeToolDetail(tname, tinput)
+				preview := BuildToolPreview(tname, tinput)
+				detail := preview.Detail
 
 				switch tname {
 				case "TodoWrite":
@@ -1796,11 +1809,15 @@ func (s *Streamer) consumeClaudeEntry(state *streamState, entry map[string]any, 
 				}
 
 				appendToolCallToTurn(turn, ToolCall{
-					ID:     tuID,
-					Name:   tname,
-					Args:   tinput,
-					Detail: detail,
-					Status: "DONE",
+					ID:         tuID,
+					Name:       tname,
+					Args:       tinput,
+					Purpose:    preview.Purpose,
+					Summary:    preview.Summary,
+					Command:    preview.Command,
+					Detail:     detail,
+					TargetPath: preview.TargetPath,
+					Status:     "DONE",
 				}, curHeading)
 				if tname != "" {
 					state.liveActions = append(state.liveActions, LiveAction{
@@ -2034,13 +2051,18 @@ func (s *Streamer) consumeCodexPayload(state *streamState, payload map[string]an
 			argsMap = map[string]any{"raw": parsedArgs}
 		}
 
-		detail := summarizeToolDetail(tname, parsedArgs)
+		preview := BuildToolPreview(tname, parsedArgs)
+		detail := preview.Detail
 		appendToolCallToTurn(turn, ToolCall{
-			ID:     callID,
-			Name:   tname,
-			Args:   argsMap,
-			Detail: detail,
-			Status: "DONE",
+			ID:         callID,
+			Name:       tname,
+			Args:       argsMap,
+			Purpose:    preview.Purpose,
+			Summary:    preview.Summary,
+			Command:    preview.Command,
+			Detail:     detail,
+			TargetPath: preview.TargetPath,
+			Status:     "DONE",
 		}, state.headingByTurn[turnID])
 		reindexTurnBlocks(turn)
 		state.liveActions = append(state.liveActions, LiveAction{

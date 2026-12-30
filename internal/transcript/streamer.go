@@ -479,6 +479,52 @@ func (s *Streamer) PeekAgyLiveStreamContext(pathOrID string) (lastUserText, last
 	return lastUserText, lastAssistantText, roundDone
 }
 
+// PeekAgyOpenRoundToolCalls returns persisted tool calls belonging to the current
+// open assistant turn (after the latest user turn) so live PTY tool previews can
+// deduplicate cleanly without cloning the entire turn history.
+func (s *Streamer) PeekAgyOpenRoundToolCalls(pathOrID string) []ToolCall {
+	isPath := strings.ContainsAny(pathOrID, `/\`)
+	resolved := s.resolveTarget("agy", pathOrID, isPath)
+	if resolved == "" {
+		return nil
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	realPath := resolved
+	if rp, err := filepath.EvalSymlinks(resolved); err == nil {
+		realPath = filepath.Clean(rp)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := "agy\x00" + realPath
+	state := s.states[key]
+	if state == nil {
+		return nil
+	}
+	for i := len(state.turns) - 1; i >= 0; i-- {
+		t := state.turns[i]
+		if t == nil || t.Role == "system" || t.Silent {
+			continue
+		}
+		if t.Role != "assistant" {
+			return nil
+		}
+		var out []ToolCall
+		for _, b := range t.Blocks {
+			if b.Type != "tool_group" {
+				continue
+			}
+			out = append(out, b.ToolCalls...)
+		}
+		return out
+	}
+	return nil
+}
+
 // ReadDeltaTurns advances the stream by byte offset and returns only newly created or modified turns.
 func (s *Streamer) ReadDeltaTurns(source, pathOrID string, includeSystem bool) (DeltaTurnsResult, error) {
 	src, err := normalizeSource(source)
