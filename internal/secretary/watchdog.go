@@ -28,6 +28,7 @@ import (
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/util"
 	"github.com/curia-work/curia/internal/worker"
+	"github.com/curia-work/curia/prompts"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 )
@@ -1700,13 +1701,8 @@ func mergedMRsInDir(dir string, cache map[string]map[int]map[string]bool) map[in
 func (c *Controller) BuildReviewBrief() (date string, brief string, err error) {
 	date = c.now().Format("2006-01-02")
 	promptsDir := c.FindPromptsDir()
-	var tpl string
-	if promptsDir != "" {
-		if b, rerr := os.ReadFile(filepath.Join(promptsDir, "review.md")); rerr == nil {
-			tpl = string(b)
-		}
-	}
-	if tpl == "" {
+	tpl, ok := prompts.Load(c.Home, promptsDir, "review.md")
+	if !ok {
 		tpl = "# Curia Daily Review ({{DATE}})\n\nMemory: {{MEMORY}}\nLessons: {{LESSONS}}\nQueue: {{QUEUE}}\nHistory index: {{INDEX}}\nReviews dir: {{REVIEWS}}\n"
 	}
 	cfg := c.cfg()

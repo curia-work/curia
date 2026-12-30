@@ -17,6 +17,7 @@ import (
 	"github.com/curia-work/curia/internal/queue"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/umb"
+	"github.com/curia-work/curia/prompts"
 	"golang.org/x/sys/unix"
 )
 
@@ -83,21 +84,9 @@ func (e *Engine) loadSecretaryPromptRules() string {
 }
 
 func (e *Engine) loadBaseSecretaryPrompt() string {
-	candidates := []string{}
-	if v := strings.TrimSpace(e.getenv("CURIA_PROMPTS_DIR")); v != "" {
-		candidates = append(candidates, filepath.Join(v, "secretary.md"))
-	}
-	if selfDir := filepath.Dir(e.SelfBin); selfDir != "" {
-		candidates = append(candidates,
-			filepath.Join(selfDir, "..", "prompts", "secretary.md"),
-			filepath.Join(selfDir, "prompts", "secretary.md"),
-		)
-	}
-	candidates = append(candidates, filepath.Join("prompts", "secretary.md"))
-	for _, c := range candidates {
-		if b, err := os.ReadFile(c); err == nil {
-			return string(b)
-		}
+	promptsDir := prompts.FindDir(e.getenv("CURIA_PROMPTS_DIR"), e.SelfBin)
+	if content, ok := prompts.Load(e.Home, promptsDir, "secretary.md"); ok {
+		return content
 	}
 	return ""
 }
@@ -204,12 +193,38 @@ func (e *Engine) compactStatusSummary(shelvedLimit int) string {
 
 func (e *Engine) secretaryStartupBriefing(watchdogNote string) string {
 	cfg := e.cfg()
-	manualLine := cfg.Tr(
-		fmt.Sprintf("[curia] 状态目录 %s；你的工作手册文件 prompts/secretary.md", e.Home),
-		fmt.Sprintf("[curia] State directory %s; your work manual prompts/secretary.md", e.Home),
-	)
-	if _, ok := config.ReadPersonalHandbook(e.Home); ok {
-		hbPath := config.PersonalHandbookPath(e.Home)
+	promptsDir := prompts.FindDir(e.getenv("CURIA_PROMPTS_DIR"), e.SelfBin)
+	secManual := prompts.Resolve(e.Home, promptsDir, "secretary.md")
+	renderedPromptPath := filepath.Join(e.Home, "secretary-prompt.md")
+	hbPath := config.PersonalHandbookPath(e.Home)
+	_, hasHB := config.ReadPersonalHandbook(e.Home)
+
+	var manualLine string
+	switch secManual.Source {
+	case prompts.SourceHomeOverride:
+		manualLine = cfg.Tr(
+			fmt.Sprintf("[curia] 状态目录 %s；你的工作手册文件 %s（完整渲染版见 %s）", e.Home, secManual.Path, renderedPromptPath),
+			fmt.Sprintf("[curia] State directory %s; your work manual override %s (rendered at %s)", e.Home, secManual.Path, renderedPromptPath),
+		)
+	case prompts.SourcePromptsDir:
+		manualLine = cfg.Tr(
+			fmt.Sprintf("[curia] 状态目录 %s；你的工作手册文件 %s（完整渲染版见 %s）", e.Home, secManual.Path, renderedPromptPath),
+			fmt.Sprintf("[curia] State directory %s; your work manual %s (rendered at %s)", e.Home, secManual.Path, renderedPromptPath),
+		)
+	default:
+		if hasHB {
+			manualLine = cfg.Tr(
+				fmt.Sprintf("[curia] 状态目录 %s；通用工作手册已内嵌于二进制（完整渲染版见 %s）", e.Home, renderedPromptPath),
+				fmt.Sprintf("[curia] State directory %s; built-in work manual is embedded in binary (rendered at %s)", e.Home, renderedPromptPath),
+			)
+		} else {
+			manualLine = cfg.Tr(
+				fmt.Sprintf("[curia] 状态目录 %s；通用工作手册已内嵌于二进制（完整渲染版见 %s；个人覆写层见 %s）", e.Home, renderedPromptPath, hbPath),
+				fmt.Sprintf("[curia] State directory %s; built-in work manual is embedded in binary (rendered at %s; personal override at %s)", e.Home, renderedPromptPath, hbPath),
+			)
+		}
+	}
+	if hasHB {
 		manualLine += cfg.Tr(
 			fmt.Sprintf("；已自动加载用户个人工作手册 %s（优先级高于通用默认值）", hbPath),
 			fmt.Sprintf("; personal handbook loaded from %s (overrides generic defaults)", hbPath),

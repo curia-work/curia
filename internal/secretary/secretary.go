@@ -29,6 +29,7 @@ import (
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/usage"
 	"github.com/curia-work/curia/internal/util"
+	"github.com/curia-work/curia/prompts"
 	"golang.org/x/sys/unix"
 )
 
@@ -908,26 +909,7 @@ func (c *Controller) writeClaudeSecretarySettings(path string) error {
 
 // FindPromptsDir locates the Curia prompts directory (env override, binary-relative, or cwd).
 func (c *Controller) FindPromptsDir() string {
-	candidates := []string{}
-	if v := strings.TrimSpace(c.getenv("CURIA_PROMPTS_DIR")); v != "" {
-		candidates = append(candidates, v)
-	}
-	if selfDir := filepath.Dir(c.SelfBin); selfDir != "" {
-		candidates = append(candidates,
-			filepath.Join(selfDir, "..", DefaultPromptsSubdir),
-			filepath.Join(selfDir, DefaultPromptsSubdir),
-		)
-	}
-	candidates = append(candidates, DefaultPromptsSubdir)
-	for _, cand := range candidates {
-		if st, err := os.Stat(cand); err == nil && st.IsDir() {
-			if abs, err := filepath.Abs(cand); err == nil {
-				return abs
-			}
-			return cand
-		}
-	}
-	return ""
+	return prompts.FindDir(c.getenv("CURIA_PROMPTS_DIR"), c.SelfBin)
 }
 
 // RenderPrompt evaluates nested `<!-- if X --> ... [<!-- else --> ...] <!-- end X -->` / `<!-- endif -->`
@@ -1043,13 +1025,8 @@ func evalPromptConditionals(text string, flags map[string]bool) string {
 // WriteSecretaryPrompt renders and writes `<home>/secretary-prompt.md`.
 func (c *Controller) WriteSecretaryPrompt(secAgent string) (string, error) {
 	promptsDir := c.FindPromptsDir()
-	var base string
-	if promptsDir != "" {
-		if b, err := os.ReadFile(filepath.Join(promptsDir, "secretary.md")); err == nil {
-			base = string(b)
-		}
-	}
-	if base == "" {
+	base, ok := prompts.Load(c.Home, promptsDir, "secretary.md")
+	if !ok {
 		base = "# Curia Secretary\n"
 	}
 	rendered := c.RenderPrompt(base, secAgent)

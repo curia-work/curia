@@ -9,6 +9,7 @@ import (
 
 	"github.com/curia-work/curia/internal/distill"
 	"github.com/curia-work/curia/internal/util"
+	"github.com/curia-work/curia/prompts"
 )
 
 // DistillOptions configures Controller.RunDistill.
@@ -37,13 +38,8 @@ type DistillResult struct {
 // BuildDistillBrief renders `prompts/distill.md` for the given extraction result and date.
 func (c *Controller) BuildDistillBrief(date string, sinceLabel, dialogPath, reportPath string, stats distill.Stats) string {
 	promptsDir := c.FindPromptsDir()
-	var tpl string
-	if promptsDir != "" {
-		if b, err := os.ReadFile(filepath.Join(promptsDir, "distill.md")); err == nil {
-			tpl = string(b)
-		}
-	}
-	if tpl == "" {
+	tpl, ok := prompts.Load(c.Home, promptsDir, "distill.md")
+	if !ok {
 		tpl = "# Curia Distill ({{DATE}}, window {{SINCE}})\n\n" +
 			"- Clean dialog: {{DIALOG}}\n" +
 			"- Stats: {{STATS}}\n" +
@@ -69,11 +65,8 @@ func (c *Controller) BuildDistillBrief(date string, sinceLabel, dialogPath, repo
 	}
 
 	secPrompt := filepath.Join(c.Home, "secretary-prompt.md")
-	if promptsDir != "" {
-		cand := filepath.Join(promptsDir, "secretary.md")
-		if _, err := os.Stat(cand); err == nil {
-			secPrompt = cand
-		}
+	if resolved := prompts.Resolve(c.Home, promptsDir, "secretary.md"); resolved.Path != "" {
+		secPrompt = resolved.Path
 	}
 
 	absHome := c.Home

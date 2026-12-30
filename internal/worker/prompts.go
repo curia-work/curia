@@ -2,12 +2,12 @@ package worker
 
 import (
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/curia-work/curia/internal/agents"
 	"github.com/curia-work/curia/internal/config"
+	"github.com/curia-work/curia/prompts"
 )
 
 var (
@@ -82,25 +82,9 @@ Then stop; don't start any new work on your own.
 )
 
 func (m *Manager) loadPromptTemplate(fileName string, fallback string) string {
-	candidates := []string{}
-	if envDir := strings.TrimSpace(os.Getenv("CURIA_PROMPTS_DIR")); envDir != "" {
-		candidates = append(candidates, filepath.Join(envDir, fileName))
-	}
-	candidates = append(candidates, filepath.Join(m.Home, "prompts", fileName))
-	if m.CuriaBin != "" && filepath.IsAbs(m.CuriaBin) {
-		binDir := filepath.Dir(m.CuriaBin)
-		candidates = append(candidates,
-			filepath.Join(binDir, "prompts", fileName),
-			filepath.Join(filepath.Dir(binDir), "prompts", fileName),
-		)
-	}
-	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(wd, "prompts", fileName))
-	}
-	for _, p := range candidates {
-		if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
-			return string(b)
-		}
+	promptsDir := prompts.FindDir(os.Getenv("CURIA_PROMPTS_DIR"), m.CuriaBin)
+	if content, ok := prompts.Load(m.Home, promptsDir, fileName); ok {
+		return content
 	}
 	return fallback
 }
