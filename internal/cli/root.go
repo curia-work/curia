@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/uds"
@@ -269,6 +271,26 @@ func tryUDS(home, method string, params map[string]any) (*uds.Response, bool) {
 	}
 	resp, err := uds.NewClient(sock).Call(method, params, uds.DefaultContext())
 	if err != nil {
+		return nil, false
+	}
+	return resp, true
+}
+
+// tryUDSWithTimeout attempts a UDS RPC call with an explicit timeout (for operations that
+// may perform tmux or SSH calls inside the unsandboxed daemon). Returns (nil, false) if
+// daemon.sock is absent/unreachable or if the running daemon does not support method yet.
+func tryUDSWithTimeout(home, method string, params map[string]any, timeout time.Duration) (*uds.Response, bool) {
+	sock := config.ControlSocketPath(home)
+	if _, err := os.Stat(sock); err != nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	resp, err := uds.NewClient(sock).CallContext(ctx, method, params, uds.DefaultContext())
+	if err != nil {
+		return nil, false
+	}
+	if resp.Error != nil && resp.Error.Code == uds.ErrMethodNotFound {
 		return nil, false
 	}
 	return resp, true

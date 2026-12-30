@@ -906,7 +906,14 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			d.stopLiveStream(sname, true, "control.shelve")
 			d.Events.Broadcast("worker_shelved", map[string]any{"worker": res.Name}, res.Name)
 			d.broadcastStateAsync(true, "worker.shelved", false)
-			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": res.Name, "action": action, "via": "worker", "stdout": res.Message + "\n"})
+			payload := map[string]any{"ok": !res.WindowKillFailed, "session": res.Name, "action": action, "via": "worker", "stdout": res.Message + "\n"}
+			if res.WindowKillFailed {
+				payload["warning"] = res.Warning
+				payload["window_kill_failed"] = true
+				payload["window_kill_error"] = res.WindowKillError
+				payload["manual_cleanup_cmd"] = res.ManualCleanupCmd
+			}
+			writeJSON(w, r, http.StatusOK, payload)
 			return
 		case "wake":
 			mgr := d.workerManager()
@@ -954,7 +961,14 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 				d.clearRemoteInspectorCache(res.Name)
 			}
 			d.broadcastStateAsync(true, "worker.closed", false)
-			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": res.Name, "action": action, "archived": res.Archived, "via": "worker", "stdout": res.Message + "\n"})
+			payload := map[string]any{"ok": !res.WindowKillFailed, "session": res.Name, "action": action, "archived": res.Archived, "via": "worker", "stdout": res.Message + "\n"}
+			if res.WindowKillFailed {
+				payload["warning"] = res.Warning
+				payload["window_kill_failed"] = true
+				payload["window_kill_error"] = res.WindowKillError
+				payload["manual_cleanup_cmd"] = res.ManualCleanupCmd
+			}
+			writeJSON(w, r, http.StatusOK, payload)
 			return
 		case "discuss_on", "discuss_off":
 			state := "on"
@@ -1471,7 +1485,14 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 			d.stopLiveStream(name, true, "control.shelve")
 			d.Events.Broadcast("worker_shelved", map[string]any{"worker": res.Name}, res.Name)
 			d.broadcastStateAsync(true, "worker.shelved", false)
-			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "worker": res.Name, "via": "worker", "stdout": res.Message + "\n"})
+			payload := map[string]any{"ok": !res.WindowKillFailed, "worker": res.Name, "via": "worker", "stdout": res.Message + "\n"}
+			if res.WindowKillFailed {
+				payload["warning"] = res.Warning
+				payload["window_kill_failed"] = true
+				payload["window_kill_error"] = res.WindowKillError
+				payload["manual_cleanup_cmd"] = res.ManualCleanupCmd
+			}
+			writeJSON(w, r, http.StatusOK, payload)
 			return
 		case "wake":
 			mgr := d.workerManager()
@@ -1504,7 +1525,7 @@ func (d *Daemon) workerManager() *worker.Manager {
 	d.tmuxMu.RLock()
 	bridge := d.tmuxBridge
 	d.tmuxMu.RUnlock()
-	return worker.NewManager(worker.Options{
+	opts := worker.Options{
 		Home:        d.Home,
 		CuriaBin:    d.opts.CuriaBin,
 		Registry:    d.Registry,
@@ -1514,7 +1535,14 @@ func (d *Daemon) workerManager() *worker.Manager {
 		TmuxTmpDir:  os.Getenv("TMUX_TMPDIR"),
 		PTYHost:     d.PTYHost,
 		UMB:         d.UMB,
-	})
+		SSHConfig:   d.opts.SSHConfigPath,
+	}
+	if !d.opts.DisableRemoteMux {
+		opts.RemoteKillWindowFn = d.daemonRemoteKillWindow
+		opts.RemoteListWindowsFn = d.daemonRemoteListWindows
+		opts.RemoteCleanupFn = d.daemonRemoteCleanupFiles
+	}
+	return worker.NewManager(opts)
 }
 
 func (d *Daemon) sessionMetaAndEngine(name string) (registry.Worker, string) {

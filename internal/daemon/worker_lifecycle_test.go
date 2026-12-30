@@ -71,8 +71,13 @@ func TestDaemonWorkerLifecycleEndpointsRealWorker(t *testing.T) {
 	t.Setenv("TMUX_PANE", "")
 	t.Setenv("CODEX_HOME", codexDir)
 
+	fakeCuria := filepath.Join(binDir, "curia")
+	if err := os.WriteFile(fakeCuria, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	d := startTestDaemon(t, Options{
 		Home:             home,
+		CuriaBin:         fakeCuria,
 		DisableFSWatch:   true,
 		DisableLifecycle: true,
 		DisableWorkbench: true,
@@ -226,8 +231,13 @@ func TestDaemonWakeBriefPathSecurityBoundaries(t *testing.T) {
 	t.Setenv("TMUX_PANE", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 
+	fakeCuria := filepath.Join(binDir, "curia")
+	if err := os.WriteFile(fakeCuria, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	d := startTestDaemon(t, Options{
 		Home:             home,
+		CuriaBin:         fakeCuria,
 		DisableFSWatch:   true,
 		DisableLifecycle: true,
 		DisableWorkbench: true,

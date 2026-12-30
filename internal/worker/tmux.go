@@ -2,9 +2,11 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -293,8 +295,231 @@ func (t *TmuxRunner) KillWindow(sock, session, windowID string) error {
 	if session != "" && !strings.Contains(windowID, ":") && !strings.HasPrefix(windowID, "@") {
 		target = "=" + session + ":" + windowID
 	}
-	_, err := t.run(nil, sock, "", "kill-window", "-t", target)
-	return err
+	out, err := t.run(nil, sock, "", "kill-window", "-t", target)
+	if err != nil {
+		msg := strings.TrimSpace(out)
+		if msg != "" {
+			return fmt.Errorf("tmux kill-window -t %s: %v (%s)", target, err, msg)
+		}
+		return fmt.Errorf("tmux kill-window -t %s: %v", target, err)
+	}
+	return nil
+}
+
+// IsSecretaryWindow reports whether windowID contains the secretary pane (%0),
+// is named "secretary", or holds any secretary/dashboard pane role.
+func (t *TmuxRunner) IsSecretaryWindow(sock, windowID string) bool {
+	return t.IsSecretaryWindowForWorker(sock, windowID, "")
+}
+
+// IsSecretaryWindowForWorker reports whether windowID is a protected secretary window.
+// When workerName is non-empty, pane %0 is permitted ONLY if the window has no
+// secretary/dashboard role and is explicitly named after that registered worker
+// (which happens when a worker is the very first window in a standalone tmux server).
+func (t *TmuxRunner) IsSecretaryWindowForWorker(sock, windowID, workerName string) bool {
+	if windowID == "" {
+		return false
+	}
+	raw, err := t.run(nil, sock, "",
+		"list-panes", "-t", windowID,
+		"-F", "#{window_name}|#{pane_id}|#{@curia-role}|#{@curia_role}",
+	)
+	if err != nil {
+		return false
+	}
+	workerLower := strings.ToLower(strings.TrimSpace(workerName))
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 4)
+		if len(parts) < 2 {
+			continue
+		}
+		wname := strings.ToLower(strings.TrimSpace(parts[0]))
+		pid := strings.TrimSpace(parts[1])
+		role := ""
+		if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+			role = strings.ToLower(strings.TrimSpace(parts[2]))
+		} else if len(parts) >= 4 {
+			role = strings.ToLower(strings.TrimSpace(parts[3]))
+		}
+		if wname == "secretary" || isProtectedSecretaryRole(role) {
+			return true
+		}
+		if pid == "%0" {
+			if workerLower != "" && (wname == workerLower || strings.HasPrefix(wname, workerLower+"@")) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedSecretaryRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "secretary", "notices", "queue", "status", "reminders", "dashboard":
+		return true
+	}
+	return false
+}
+
+// SessionWindowDetail summarizes one tmux window and its panes for orphan detection.
+type SessionWindowDetail struct {
+	ID            string
+	Name          string
+	PaneIDs       []string
+	IsSecretary   bool
+	HasSidebar    bool
+	AllDead       bool
+	AutoRenameOn  bool
+	StartCommands []string
+}
+
+// ListSessionWindowDetails lists all windows and pane metadata in a local tmux session.
+// Returns (nil, nil) when the session or server genuinely does not exist; returns an error
+// when tmux cannot be contacted (e.g. sandbox socket permission denied).
+func (t *TmuxRunner) ListSessionWindowDetails(sock, session string) ([]SessionWindowDetail, error) {
+	if session == "" && t != nil {
+		session = t.Session
+	}
+	if session == "" {
+		return nil, nil
+	}
+	raw, err := t.run(nil, sock, "",
+		"list-panes", "-s", "-t", "="+session,
+		"-F", "#{window_id}|#{window_name}|#{pane_id}|#{pane_dead}|#{@curia-role}|#{@curia_role}|#{automatic-rename}|#{pane_start_command}",
+	)
+	if err != nil {
+		msg := strings.TrimSpace(raw)
+		wrapped := fmt.Errorf("tmux list-panes -s -t =%s: %v (%s)", session, err, msg)
+		if isLocalTmuxTargetGone(sock, wrapped) {
+			return nil, nil
+		}
+		return nil, wrapped
+	}
+
+	var order []string
+	byID := map[string]*SessionWindowDetail{}
+	hasLivePane := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 8)
+		if len(parts) < 4 {
+			continue
+		}
+		wid := strings.TrimSpace(parts[0])
+		if wid == "" {
+			continue
+		}
+		wname := strings.TrimSpace(parts[1])
+		pid := strings.TrimSpace(parts[2])
+		dead := strings.TrimSpace(parts[3]) == "1"
+		role := ""
+		if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" {
+			role = strings.ToLower(strings.TrimSpace(parts[4]))
+		} else if len(parts) >= 6 {
+			role = strings.ToLower(strings.TrimSpace(parts[5]))
+		}
+		autoRename := false
+		if len(parts) >= 7 {
+			ar := strings.ToLower(strings.TrimSpace(parts[6]))
+			autoRename = ar == "1" || ar == "on"
+		}
+		startCmd := ""
+		if len(parts) >= 8 {
+			startCmd = strings.TrimSpace(parts[7])
+		}
+
+		wd := byID[wid]
+		if wd == nil {
+			wd = &SessionWindowDetail{
+				ID:           wid,
+				Name:         wname,
+				AllDead:      true,
+				AutoRenameOn: autoRename,
+			}
+			byID[wid] = wd
+			order = append(order, wid)
+		}
+		if pid != "" {
+			wd.PaneIDs = append(wd.PaneIDs, pid)
+		}
+		if startCmd != "" {
+			wd.StartCommands = append(wd.StartCommands, startCmd)
+		}
+		if pid == "%0" || strings.EqualFold(wname, "secretary") || isProtectedSecretaryRole(role) {
+			wd.IsSecretary = true
+		}
+		if role == "worker-sidebar" || role == "sidebar" || strings.Contains(role, "sidebar") {
+			wd.HasSidebar = true
+			continue
+		}
+		if !dead {
+			hasLivePane[wid] = true
+		}
+	}
+
+	out := make([]SessionWindowDetail, 0, len(order))
+	for _, wid := range order {
+		wd := byID[wid]
+		if hasLivePane[wid] {
+			wd.AllDead = false
+		}
+		out = append(out, *wd)
+	}
+	return out, nil
+}
+
+// isLocalTmuxTargetGone reports whether a local tmux error proves the target window/session
+// is genuinely already gone (as opposed to sandbox/permission/socket access errors).
+func isLocalTmuxTargetGone(sock string, err error) bool {
+	if err == nil {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "operation not permitted") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "error connecting to") ||
+		strings.Contains(low, "failed to connect to server") ||
+		strings.Contains(low, "executable file not found") {
+		return false
+	}
+	if strings.Contains(low, "can't find window") ||
+		strings.Contains(low, "can't find session") ||
+		strings.Contains(low, "can't find pane") {
+		return true
+	}
+	if strings.Contains(low, "no server running") {
+		// If TMUX env points at this socket (e.g. sandboxed secretary running inside tmux
+		// where /tmp/tmux-<uid> is hidden by the sandbox), "no server running" is NOT
+		// confirmation that the window is gone.
+		if tmuxEnv := strings.TrimSpace(os.Getenv("TMUX")); tmuxEnv != "" {
+			envSockPath, _, _ := strings.Cut(tmuxEnv, ",")
+			envSockName := filepath.Base(strings.TrimSpace(envSockPath))
+			targetSock := strings.TrimSpace(sock)
+			if targetSock == "" || targetSock == "default" || targetSock == envSockName {
+				return false
+			}
+		}
+		if idx := strings.Index(low, "no server running on "); idx >= 0 {
+			rest := strings.TrimSpace(err.Error()[idx+len("no server running on "):])
+			rest = strings.TrimRight(rest, ").\n\r ")
+			if rest != "" {
+				if _, statErr := os.Stat(filepath.Dir(rest)); statErr != nil && errors.Is(statErr, os.ErrPermission) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // RenameWindow renames a tmux window and disables automatic-rename / allow-rename.

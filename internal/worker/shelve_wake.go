@@ -30,10 +30,16 @@ type ShelveOptions struct {
 
 // ShelveResult describes the outcome of Manager.Shelve.
 type ShelveResult struct {
-	Name      string `json:"name"`
-	SessionID string `json:"session_id"`
-	Handoff   string `json:"handoff,omitempty"`
-	Message   string `json:"message"`
+	Name             string `json:"name"`
+	SessionID        string `json:"session_id"`
+	Handoff          string `json:"handoff,omitempty"`
+	Message          string `json:"message"`
+	Warning          string `json:"warning,omitempty"`
+	WindowKillFailed bool   `json:"window_kill_failed,omitempty"`
+	WindowKillError  string `json:"window_kill_error,omitempty"`
+	OrphanWindow     string `json:"orphan_window,omitempty"`
+	OrphanHost       string `json:"orphan_host,omitempty"`
+	ManualCleanupCmd string `json:"manual_cleanup_cmd,omitempty"`
 }
 
 // Shelve suspends a running worker (or unmanaged Claude session) while preserving its
@@ -74,11 +80,17 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 	resolvedName := m.ResolveName(rawName)
 	wasRegistered := false
 	var (
-		name  string
-		label string
-		sid   string
-		cwd   string
-		entry registry.Worker
+		name         string
+		label        string
+		sid          string
+		cwd          string
+		entry        registry.Worker
+		killWarning  string
+		killFailed   bool
+		killErrMsg   string
+		orphanWin    string
+		orphanHost   string
+		manualCmd    string
 	)
 
 	if w, ok := reg.Workers[resolvedName]; ok && w != nil {
@@ -153,15 +165,44 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 		if m.PTYHost != nil {
 			_ = m.PTYHost.Kill(name)
 		}
-		if w.String("window") != "" {
+		if win := strings.TrimSpace(w.String("window")); win != "" {
 			if isRemote {
-				m.CloseRemoteViewTab(w, cfg)
 				opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				_ = m.remoteKillWindow(opCtx, w, cfg)
-				m.remoteCleanupFiles(opCtx, w, name, cfg)
+				rKillErr := m.remoteKillWindow(opCtx, w, cfg)
+				lTabErr := m.CloseRemoteViewTabErr(w, cfg)
+				if rKillErr == nil {
+					m.remoteCleanupFiles(opCtx, w, name, cfg)
+				} else if opts.Force {
+					if hc, herr := remoteHostFromWorker(w, cfg); herr == nil {
+						m.notifyDaemonRemoteSync(name, hc, "", "", true)
+					}
+				}
 				cancel()
+				if rKillErr != nil || lTabErr != nil {
+					kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, rKillErr, lTabErr)
+					if !opts.Force {
+						return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "shelve", name, oWin, oHost, kErr, mCmd))
+					}
+					killFailed = true
+					killErrMsg = kErr
+					orphanWin = oWin
+					orphanHost = oHost
+					manualCmd = mCmd
+					killWarning = formatWindowKillForceWarning(cfg, "shelve", name, oWin, oHost, kErr, mCmd)
+				}
 			} else {
-				_ = m.Tmux.KillWindow(sock, sess, w.String("window"))
+				if lErr := m.killLocalWorkerWindow(w, cfg); lErr != nil {
+					kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, lErr, nil)
+					if !opts.Force {
+						return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "shelve", name, oWin, oHost, kErr, mCmd))
+					}
+					killFailed = true
+					killErrMsg = kErr
+					orphanWin = oWin
+					orphanHost = oHost
+					manualCmd = mCmd
+					killWarning = formatWindowKillForceWarning(cfg, "shelve", name, oWin, oHost, kErr, mCmd)
+				}
 			}
 		}
 
@@ -313,10 +354,16 @@ func (m *Manager) shelveInner(ctx context.Context, opts ShelveOptions) (*ShelveR
 	}
 	msg := fmt.Sprintf("shelved %s (session %s; `curia wake %s`%s)", who, sid, name, briefNote)
 	return &ShelveResult{
-		Name:      name,
-		SessionID: sid,
-		Handoff:   briefFile,
-		Message:   msg,
+		Name:             name,
+		SessionID:        sid,
+		Handoff:          briefFile,
+		Message:          msg,
+		Warning:          killWarning,
+		WindowKillFailed: killFailed,
+		WindowKillError:  killErrMsg,
+		OrphanWindow:     orphanWin,
+		OrphanHost:       orphanHost,
+		ManualCleanupCmd: manualCmd,
 	}, nil
 }
 

@@ -700,6 +700,42 @@ func (a *RemoteAgent) handleHostCmd(frame MuxFrame) {
 		} else {
 			resp.Payload = map[string]any{"sent": keys}
 		}
+	case "tmux.kill_window":
+		sock, _ := frame.Params["socket"].(string)
+		sock = strings.TrimSpace(sock)
+		if sock != "" && !validTmuxSessionRE.MatchString(sock) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux socket %q", sock)
+			break
+		}
+		target, _ := frame.Params["target"].(string)
+		target = strings.TrimSpace(target)
+		if !validTmuxTargetRE.MatchString(target) {
+			resp.OK = false
+			resp.Error = fmt.Sprintf("invalid tmux target %q", target)
+			break
+		}
+		var args []string
+		if sock != "" {
+			args = append(args, "-L", sock)
+		}
+		args = append(args, "kill-window", "-t", target)
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+		cmd := exec.CommandContext(ctx, "tmux", args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		cancel()
+		if runErr != nil {
+			resp.OK = false
+			errText := strings.TrimSpace(stderr.String())
+			if errText == "" {
+				errText = runErr.Error()
+			}
+			resp.Error = errText
+		} else {
+			resp.Payload = map[string]any{"killed": target}
+		}
 	case "worker.read_inspector_data":
 		worker, _ := frame.Params["worker"].(string)
 		worker = strings.TrimSpace(worker)

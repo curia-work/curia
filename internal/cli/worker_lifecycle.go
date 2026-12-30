@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/worker"
@@ -120,7 +121,18 @@ func runShelve(args []string) int {
 		return 2
 	}
 
-	mgr := newWorkerManager(config.DefaultHome())
+	home := config.DefaultHome()
+	if resp, ok := tryUDSWithTimeout(home, "worker.shelve", map[string]any{
+		"name":    pa.pos[0],
+		"note":    pa.values["note"],
+		"as":      pa.values["as"],
+		"force":   pa.bools["force"],
+		"handoff": pa.bools["handoff"],
+	}, 45*time.Second); ok {
+		return emitUDSResult(resp)
+	}
+
+	mgr := newWorkerManager(home)
 	defer mgr.Shutdown()
 
 	res, err := mgr.Shelve(context.Background(), worker.ShelveOptions{
@@ -135,6 +147,12 @@ func runShelve(args []string) int {
 		return 1
 	}
 	fmt.Println(res.Message)
+	if res.WindowKillFailed {
+		if res.Warning != "" {
+			fmt.Fprintln(os.Stderr, res.Warning)
+		}
+		return 1
+	}
 	return 0
 }
 
@@ -253,7 +271,16 @@ func runClose(args []string) int {
 		return 2
 	}
 
-	mgr := newWorkerManager(config.DefaultHome())
+	home := config.DefaultHome()
+	if resp, ok := tryUDSWithTimeout(home, "worker.close", map[string]any{
+		"name":           pa.pos[0],
+		"kill_leftovers": pa.bools["kill-leftovers"],
+		"force":          pa.bools["force"],
+	}, 45*time.Second); ok {
+		return emitUDSResult(resp)
+	}
+
+	mgr := newWorkerManager(home)
 	defer mgr.Shutdown()
 
 	res, err := mgr.Close(context.Background(), worker.CloseOptions{
@@ -266,6 +293,12 @@ func runClose(args []string) int {
 		return 1
 	}
 	fmt.Println(res.Message)
+	if res.WindowKillFailed {
+		if res.Warning != "" {
+			fmt.Fprintln(os.Stderr, res.Warning)
+		}
+		return 1
+	}
 	return 0
 }
 
@@ -286,18 +319,39 @@ func runLeftovers(args []string) int {
 		name = pa.pos[0]
 	}
 
-	mgr := newWorkerManager(config.DefaultHome())
+	home := config.DefaultHome()
+	if resp, ok := tryUDSWithTimeout(home, "worker.leftovers", map[string]any{
+		"name":             name,
+		"kill":             pa.bools["kill"],
+		"caller_tmux_pane": os.Getenv("TMUX_PANE"),
+	}, 45*time.Second); ok {
+		return emitUDSResult(resp)
+	}
+
+	mgr := newWorkerManager(home)
 	defer mgr.Shutdown()
 
 	res, err := mgr.Leftovers(worker.LeftoversOptions{
-		Name: name,
-		Kill: pa.bools["kill"],
+		Name:           name,
+		Kill:           pa.bools["kill"],
+		CallerTmuxPane: os.Getenv("TMUX_PANE"),
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	}
-	fmt.Println(res.Message)
+	if res.Message != "" {
+		fmt.Println(res.Message)
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintln(os.Stderr, w)
+	}
+	if len(res.Errors) > 0 {
+		for _, e := range res.Errors {
+			fmt.Fprintln(os.Stderr, e)
+		}
+		return 1
+	}
 	return 0
 }
 
