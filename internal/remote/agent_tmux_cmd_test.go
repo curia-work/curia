@@ -112,6 +112,22 @@ func TestRemoteAgentTmuxHostCommandsSecurityAndIsolatedTmux(t *testing.T) {
 	if r := sendCmd(7, "tmux.send_keys", map[string]any{"target": winID, "keys": []string{"rm -rf /"}}); r.OK {
 		t.Fatalf("expected disallowed key rejected, got %+v", r)
 	}
+	if r := sendCmd(8, "tmux.kill_window", map[string]any{"socket": "../evil", "target": winID}); r.OK {
+		t.Fatalf("expected invalid socket rejected for tmux.kill_window, got %+v", r)
+	}
+	if r := sendCmd(9, "tmux.kill_window", map[string]any{"socket": sock, "target": "bad;target"}); r.OK {
+		t.Fatalf("expected invalid target rejected for tmux.kill_window, got %+v", r)
+	}
+
+	// 5. Valid tmux.kill_window kills the window cleanly, and killing it again reports error (not silent OK).
+	rKill := sendCmd(10, "tmux.kill_window", map[string]any{"socket": sock, "target": winID})
+	if !rKill.OK || fmt.Sprint(rKill.Payload["killed"]) != winID {
+		t.Fatalf("tmux.kill_window failed: %+v", rKill)
+	}
+	rKillAgain := sendCmd(11, "tmux.kill_window", map[string]any{"socket": sock, "target": winID})
+	if rKillAgain.OK {
+		t.Fatalf("expected second tmux.kill_window on gone window to return OK=false with tmux error, got %+v", rKillAgain)
+	}
 }
 
 func TestRemoteAgentReadInspectorDataHostCmd(t *testing.T) {

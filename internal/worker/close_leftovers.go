@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curia-work/curia/internal/agents"
+	"github.com/curia-work/curia/internal/config"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/util"
 )
@@ -24,17 +26,21 @@ var (
 	headlessBrowserRE = regexp.MustCompile(`(?i)(?:chrom(?:e|ium)|playwright|firefox|webkit).*(?:--headless|--remote-debugging)`)
 )
 
-// Leftover describes a lingering process or Docker container owned by a worker.
+// Leftover describes a lingering process, Docker container, or orphan tmux window.
 type Leftover struct {
-	Kind   string `json:"kind"` // "proc" | "docker"
-	ID     string `json:"id"`
-	PID    int    `json:"pid,omitempty"`
-	What   string `json:"what"`
-	Why    string `json:"why"`
-	Sure   bool   `json:"sure"`
-	Shared bool   `json:"shared,omitempty"`
-	Count  int    `json:"n"`
-	RSS    int64  `json:"rss"`
+	Kind        string `json:"kind"` // "proc" | "docker" | "tmux" | "remote_tmux"
+	ID          string `json:"id"`
+	PID         int    `json:"pid,omitempty"`
+	Host        string `json:"host,omitempty"`
+	TmuxSocket  string `json:"tmux_socket,omitempty"`
+	TmuxSession string `json:"tmux_session,omitempty"`
+	WindowName  string `json:"window_name,omitempty"`
+	What        string `json:"what"`
+	Why         string `json:"why"`
+	Sure        bool   `json:"sure"`
+	Shared      bool   `json:"shared,omitempty"`
+	Count       int    `json:"n"`
+	RSS         int64  `json:"rss"`
 }
 
 // LeftoversGroup groups leftovers under a worker name ("" means unattributed orphan).
@@ -45,15 +51,18 @@ type LeftoversGroup struct {
 
 // LeftoversOptions configures Manager.Leftovers.
 type LeftoversOptions struct {
-	Name string
-	Kill bool
+	Name           string
+	Kill           bool
+	CallerTmuxPane string
 }
 
 // LeftoversResult describes the outcome of Manager.Leftovers.
 type LeftoversResult struct {
-	Groups  []LeftoversGroup `json:"groups"`
-	Stopped []string         `json:"stopped,omitempty"`
-	Message string           `json:"message"`
+	Groups   []LeftoversGroup `json:"groups"`
+	Stopped  []string         `json:"stopped,omitempty"`
+	Warnings []string         `json:"warnings,omitempty"`
+	Errors   []string         `json:"errors,omitempty"`
+	Message  string           `json:"message"`
 }
 
 // CloseOptions configures Manager.Close.
@@ -65,14 +74,109 @@ type CloseOptions struct {
 
 // CloseResult describes the outcome of Manager.Close.
 type CloseResult struct {
-	Name            string     `json:"name"`
-	Archived        bool       `json:"archived"`
-	Stopped         []string   `json:"stopped,omitempty"`
-	Remaining       []Leftover `json:"remaining,omitempty"`
-	Message         string     `json:"message"`
+	Name             string     `json:"name"`
+	Archived         bool       `json:"archived"`
+	Stopped          []string   `json:"stopped,omitempty"`
+	Remaining        []Leftover `json:"remaining,omitempty"`
+	Message          string     `json:"message"`
+	Warning          string     `json:"warning,omitempty"`
+	WindowKillFailed bool       `json:"window_kill_failed,omitempty"`
+	WindowKillError  string     `json:"window_kill_error,omitempty"`
+	OrphanWindow     string     `json:"orphan_window,omitempty"`
+	OrphanHost       string     `json:"orphan_host,omitempty"`
+	ManualCleanupCmd string     `json:"manual_cleanup_cmd,omitempty"`
 }
 
-// Close shuts down a worker, removes it from registry.json, cleans up tmux/PTY/remote state,
+func (m *Manager) killLocalWorkerWindow(w registry.Worker, cfg *config.Config) error {
+	if w == nil {
+		return nil
+	}
+	win := strings.TrimSpace(w.String("window"))
+	if win == "" {
+		return nil
+	}
+	sock := firstNonEmpty(w.String("tmux_socket"), m.Tmux.Socket, cfg.TmuxSocket)
+	sess := firstNonEmpty(w.String("tmux_session"), m.Tmux.Session, cfg.TmuxSession)
+	if m.Tmux.IsSecretaryWindowForWorker(sock, win, w.String("name")) {
+		return fmt.Errorf("refusing to kill protected secretary window %s", win)
+	}
+	err := m.Tmux.KillWindow(sock, sess, win)
+	if err != nil && !isLocalTmuxTargetGone(sock, err) {
+		return err
+	}
+	return nil
+}
+
+func manualTmuxKillCmd(sock, win string) string {
+	if strings.TrimSpace(sock) != "" {
+		return fmt.Sprintf("tmux -L %s kill-window -t %s", agents.ShellQuote(sock), agents.ShellQuote(win))
+	}
+	return fmt.Sprintf("tmux kill-window -t %s", agents.ShellQuote(win))
+}
+
+func combineWindowKillFailures(w registry.Worker, cfg *config.Config, sock string, primaryErr, localTabErr error) (errText, orphanWin, orphanHost, manualCmd string) {
+	var errs []string
+	var cmds []string
+	isRemote := w != nil && strings.TrimSpace(w.String("host")) != ""
+	win := strings.TrimSpace(w.String("window"))
+	lw := strings.TrimSpace(w.String("local_window"))
+
+	if primaryErr != nil {
+		errs = append(errs, primaryErr.Error())
+		if isRemote {
+			orphanWin = win
+			orphanHost = firstNonEmpty(strings.TrimSpace(w.String("host_alias")), strings.TrimSpace(w.String("host")))
+			target := strings.TrimSpace(w.String("host"))
+			if hc, err := remoteHostFromWorker(w, cfg); err == nil && hc.Target != "" {
+				target = hc.Target
+			}
+			cmds = append(cmds, fmt.Sprintf("ssh %s tmux kill-window -t %s", agents.ShellQuote(target), agents.ShellQuote(win)))
+		} else {
+			orphanWin = win
+			cmds = append(cmds, manualTmuxKillCmd(sock, win))
+		}
+	}
+	if localTabErr != nil {
+		errs = append(errs, fmt.Sprintf("local mirror tab %s: %v", lw, localTabErr))
+		if orphanWin == "" {
+			orphanWin = lw
+		}
+		cmds = append(cmds, manualTmuxKillCmd(sock, lw))
+	}
+	return strings.Join(errs, "; "), orphanWin, orphanHost, strings.Join(cmds, " && ")
+}
+
+func formatWindowKillRefusal(cfg *config.Config, op, name, win, host, reason, manualCmd string) string {
+	where := fmt.Sprintf("window %s", win)
+	whereZh := fmt.Sprintf("窗口 %s", win)
+	if host != "" {
+		where = fmt.Sprintf("remote window %s on [%s]", win, host)
+		whereZh = fmt.Sprintf("远端 [%s] 窗口 %s", host, win)
+	}
+	return cfg.Tr(
+		fmt.Sprintf("%s %s 失败：无法确认已关闭%s（%s）。\n为避免留下僵尸孤儿窗口，未修改 registry.json。\n请先确保本机 daemon 已启动（`curia daemon start`）或在沙箱外重试，或手动清理：%s；如确需强行注销请加 --force。",
+			op, name, whereZh, reason, manualCmd),
+		fmt.Sprintf("%s %s failed: could not confirm %s was killed (%s).\nRegistry entry was NOT modified to avoid leaving a zombie/orphan window.\nEnsure the local daemon is running (`curia daemon start`) or retry outside sandbox, or clean manually: %s; pass --force only if you want to unregister anyway.",
+			op, name, where, reason, manualCmd),
+	)
+}
+
+func formatWindowKillForceWarning(cfg *config.Config, op, name, win, host, reason, manualCmd string) string {
+	where := fmt.Sprintf("window %s", win)
+	whereZh := fmt.Sprintf("窗口 %s", win)
+	if host != "" {
+		where = fmt.Sprintf("remote window %s on [%s]", win, host)
+		whereZh = fmt.Sprintf("远端 [%s] 窗口 %s", host, win)
+	}
+	return cfg.Tr(
+		fmt.Sprintf("WARNING: --force 已更新 registry，但销毁 %s 的%s失败（%s）！\n残留窗口可能仍在运行并消耗资源，请尽快在沙箱外清理：%s 或执行 `curia leftovers --kill`。",
+			name, whereZh, reason, manualCmd),
+		fmt.Sprintf("WARNING: registry updated under --force, but killing %s for %s FAILED (%s)!\nThe residual window may still be running. Clean it up outside sandbox: %s or run `curia leftovers --kill`.",
+			where, name, reason, manualCmd),
+	)
+}
+
+// Close shuts down a worker, cleans up tmux/PTY/remote state, removes it from registry.json,
 // and detects or kills leftover processes/containers.
 func (m *Manager) Close(ctx context.Context, opts CloseOptions) (*CloseResult, error) {
 	if ctx == nil {
@@ -111,6 +215,67 @@ func (m *Manager) Close(ctx context.Context, opts CloseOptions) (*CloseResult, e
 		))
 	}
 
+	ag, _ := m.agentForWorker(w)
+	var holder *ClaudeSession
+	if ag != nil && !ag.Spec().External && !isRemote && !isSim {
+		holder = m.liveHolder(w.String("session"))
+	}
+
+	if m.PTYHost != nil {
+		_ = m.PTYHost.Kill(name)
+	}
+
+	var (
+		killFailed   bool
+		killErrMsg   string
+		killWarning  string
+		orphanWin    string
+		orphanHost   string
+		manualCmd    string
+		remoteKilled bool
+	)
+	sock := firstNonEmpty(w.String("tmux_socket"), m.Tmux.Socket, cfg.TmuxSocket)
+	if win := strings.TrimSpace(w.String("window")); win != "" {
+		if isRemote {
+			lTabErr := m.CloseRemoteViewTabErr(w, cfg)
+			if lTabErr != nil && !opts.Force {
+				kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, nil, lTabErr)
+				return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "close", name, oWin, oHost, kErr, mCmd))
+			}
+			opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			rKillErr := m.remoteKillWindow(opCtx, w, cfg)
+			cancel()
+			if rKillErr == nil {
+				remoteKilled = true
+			}
+			if rKillErr != nil || lTabErr != nil {
+				kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, rKillErr, lTabErr)
+				if !opts.Force {
+					return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "close", name, oWin, oHost, kErr, mCmd))
+				}
+				killFailed = true
+				killErrMsg = kErr
+				orphanWin = oWin
+				orphanHost = oHost
+				manualCmd = mCmd
+				killWarning = formatWindowKillForceWarning(cfg, "close", name, oWin, oHost, kErr, mCmd)
+			}
+		} else {
+			if lErr := m.killLocalWorkerWindow(w, cfg); lErr != nil {
+				kErr, oWin, oHost, mCmd := combineWindowKillFailures(w, cfg, sock, lErr, nil)
+				if !opts.Force {
+					return nil, wrapErr(ErrPrecondition, "%s", formatWindowKillRefusal(cfg, "close", name, oWin, oHost, kErr, mCmd))
+				}
+				killFailed = true
+				killErrMsg = kErr
+				orphanWin = oWin
+				orphanHost = oHost
+				manualCmd = mCmd
+				killWarning = formatWindowKillForceWarning(cfg, "close", name, oWin, oHost, kErr, mCmd)
+			}
+		}
+	}
+
 	var popped registry.Worker
 	if err := m.Registry.Update(func(reg *registry.Registry) error {
 		pw, ok := reg.Workers[name]
@@ -127,33 +292,14 @@ func (m *Manager) Close(ctx context.Context, opts CloseOptions) (*CloseResult, e
 		return nil, err
 	}
 
-	ag, _ := m.agentForWorker(popped)
-	var holder *ClaudeSession
-	if ag != nil && !ag.Spec().External && !isRemote && !isSim {
-		holder = m.liveHolder(popped.String("session"))
-	}
-
-	if m.PTYHost != nil {
-		_ = m.PTYHost.Kill(name)
-	}
-	if win := popped.String("window"); win != "" {
-		if isRemote {
-			m.CloseRemoteViewTab(popped, cfg)
-			opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			_ = m.remoteKillWindow(opCtx, popped, cfg)
+	if isRemote {
+		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if remoteKilled || strings.TrimSpace(popped.String("window")) == "" {
 			m.remoteCleanupFiles(opCtx, popped, name, cfg)
-			cancel()
-		} else {
-			sock := popped.String("tmux_socket")
-			if sock == "" {
-				sock = cfg.TmuxSocket
-			}
-			sess := popped.String("tmux_session")
-			if sess == "" {
-				sess = cfg.TmuxSession
-			}
-			_ = m.Tmux.KillWindow(sock, sess, win)
+		} else if hc, herr := remoteHostFromWorker(popped, cfg); herr == nil {
+			m.notifyDaemonRemoteSync(name, hc, "", "", true)
 		}
+		cancel()
 	}
 
 	if holder != nil && holder.PID > 0 {
@@ -230,29 +376,56 @@ func (m *Manager) Close(ctx context.Context, opts CloseOptions) (*CloseResult, e
 	}
 
 	return &CloseResult{
-		Name:      name,
-		Archived:  archived,
-		Stopped:   stopped,
-		Remaining: after,
-		Message:   strings.Join(lines, "\n"),
+		Name:             name,
+		Archived:         archived,
+		Stopped:          stopped,
+		Remaining:        after,
+		Message:          strings.Join(lines, "\n"),
+		Warning:          killWarning,
+		WindowKillFailed: killFailed,
+		WindowKillError:  killErrMsg,
+		OrphanWindow:     orphanWin,
+		OrphanHost:       orphanHost,
+		ManualCleanupCmd: manualCmd,
 	}, nil
 }
 
-// Leftovers inspects (and optionally kills) lingering processes/containers left by workers.
+// Leftovers inspects (and optionally kills) lingering processes/containers and orphan
+// local/remote tmux windows left by closed/unregistered workers.
 func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 	cfg := m.cfg()
 	zh := cfg.IsZh()
+	callerPane := strings.TrimSpace(opts.CallerTmuxPane)
+	if callerPane == "" {
+		callerPane = strings.TrimSpace(os.Getenv("TMUX_PANE"))
+	}
+
 	if strings.TrimSpace(opts.Name) == "" {
-		if opts.Kill {
-			return nil, wrapErr(ErrInvalidInput, "--kill needs a worker name")
-		}
 		groups := m.AllLeftovers(true)
+		orphanMap, warnings, localScanErrs := m.scanOrphanTmuxWindows(context.Background(), cfg, callerPane, "")
+		var scanErrs []string
+		if opts.Kill {
+			scanErrs = append(scanErrs, localScanErrs...)
+		} else {
+			for _, e := range localScanErrs {
+				warnings = append(warnings, "warning: "+e)
+			}
+		}
+		groups = mergeOrphanTmuxGroups(groups, orphanMap)
+
 		if len(groups) == 0 {
+			msg := cfg.Tr("没有发现残留", "no leftovers found")
+			if len(scanErrs) > 0 {
+				msg = cfg.Tr("无法完成孤儿 tmux 窗口扫描（未清理）", "could not complete orphan tmux window scan (nothing killed)")
+			}
 			return &LeftoversResult{
-				Groups:  nil,
-				Message: cfg.Tr("没有发现残留", "no leftovers found"),
+				Groups:   nil,
+				Warnings: warnings,
+				Errors:   scanErrs,
+				Message:  msg,
 			}, nil
 		}
+
 		var parts []string
 		for _, g := range groups {
 			hdr := g.Worker
@@ -261,26 +434,101 @@ func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 			}
 			parts = append(parts, fmt.Sprintf("%s:\n%s", hdr, ShowLeftovers(g.Items, zh)))
 		}
+
+		var stopped []string
+		var killErrs []string
+		if opts.Kill {
+			var orphanItems []Leftover
+			hasNonTmux := false
+			for _, g := range groups {
+				for _, it := range g.Items {
+					if it.Kind == "tmux" || it.Kind == "remote_tmux" {
+						orphanItems = append(orphanItems, it)
+					} else {
+						hasNonTmux = true
+					}
+				}
+			}
+			if len(orphanItems) > 0 {
+				stopped, killErrs = m.killOrphanTmuxLeftovers(context.Background(), orphanItems, cfg)
+				stoppedStr := strings.Join(stopped, "; ")
+				if stoppedStr == "" {
+					stoppedStr = cfg.Tr("无", "none")
+				}
+				parts = append(parts, cfg.Tr("已清理孤儿窗口：", "killed orphan windows: ")+stoppedStr)
+			} else {
+				parts = append(parts, cfg.Tr("没有可自动清理的孤儿 tmux 窗口", "no orphan tmux windows to kill"))
+			}
+			if hasNonTmux {
+				parts = append(parts, cfg.Tr(
+					"提示：残留进程 / 容器需指定 worker 名称清理（`curia leftovers <NAME> --kill`）。",
+					"note: process/container leftovers require a worker name (`curia leftovers <NAME> --kill`).",
+				))
+			}
+		}
+
+		allErrs := append(scanErrs, killErrs...)
 		return &LeftoversResult{
-			Groups:  groups,
-			Message: strings.Join(parts, "\n"),
+			Groups:   groups,
+			Stopped:  stopped,
+			Warnings: warnings,
+			Errors:   allErrs,
+			Message:  strings.Join(parts, "\n"),
 		}, nil
 	}
 
 	name := m.ResolveName(opts.Name)
 	w, _ := m.Registry.Lookup(name, false)
 	found := m.WorkerLeftovers(name, w, true)
+	var warnings []string
+	var scanErrs []string
+	if w == nil {
+		orphanMap, wWarn, lErrs := m.scanOrphanTmuxWindows(context.Background(), cfg, callerPane, name)
+		warnings = append(warnings, wWarn...)
+		if opts.Kill {
+			scanErrs = append(scanErrs, lErrs...)
+		} else {
+			for _, e := range lErrs {
+				warnings = append(warnings, "warning: "+e)
+			}
+		}
+		for _, items := range orphanMap {
+			found = append(found, items...)
+		}
+	}
 	if len(found) == 0 {
+		msg := cfg.Tr(fmt.Sprintf("%s 没有留下在跑的进程、容器或孤儿窗口", name), fmt.Sprintf("%s left nothing running", name))
+		if len(scanErrs) > 0 {
+			msg = cfg.Tr(fmt.Sprintf("%s 无法完成孤儿 tmux 窗口扫描（未清理）", name), fmt.Sprintf("%s could not complete orphan tmux window scan (nothing killed)", name))
+		}
 		return &LeftoversResult{
-			Message: cfg.Tr(fmt.Sprintf("%s 没有留下在跑的进程或容器", name), fmt.Sprintf("%s left nothing running", name)),
+			Warnings: warnings,
+			Errors:   scanErrs,
+			Message:  msg,
 		}, nil
 	}
 
 	var lines []string
 	lines = append(lines, ShowLeftovers(found, zh))
 	var stopped []string
+	var killErrs []string
 	if opts.Kill {
-		stopped = m.KillLeftovers(found)
+		var tmuxItems, otherItems []Leftover
+		for _, f := range found {
+			if f.Kind == "tmux" || f.Kind == "remote_tmux" {
+				tmuxItems = append(tmuxItems, f)
+			} else {
+				otherItems = append(otherItems, f)
+			}
+		}
+		if len(tmuxItems) > 0 {
+			ts, te := m.killOrphanTmuxLeftovers(context.Background(), tmuxItems, cfg)
+			stopped = append(stopped, ts...)
+			killErrs = append(killErrs, te...)
+		}
+		if len(otherItems) > 0 {
+			stopped = append(stopped, m.KillLeftovers(otherItems)...)
+		}
 		if len(stopped) > 0 && w != nil {
 			_ = m.AppendLog(name, "task", "killed leftovers:\n"+strings.Join(stopped, "\n"))
 		}
@@ -301,10 +549,13 @@ func (m *Manager) Leftovers(opts LeftoversOptions) (*LeftoversResult, error) {
 		}
 		lines = append(lines, cfg.Tr("已停掉：", "stopped: ")+stoppedStr+tail)
 	}
+	allErrs := append(scanErrs, killErrs...)
 	return &LeftoversResult{
-		Groups:  []LeftoversGroup{{Worker: name, Items: found}},
-		Stopped: stopped,
-		Message: strings.Join(lines, "\n"),
+		Groups:   []LeftoversGroup{{Worker: name, Items: found}},
+		Stopped:  stopped,
+		Warnings: warnings,
+		Errors:   allErrs,
+		Message:  strings.Join(lines, "\n"),
 	}, nil
 }
 
@@ -317,6 +568,30 @@ func ShowLeftovers(found []Leftover, zh bool) string {
 				lines = append(lines, fmt.Sprintf("  docker %s %s（%s）", f.ID, f.What, f.Why))
 			} else {
 				lines = append(lines, fmt.Sprintf("  docker %s %s (%s)", f.ID, f.What, f.Why))
+			}
+			continue
+		}
+		if f.Kind == "tmux" {
+			maybe := ""
+			if !f.Sure {
+				if zh {
+					maybe = "，不确定是 worker 窗口"
+				} else {
+					maybe = ", not sure it's a worker window"
+				}
+			}
+			if zh {
+				lines = append(lines, fmt.Sprintf("  tmux %s  %s（%s%s）", f.ID, f.What, f.Why, maybe))
+			} else {
+				lines = append(lines, fmt.Sprintf("  tmux %s  %s (%s%s)", f.ID, f.What, f.Why, maybe))
+			}
+			continue
+		}
+		if f.Kind == "remote_tmux" {
+			if zh {
+				lines = append(lines, fmt.Sprintf("  remote-tmux [%s] %s  %s（%s）", f.Host, f.ID, f.WindowName, f.Why))
+			} else {
+				lines = append(lines, fmt.Sprintf("  remote-tmux [%s] %s  %s (%s)", f.Host, f.ID, f.WindowName, f.Why))
 			}
 			continue
 		}

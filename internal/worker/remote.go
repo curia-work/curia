@@ -735,8 +735,86 @@ func (m *Manager) remoteWindowAlive(ctx context.Context, w registry.Worker, cfg 
 	return false
 }
 
+// isRemoteTmuxOutputGone reports whether remote tmux output proves the target
+// window/session/server does not exist on the remote host (as opposed to SSH
+// transport/auth errors or tmux permission/missing-binary failures).
+func isRemoteTmuxOutputGone(out string) bool {
+	low := strings.ToLower(strings.TrimSpace(out))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "operation not permitted") ||
+		strings.Contains(low, "command not found") ||
+		strings.Contains(low, "error connecting to") {
+		return false
+	}
+	return strings.Contains(low, "can't find window") ||
+		strings.Contains(low, "can't find session") ||
+		strings.Contains(low, "can't find pane") ||
+		strings.Contains(low, "no server running")
+}
+
+// ParseRemoteTmuxWindowsOutput parses `tmux list-windows -F '#{window_id}|#{window_name}|#{pane_dead}'` output.
+func ParseRemoteTmuxWindowsOutput(out string) []RemoteTmuxWindow {
+	var wins []RemoteTmuxWindow
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 4)
+		if len(parts) < 2 {
+			continue
+		}
+		wid := strings.TrimSpace(parts[0])
+		if wid == "" {
+			continue
+		}
+		wname := strings.TrimSpace(parts[1])
+		dead := len(parts) >= 3 && strings.TrimSpace(parts[2]) == "1"
+		wins = append(wins, RemoteTmuxWindow{
+			ID:   wid,
+			Name: wname,
+			Dead: dead,
+		})
+	}
+	return wins
+}
+
+func (m *Manager) remoteKillTmuxWindowByHost(ctx context.Context, hc RemoteHostConfig, win string) error {
+	win = strings.TrimSpace(win)
+	if win == "" {
+		return nil
+	}
+	if m.RemoteKillWindowFn != nil {
+		err := m.RemoteKillWindowFn(ctx, hc, win)
+		if err != nil && isRemoteTmuxOutputGone(err.Error()) {
+			return nil
+		}
+		return err
+	}
+	client, closeFn, err := m.dialRemote(ctx, hc)
+	if err != nil {
+		return fmt.Errorf("ssh dial %s to kill remote window %s failed: %w", hc.Target, win, err)
+	}
+	defer closeFn()
+	out, err := runSSHCommand(ctx, client, fmt.Sprintf("tmux kill-window -t %s", agents.ShellQuote(win)), "")
+	if err != nil {
+		if isRemoteTmuxOutputGone(out) {
+			return nil
+		}
+		msg := strings.TrimSpace(out)
+		if msg != "" {
+			return fmt.Errorf("remote tmux kill-window -t %s on %s failed: %v (%s)", win, hc.Target, err, msg)
+		}
+		return fmt.Errorf("remote tmux kill-window -t %s on %s failed: %v", win, hc.Target, err)
+	}
+	return nil
+}
+
 func (m *Manager) remoteKillWindow(ctx context.Context, w registry.Worker, cfg *config.Config) error {
-	win := w.String("window")
+	win := strings.TrimSpace(w.String("window"))
 	if win == "" {
 		return nil
 	}
@@ -744,13 +822,35 @@ func (m *Manager) remoteKillWindow(ctx context.Context, w registry.Worker, cfg *
 	if err != nil {
 		return err
 	}
+	return m.remoteKillTmuxWindowByHost(ctx, hc, win)
+}
+
+func (m *Manager) remoteListTmuxWindows(ctx context.Context, hc RemoteHostConfig) ([]RemoteTmuxWindow, error) {
+	if m.RemoteListWindowsFn != nil {
+		return m.RemoteListWindowsFn(ctx, hc)
+	}
 	client, closeFn, err := m.dialRemote(ctx, hc)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("ssh dial %s failed: %w", hc.Target, err)
 	}
 	defer closeFn()
-	_, err = runSSHCommand(ctx, client, fmt.Sprintf("tmux kill-window -t %s 2>/dev/null || true", agents.ShellQuote(win)), "")
-	return err
+	sess := hc.TmuxSession
+	if sess == "" {
+		sess = defaultRemoteTmuxSession
+	}
+	cmd := fmt.Sprintf("tmux list-windows -t =%s -F '#{window_id}|#{window_name}|#{pane_dead}'", agents.ShellQuote(sess))
+	out, err := runSSHCommand(ctx, client, cmd, "")
+	if err != nil {
+		if isRemoteTmuxOutputGone(out) {
+			return nil, nil
+		}
+		msg := strings.TrimSpace(out)
+		if msg != "" {
+			return nil, fmt.Errorf("remote tmux list-windows on %s failed: %v (%s)", hc.Target, err, msg)
+		}
+		return nil, fmt.Errorf("remote tmux list-windows on %s failed: %v", hc.Target, err)
+	}
+	return ParseRemoteTmuxWindowsOutput(out), nil
 }
 
 func (m *Manager) remoteCleanupFiles(ctx context.Context, w registry.Worker, name string, cfg *config.Config) {
@@ -759,6 +859,10 @@ func (m *Manager) remoteCleanupFiles(ctx context.Context, w registry.Worker, nam
 		return
 	}
 	m.notifyDaemonRemoteSync(name, hc, "", "", true)
+	if m.RemoteCleanupFn != nil {
+		_ = m.RemoteCleanupFn(ctx, hc, name)
+		return
+	}
 	client, closeFn, err := m.dialRemote(ctx, hc)
 	if err != nil {
 		return

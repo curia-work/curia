@@ -42,6 +42,9 @@ type Server struct {
 	Service                 *Service
 	OnRemoteSync            func(ctx context.Context, params map[string]any) (map[string]any, error)
 	OnRemoteSyncAttachments func(ctx context.Context, params map[string]any) (map[string]any, error)
+	OnWorkerClose           func(ctx context.Context, params map[string]any) (map[string]any, int, error)
+	OnWorkerShelve          func(ctx context.Context, params map[string]any) (map[string]any, int, error)
+	OnWorkerLeftovers       func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 	OnWatcherChange         func(owner string, active bool)
 
 	startedAt time.Time
@@ -315,6 +318,9 @@ func (s *Server) dispatchUnary(req Request) Response {
 				"send",
 				"watch.subscribe",
 				"hook.invoke",
+				"worker.close",
+				"worker.shelve",
+				"worker.leftovers",
 			},
 		}, 0)
 
@@ -506,6 +512,65 @@ func (s *Server) dispatchUnary(req Request) Response {
 			res = map[string]any{"ok": true}
 		}
 		return okResponse(req.ID, res, 0)
+
+	case "worker.close":
+		if s.OnWorkerClose == nil {
+			return errResponse(req.ID, ErrMethodNotFound, "worker.close not supported on this UDS server", 1)
+		}
+		opCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		res, code, err := s.OnWorkerClose(opCtx, p)
+		cancel()
+		if err != nil {
+			if code == 0 {
+				code = 1
+			}
+			return errResponse(req.ID, errCodeFor(err), err.Error(), code)
+		}
+		if res == nil {
+			res = map[string]any{"ok": code == 0}
+		}
+		return okResponse(req.ID, res, code)
+
+	case "worker.shelve":
+		if s.OnWorkerShelve == nil {
+			return errResponse(req.ID, ErrMethodNotFound, "worker.shelve not supported on this UDS server", 1)
+		}
+		opCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		res, code, err := s.OnWorkerShelve(opCtx, p)
+		cancel()
+		if err != nil {
+			if code == 0 {
+				code = 1
+			}
+			return errResponse(req.ID, errCodeFor(err), err.Error(), code)
+		}
+		if res == nil {
+			res = map[string]any{"ok": code == 0}
+		}
+		return okResponse(req.ID, res, code)
+
+	case "worker.leftovers":
+		if s.OnWorkerLeftovers == nil {
+			return errResponse(req.ID, ErrMethodNotFound, "worker.leftovers not supported on this UDS server", 1)
+		}
+		if req.Ctx != nil && req.Ctx.TmuxPane != "" {
+			if _, ok := p["caller_tmux_pane"]; !ok {
+				p["caller_tmux_pane"] = req.Ctx.TmuxPane
+			}
+		}
+		opCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		res, code, err := s.OnWorkerLeftovers(opCtx, p)
+		cancel()
+		if err != nil {
+			if code == 0 {
+				code = 1
+			}
+			return errResponse(req.ID, errCodeFor(err), err.Error(), code)
+		}
+		if res == nil {
+			res = map[string]any{"ok": code == 0}
+		}
+		return okResponse(req.ID, res, code)
 
 	default:
 		return errResponse(req.ID, ErrMethodNotFound, fmt.Sprintf("unknown method %q", req.Method), 1)

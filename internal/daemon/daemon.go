@@ -122,6 +122,7 @@ type Daemon struct {
 	controlSock              string
 	remoteReconcileMu        sync.Mutex
 	remoteReconcileCh        chan struct{}
+	remoteSyncHold           map[string]time.Time
 	remoteViewRestoreMu      sync.Mutex
 	remoteViewRestoreAt      map[string]time.Time
 	remoteViewPendingMu      sync.Mutex
@@ -1148,6 +1149,9 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 				d.triggerSecretaryLivenessSync()
 			}
 		}
+		d.UDS.OnWorkerClose = d.handleUDSWorkerClose
+		d.UDS.OnWorkerShelve = d.handleUDSWorkerShelve
+		d.UDS.OnWorkerLeftovers = d.handleUDSWorkerLeftovers
 		if !d.opts.DisableRemoteMux {
 			d.UDS.OnRemoteSync = d.handleRemoteSync
 			d.UDS.OnRemoteSyncAttachments = d.handleRemoteSyncAttachments

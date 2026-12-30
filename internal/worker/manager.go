@@ -91,44 +91,57 @@ type LogEntry struct {
 	Body      string
 }
 
+// RemoteTmuxWindow describes one tmux window reported on a remote host.
+type RemoteTmuxWindow struct {
+	ID   string
+	Name string
+	Dead bool
+}
+
 // Options configures a worker lifecycle Manager.
 type Options struct {
-	Home        string
-	CuriaBin    string
-	Registry    *registry.Store
-	Agents      *agents.Registry
-	History     *history.Store
-	Runtime     *agents.RuntimeContext
-	TmuxBridge  *tmuxcc.Client
-	TmuxSocket  string
-	TmuxSession string
-	TmuxTmpDir  string
-	PTYHost     *ptyhost.Host
-	UMB         *umb.Store
-	Now                func() time.Time
-	Sleep              func(time.Duration)
-	SSHConfig          string // optional override path to ssh_config for tests
-	StartDaemonFn      func(ctx context.Context) error
-	VerifyRemoteSockFn func(ctx context.Context, client any, sockPath string) error
+	Home                string
+	CuriaBin            string
+	Registry            *registry.Store
+	Agents              *agents.Registry
+	History             *history.Store
+	Runtime             *agents.RuntimeContext
+	TmuxBridge          *tmuxcc.Client
+	TmuxSocket          string
+	TmuxSession         string
+	TmuxTmpDir          string
+	PTYHost             *ptyhost.Host
+	UMB                 *umb.Store
+	Now                 func() time.Time
+	Sleep               func(time.Duration)
+	SSHConfig           string // optional override path to ssh_config for tests
+	StartDaemonFn       func(ctx context.Context) error
+	VerifyRemoteSockFn  func(ctx context.Context, client any, sockPath string) error
+	RemoteKillWindowFn  func(ctx context.Context, hc RemoteHostConfig, windowID string) error
+	RemoteListWindowsFn func(ctx context.Context, hc RemoteHostConfig) ([]RemoteTmuxWindow, error)
+	RemoteCleanupFn     func(ctx context.Context, hc RemoteHostConfig, workerName string) error
 }
 
 // Manager orchestrates the complete Pure-Go worker lifecycle across local tmux,
 // embedded PTYHost, and remote SSH hosts using only the 4 built-in engines
 // (claude, codex, agy, cursor) plus external plugin agents.
 type Manager struct {
-	Home               string
-	CuriaBin           string
-	Registry           *registry.Store
-	Agents             *agents.Registry
-	History            *history.Store
-	Runtime            *agents.RuntimeContext
-	Tmux               *TmuxRunner
-	PTYHost            *ptyhost.Host
-	Now                func() time.Time
-	Sleep              func(time.Duration)
-	SSHConfig          string
-	StartDaemonFn      func(ctx context.Context) error
-	VerifyRemoteSockFn func(ctx context.Context, client any, sockPath string) error
+	Home                string
+	CuriaBin            string
+	Registry            *registry.Store
+	Agents              *agents.Registry
+	History             *history.Store
+	Runtime             *agents.RuntimeContext
+	Tmux                *TmuxRunner
+	PTYHost             *ptyhost.Host
+	Now                 func() time.Time
+	Sleep               func(time.Duration)
+	SSHConfig           string
+	StartDaemonFn       func(ctx context.Context) error
+	VerifyRemoteSockFn  func(ctx context.Context, client any, sockPath string) error
+	RemoteKillWindowFn  func(ctx context.Context, hc RemoteHostConfig, windowID string) error
+	RemoteListWindowsFn func(ctx context.Context, hc RemoteHostConfig) ([]RemoteTmuxWindow, error)
+	RemoteCleanupFn     func(ctx context.Context, hc RemoteHostConfig, workerName string) error
 
 	umbMu      sync.Mutex
 	umbStore   *umb.Store
@@ -194,13 +207,16 @@ func NewManager(opts Options) *Manager {
 		History:    hist,
 		Runtime:    rt,
 		PTYHost:    opts.PTYHost,
-		Now:                nowFn,
-		Sleep:              sleepFn,
-		SSHConfig:          opts.SSHConfig,
-		StartDaemonFn:      opts.StartDaemonFn,
-		VerifyRemoteSockFn: opts.VerifyRemoteSockFn,
-		umbStore:           opts.UMB,
-		tmuxBridge:         opts.TmuxBridge,
+		Now:                 nowFn,
+		Sleep:               sleepFn,
+		SSHConfig:           opts.SSHConfig,
+		StartDaemonFn:       opts.StartDaemonFn,
+		VerifyRemoteSockFn:  opts.VerifyRemoteSockFn,
+		RemoteKillWindowFn:  opts.RemoteKillWindowFn,
+		RemoteListWindowsFn: opts.RemoteListWindowsFn,
+		RemoteCleanupFn:     opts.RemoteCleanupFn,
+		umbStore:            opts.UMB,
+		tmuxBridge:          opts.TmuxBridge,
 	}
 	m.Tmux = &TmuxRunner{
 		Socket:  sock,

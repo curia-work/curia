@@ -161,19 +161,32 @@ func (m *Manager) OpenRemoteViewTab(name string, w registry.Worker, cfg *config.
 // CloseRemoteViewTab closes a remote worker's local tmux mirror tab if present
 // (best-effort; never affects the remote worker or any other local window).
 func (m *Manager) CloseRemoteViewTab(w registry.Worker, cfg *config.Config) {
+	_ = m.CloseRemoteViewTabErr(w, cfg)
+}
+
+// CloseRemoteViewTabErr closes a remote worker's local tmux mirror tab if present,
+// returning any non-benign tmux failure (and refusing to touch a secretary window).
+func (m *Manager) CloseRemoteViewTabErr(w registry.Worker, cfg *config.Config) error {
 	if w == nil {
-		return
+		return nil
 	}
 	lw := strings.TrimSpace(w.String("local_window"))
 	if lw == "" {
-		return
+		return nil
 	}
 	if cfg == nil {
 		cfg = m.cfg()
 	}
 	sock := firstNonEmpty(m.Tmux.Socket, cfg.TmuxSocket)
 	sess := firstNonEmpty(m.Tmux.Session, cfg.TmuxSession)
-	_ = m.Tmux.KillWindow(sock, sess, lw)
+	if m.Tmux.IsSecretaryWindowForWorker(sock, lw, w.String("name")) {
+		return fmt.Errorf("refusing to kill protected secretary window %s", lw)
+	}
+	err := m.Tmux.KillWindow(sock, sess, lw)
+	if err != nil && !isLocalTmuxTargetGone(sock, err) {
+		return err
+	}
+	return nil
 }
 
 func workerSidebarEnabled(cfg *config.Config) bool {
