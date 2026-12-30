@@ -1,6 +1,7 @@
 package uds
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1578,6 +1579,8 @@ func errCodeFor(err error) string {
 	var ke *queue.KeyError
 	var ve *queue.ValueError
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrTimeout
 	case errors.As(err, &ke):
 		return ErrNotFound
 	case errors.As(err, &ve):

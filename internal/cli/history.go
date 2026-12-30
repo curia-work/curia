@@ -14,7 +14,7 @@ import (
 
 func runHistory(args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Println("usage: curia history {search|tail|reindex} ...")
+		fmt.Println("usage: curia history {search|tail|show|reindex} ...")
 		return 0
 	}
 	home := config.DefaultHome()
@@ -118,8 +118,13 @@ func runHistory(args []string) int {
 		}
 		if total > len(shown) {
 			fmt.Println(tr(
-				fmt.Sprintf("… 其余 %d 条略；加 --limit N 或更精确条件缩小范围。", total-len(shown)),
-				fmt.Sprintf("... %d more omitted; use --limit N or narrower filters.", total-len(shown)),
+				fmt.Sprintf("… 其余 %d 条略；加 --limit N 或更精确条件缩小范围。看详情用 `curia history show <路径或worker名>`。", total-len(shown)),
+				fmt.Sprintf("... %d more omitted; use --limit N or narrower filters. View details with `curia history show <path-or-worker>`.", total-len(shown)),
+			))
+		} else {
+			fmt.Println(tr(
+				"提示：看某条结果/决策用 `curia history show <路径或worker名>`（默认跳过过程日志，加 --full 看原文）。",
+				"Tip: view a record with `curia history show <path-or-worker>` (skips process log by default; add --full for raw text).",
 			))
 		}
 		return 0
@@ -199,6 +204,44 @@ func runHistory(args []string) int {
 		for _, e := range shown {
 			fmt.Println(history.FormatSearchLine(e, history.SearchLineMax))
 		}
+		fmt.Println(tr(
+			"提示：看某条结果/决策用 `curia history show <路径或worker名>`（默认跳过过程日志，加 --full 看原文）。",
+			"Tip: view a record with `curia history show <path-or-worker>` (skips process log by default; add --full for raw text).",
+		))
+		return 0
+
+	case "show":
+		pa, err := parseFlexArgs(
+			rest,
+			map[string]bool{"full": true, "raw": true, "with-task": true},
+			nil,
+			nil,
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "history show: %v\n", err)
+			return 2
+		}
+		if pa.bools["help"] || len(pa.pos) == 0 {
+			fmt.Println("usage: curia history show <PATH|WORKER> [--with-task] [--full] [--raw]")
+			if pa.bools["help"] {
+				return 0
+			}
+			return 2
+		}
+		if len(pa.pos) > 1 {
+			fmt.Fprintln(os.Stderr, "history show: unexpected extra positional arguments")
+			return 2
+		}
+		res, err := store.Show(pa.pos[0], history.ShowOptions{
+			Full:     pa.bools["full"],
+			Raw:      pa.bools["raw"],
+			WithTask: pa.bools["with-task"],
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		fmt.Print(res.Content)
 		return 0
 
 	case "reindex", "rebuild":
@@ -266,7 +309,7 @@ func runHistory(args []string) int {
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "history: unknown action %q (expected search|tail|reindex)\n", action)
+		fmt.Fprintf(os.Stderr, "history: unknown action %q (expected search|tail|show|reindex)\n", action)
 		return 2
 	}
 }

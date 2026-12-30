@@ -1149,6 +1149,8 @@ func (d *Daemon) Start(parentCtx context.Context) error {
 				d.triggerSecretaryLivenessSync()
 			}
 		}
+		d.UDS.OnWorkerSpawn = d.handleUDSWorkerSpawn
+		d.UDS.OnWorkerWake = d.handleUDSWorkerWake
 		d.UDS.OnWorkerClose = d.handleUDSWorkerClose
 		d.UDS.OnWorkerShelve = d.handleUDSWorkerShelve
 		d.UDS.OnWorkerLeftovers = d.handleUDSWorkerLeftovers

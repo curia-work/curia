@@ -1557,7 +1557,8 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 		claimedAfter := e.TurnClaimedIDs(conv, "")
 		umbClaimedAfter := e.TurnClaimedUMBIDs(conv, "")
 		marker := e.ReadAgySilent(conv)
-		if !userOpened && len(leaked) == 0 && len(claimedAfter) == 0 && len(umbClaimedAfter) == 0 && marker != nil && marker.Mode == "watch_heal" && marker.FromStop {
+		watchHealFromStop := !userOpened && len(leaked) == 0 && len(claimedAfter) == 0 && len(umbClaimedAfter) == 0 && marker != nil && marker.Mode == "watch_heal" && marker.FromStop
+		if watchHealFromStop {
 			e.MarkAgySilent("watch_heal", conv, false, claimedAfter)
 		} else {
 			e.ClearAgySilent()
@@ -1565,10 +1566,10 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 		if !armed {
 			if len(leaked) > 0 {
 				contextParts = append(contextParts, e.formatEventsForTurn(leaked, ""))
-			} else {
+			} else if !watchHealFromStop {
 				contextParts = append(contextParts, cfg.Tr(
-					"[curia] 没有 `curia watch` 在等；本轮结束前用后台命令重挂 `curia watch`。",
-					"[curia] No event watch waiting; re-arm `curia watch` in background before ending this turn.",
+					"[curia] 未挂 `curia watch`，结束前后台重挂。",
+					"[curia] Re-arm `curia watch` in background before ending turn.",
 				))
 			}
 		}

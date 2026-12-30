@@ -42,6 +42,8 @@ type Server struct {
 	Service                 *Service
 	OnRemoteSync            func(ctx context.Context, params map[string]any) (map[string]any, error)
 	OnRemoteSyncAttachments func(ctx context.Context, params map[string]any) (map[string]any, error)
+	OnWorkerSpawn           func(ctx context.Context, params map[string]any) (map[string]any, int, error)
+	OnWorkerWake            func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 	OnWorkerClose           func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 	OnWorkerShelve          func(ctx context.Context, params map[string]any) (map[string]any, int, error)
 	OnWorkerLeftovers       func(ctx context.Context, params map[string]any) (map[string]any, int, error)
@@ -318,6 +320,8 @@ func (s *Server) dispatchUnary(req Request) Response {
 				"send",
 				"watch.subscribe",
 				"hook.invoke",
+				"worker.spawn",
+				"worker.wake",
 				"worker.close",
 				"worker.shelve",
 				"worker.leftovers",
@@ -512,6 +516,52 @@ func (s *Server) dispatchUnary(req Request) Response {
 			res = map[string]any{"ok": true}
 		}
 		return okResponse(req.ID, res, 0)
+
+	case "worker.spawn":
+		if s.OnWorkerSpawn == nil {
+			return errResponse(req.ID, ErrMethodNotFound, "worker.spawn not supported on this UDS server", 1)
+		}
+		if req.Ctx != nil && req.Ctx.Cwd != "" {
+			if _, ok := p["caller_cwd"]; !ok {
+				p["caller_cwd"] = req.Ctx.Cwd
+			}
+		}
+		opCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		res, code, err := s.OnWorkerSpawn(opCtx, p)
+		cancel()
+		if err != nil {
+			if code == 0 {
+				code = 1
+			}
+			return errResponse(req.ID, errCodeFor(err), err.Error(), code)
+		}
+		if res == nil {
+			res = map[string]any{"ok": code == 0}
+		}
+		return okResponse(req.ID, res, code)
+
+	case "worker.wake":
+		if s.OnWorkerWake == nil {
+			return errResponse(req.ID, ErrMethodNotFound, "worker.wake not supported on this UDS server", 1)
+		}
+		if req.Ctx != nil && req.Ctx.Cwd != "" {
+			if _, ok := p["caller_cwd"]; !ok {
+				p["caller_cwd"] = req.Ctx.Cwd
+			}
+		}
+		opCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		res, code, err := s.OnWorkerWake(opCtx, p)
+		cancel()
+		if err != nil {
+			if code == 0 {
+				code = 1
+			}
+			return errResponse(req.ID, errCodeFor(err), err.Error(), code)
+		}
+		if res == nil {
+			res = map[string]any{"ok": code == 0}
+		}
+		return okResponse(req.ID, res, code)
 
 	case "worker.close":
 		if s.OnWorkerClose == nil {

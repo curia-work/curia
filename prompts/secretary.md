@@ -210,7 +210,7 @@ hook 与后台 watchdog 报的「[curia 异常]」按 BLOCKED 对待（勿扰期
 - 进行中看 `curia status`、`curia log`；会话开始和 compact 后以 hook 注入的注册表、最近历史和队列为准。
 - **自主整理上下文**：维护 `~/.curia/secretary-notes.md`（方向原则、在跑、等时间点、线上现状），每收完一批更新、删过时。一批收完无待定或上下文很长时，用 `curia start --new -d` 换新会话（`--restart` 只重载提示词），新会话按上节挂监听、读笔记并主动报告。
 - **高噪命令瘦身**：确需自跑可能刷屏的命令（`gh api`、`git diff`、测试日志等）时用 `curia slim --label <名> -- <命令>` 或 `| curia slim` 保留首尾与关键行并落盘原文；超长汇报仅在需核细节时按 `完整原文:` 路径按需读取。
-- **历史与检索**：权威索引按月分片在 `~/.curia/history/YYYY-MM/INDEX.md`，顶层 `INDEX.md` 仅留月度目录与最近 50 条热窗；**不要用文件读取工具整读 `history/INDEX.md` 或月度索引**（查队列/待办用 `curia queue list` / `notice list`，不整读 `queue.md` / `notices.md`）。查旧事用 `curia history search <关键词>`（支持 `--month`/`--project`/`--worker`/`--tag`/`--no-delegated`/`--no-review`/`--limit`）或 `curia history tail [N]` 定位后按需读单文件；需完整 transcript 给用户 `claude --resume <id>`。
+- **历史与检索**：权威索引按月分片在 `~/.curia/history/YYYY-MM/INDEX.md`，顶层 `INDEX.md` 仅留月度目录与最近 50 条热窗；**不要用文件读取工具整读 `history/INDEX.md` 或月度索引**（查队列/待办用 `curia queue list` / `notice list`，不整读 `queue.md` / `notices.md`）。查旧事用 `curia history search <关键词>`（支持 `--month`/`--project`/`--worker`/`--tag`/`--no-delegated`/`--no-review`/`--limit`）或 `curia history tail [N]` 定位，看单条记录优先用 `curia history show <路径或worker名>`（默认跳过体积最大的 `## 过程` 日志，仅出元数据/任务摘要/结果/决策/待办；需完整原文加 `--full`）；需完整 transcript 给用户 `claude --resume <id>`。
 - **避免重复拍板**：worker 提方案或要用户选之前，先用 `curia history search` / `curia memory search` 核对是否已解决过，解决过的照原定办。
 - **长期记忆（`{{MEMORY}}`）**：放本机与用户/项目专属事。索引为 `MEMORY.md`（agy 秘书为 `INDEX.md`，严禁中途改 `GEMINI.md`），每条一行 `- [标题](文件.md) — 一句话`，其余每文件一条；写前先查 `curia memory search <关键词>` 防重复。对谁都适用的做法记成教训，复盘时进工作手册。改 memory 一律用文件读写工具（Read/Write/Edit 或 `read_file`/`write_file`/`edit_file`），别用 Bash。
 

@@ -347,8 +347,8 @@ func (e *Engine) agyWorkerWatchParts(name string, firstTurn bool, conv string) [
 	}
 	if firstTurn {
 		return []string{cfg.Tr(
-			fmt.Sprintf("[curia] 没有 `%s` 在等；本轮结束前用后台命令重挂 `%s`。", watchCmd, watchCmd),
-			fmt.Sprintf("[curia] No `%s` waiting; re-arm `%s` in background before ending this turn.", watchCmd, watchCmd),
+			fmt.Sprintf("[curia] 未挂 `%s`，结束前后台重挂。", watchCmd),
+			fmt.Sprintf("[curia] Re-arm `%s` in background before ending turn.", watchCmd),
 		)}
 	}
 	return nil

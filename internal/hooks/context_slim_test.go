@@ -124,3 +124,70 @@ func TestStartupBriefingNotesTruncationDefaultAndOverride(t *testing.T) {
 		t.Fatalf("expected CURIA_BRIEFING_NOTES_MAX=200 to produce shorter briefing (tight=%d default=%d)", len([]rune(briefTight)), len([]rune(briefDefault)))
 	}
 }
+
+func TestPreInvocationWatchReminderSlimAndSuppressedOnWatchHeal(t *testing.T) {
+	// 1. Zh mode: concise single-mention reminder when watcher is unarmed.
+	engZh, homeZh := newTestEngine(t, "zh")
+	_ = os.WriteFile(filepath.Join(homeZh, "config.json"), []byte(`{"language":"zh","secretary_agent":"agy"}`), 0o644)
+	env := map[string]string{"CURIA_SECRETARY": "1"}
+	engZh.EnvLookupFn = func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	engZh.AgyUserTurnFn = func(data, st map[string]any) (bool, map[string]any) { return true, map[string]any{} }
+	engZh.WatcherArmedFn = func(string, string) bool { return false }
+
+	_, outZh := invokeJSON(t, engZh, "agy-secretary-prompt", "", map[string]any{
+		"conversationId":     "conv-w1",
+		"rootConversationId": "conv-w1",
+		"invocationNum":      0,
+		"initialNumSteps":    2,
+		"lastUserInput":      "hi",
+	})
+	rawZh, _ := json.Marshal(outZh)
+	zhStr := string(rawZh)
+	if !strings.Contains(zhStr, "[curia] 未挂 `curia watch`，结束前后台重挂。") {
+		t.Fatalf("expected concise zh watch reminder, got: %s", zhStr)
+	}
+	if strings.Count(zhStr, "curia watch") != 1 {
+		t.Fatalf("expected curia watch mentioned once in zh reminder, got: %s", zhStr)
+	}
+
+	// 2. When watch_heal from Stop is active on continuation turn, PreInvocation skips duplicate reminder.
+	engHeal, homeHeal := newTestEngine(t, "zh")
+	_ = os.WriteFile(filepath.Join(homeHeal, "config.json"), []byte(`{"language":"zh","secretary_agent":"agy"}`), 0o644)
+	engHeal.EnvLookupFn = func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	engHeal.AgyUserTurnFn = func(data, st map[string]any) (bool, map[string]any) { return false, map[string]any{} }
+	engHeal.WatcherArmedFn = func(string, string) bool { return false }
+	engHeal.MarkAgySilent("watch_heal", "conv-heal", true, nil)
+
+	_, outHeal := invokeJSON(t, engHeal, "agy-secretary-prompt", "", map[string]any{
+		"conversationId":     "conv-heal",
+		"rootConversationId": "conv-heal",
+		"invocationNum":      0,
+		"initialNumSteps":    6,
+	})
+	rawHeal, _ := json.Marshal(outHeal)
+	if strings.Contains(string(rawHeal), "未挂 `curia watch`") {
+		t.Fatalf("expected duplicate PreInvocation watch reminder suppressed during watch_heal continuation, got: %s", string(rawHeal))
+	}
+	if m := engHeal.ReadAgySilent("conv-heal"); m == nil || m.Mode != "watch_heal" || m.FromStop {
+		t.Fatalf("expected watch_heal marker preserved with FromStop=false, got: %+v", m)
+	}
+
+	// 3. En mode: concise reminder without redundant phrasing.
+	engEn, homeEn := newTestEngine(t, "en")
+	_ = os.WriteFile(filepath.Join(homeEn, "config.json"), []byte(`{"language":"en","secretary_agent":"agy"}`), 0o644)
+	engEn.EnvLookupFn = func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	engEn.AgyUserTurnFn = func(data, st map[string]any) (bool, map[string]any) { return true, map[string]any{} }
+	engEn.WatcherArmedFn = func(string, string) bool { return false }
+
+	_, outEn := invokeJSON(t, engEn, "agy-secretary-prompt", "", map[string]any{
+		"conversationId":     "conv-en1",
+		"rootConversationId": "conv-en1",
+		"invocationNum":      0,
+		"initialNumSteps":    2,
+		"lastUserInput":      "hi",
+	})
+	rawEn, _ := json.Marshal(outEn)
+	if !strings.Contains(string(rawEn), "[curia] Re-arm `curia watch` in background before ending turn.") {
+		t.Fatalf("expected concise en watch reminder, got: %s", string(rawEn))
+	}
+}
