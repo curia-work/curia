@@ -21,11 +21,28 @@ const (
 	// MaxStderrBytes caps captured diagnostic stderr per plugin invocation.
 	MaxStderrBytes = 64 * 1024
 
-	// CircuitBreakerThreshold is the consecutive watchdog_tick failure count
+	// CircuitBreakerThreshold is the consecutive failure count
 	// that trips a plugin's circuit breaker.
 	CircuitBreakerThreshold = 5
 	// CircuitBreakerCooldown is how long an open circuit breaker stays open.
 	CircuitBreakerCooldown = 5 * time.Minute
+
+	// Widget slot names supported by Curia Workbench (§4.4).
+	WidgetSlotSidebar   = "sidebar"
+	WidgetSlotStatusbar = "statusbar"
+
+	// Host-enforced safety bounds for declarative UI widgets (§4.4).
+	DefaultWidgetRefreshSeconds = 60
+	MinWidgetRefreshSeconds     = 15
+	MaxWidgetRefreshSeconds     = 3600
+	DefaultWidgetTimeoutMs      = 10000
+	MinWidgetTimeoutMs          = 1000
+	MaxWidgetTimeoutMs          = 30000
+
+	// Defensive payload bounds for declarative widget data.
+	MaxWidgetItems   = 50
+	MaxWidgetMetrics = 20
+	MaxWidgetTextLen = 256
 )
 
 // Wire protocol method names (docs/contracts/plugin-stdio-v1.md §3.2 & §4).
@@ -152,6 +169,255 @@ type ExternalAgentSpec struct {
 	SupportsRemote bool     `json:"supports_remote,omitempty"`
 }
 
+// WidgetSpec declares a safe, zero-JS declarative Workbench UI widget (§4.4).
+type WidgetSpec struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Slots          []string `json:"slots,omitempty"`
+	Slot           string   `json:"slot,omitempty"`
+	Command        string   `json:"command"`
+	Args           []string `json:"args,omitempty"`
+	RefreshSeconds int      `json:"refresh_seconds,omitempty"`
+	TimeoutMs      int      `json:"timeout_ms,omitempty"`
+}
+
+// ValidWidgetID checks whether id conforms to ^[a-z0-9][a-z0-9_-]{0,63}$.
+func ValidWidgetID(id string) bool {
+	return ValidPluginName(id)
+}
+
+// EffectiveSlots returns normalized, deduplicated supported Workbench slot names
+// for w, defaulting to ["sidebar"] when none are specified.
+func (w WidgetSpec) EffectiveSlots() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		switch s {
+		case WidgetSlotSidebar, WidgetSlotStatusbar:
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	if w.Slot != "" {
+		add(w.Slot)
+	}
+	for _, s := range w.Slots {
+		add(s)
+	}
+	if len(out) == 0 {
+		return []string{WidgetSlotSidebar}
+	}
+	return out
+}
+
+// HasSlot reports whether w is mounted in the requested slot.
+func (w WidgetSpec) HasSlot(slot string) bool {
+	want := strings.ToLower(strings.TrimSpace(slot))
+	for _, s := range w.EffectiveSlots() {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveRefreshSeconds returns the host-clamped refresh cadence in seconds
+// (>= MinWidgetRefreshSeconds to protect hosts/CPU from aggressive polling).
+func (w WidgetSpec) EffectiveRefreshSeconds() int {
+	sec := w.RefreshSeconds
+	if sec <= 0 {
+		return DefaultWidgetRefreshSeconds
+	}
+	if sec < MinWidgetRefreshSeconds {
+		return MinWidgetRefreshSeconds
+	}
+	if sec > MaxWidgetRefreshSeconds {
+		return MaxWidgetRefreshSeconds
+	}
+	return sec
+}
+
+// EffectiveTimeout returns the host-clamped timeout budget for a single widget refresh.
+func (w WidgetSpec) EffectiveTimeout() time.Duration {
+	ms := w.TimeoutMs
+	if ms <= 0 {
+		ms = DefaultWidgetTimeoutMs
+	}
+	if ms < MinWidgetTimeoutMs {
+		ms = MinWidgetTimeoutMs
+	}
+	if ms > MaxWidgetTimeoutMs {
+		ms = MaxWidgetTimeoutMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// WidgetSummary describes the compact statusbar representation of a widget.
+type WidgetSummary struct {
+	Text    string `json:"text"`
+	Status  string `json:"status,omitempty"`
+	Tooltip string `json:"tooltip,omitempty"`
+}
+
+// WidgetMetric represents a single labeled value with an optional 0..100 progress bar.
+type WidgetMetric struct {
+	Label   string   `json:"label"`
+	Value   string   `json:"value"`
+	Percent *float64 `json:"percent,omitempty"`
+	Status  string   `json:"status,omitempty"`
+}
+
+// WidgetItem represents a sub-card/row inside a declarative widget (e.g. one remote host).
+type WidgetItem struct {
+	ID       string         `json:"id,omitempty"`
+	Title    string         `json:"title"`
+	Subtitle string         `json:"subtitle,omitempty"`
+	Status   string         `json:"status,omitempty"`
+	Badge    string         `json:"badge,omitempty"`
+	Error    string         `json:"error,omitempty"`
+	Metrics  []WidgetMetric `json:"metrics,omitempty"`
+}
+
+// WidgetData is the strictly declarative JSON payload returned by a widget command (§4.4).
+type WidgetData struct {
+	Title     string         `json:"title,omitempty"`
+	Subtitle  string         `json:"subtitle,omitempty"`
+	Status    string         `json:"status,omitempty"`
+	Badge     string         `json:"badge,omitempty"`
+	Summary   string         `json:"summary,omitempty"`
+	Statusbar *WidgetSummary `json:"statusbar,omitempty"`
+	Metrics   []WidgetMetric `json:"metrics,omitempty"`
+	Items     []WidgetItem   `json:"items,omitempty"`
+	UpdatedAt string         `json:"updated_at,omitempty"`
+	EmptyText string         `json:"empty_text,omitempty"`
+	Error     string         `json:"error,omitempty"`
+}
+
+// NormalizeWidgetStatus maps arbitrary status strings onto the safe semantic allowlist.
+func NormalizeWidgetStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ok", "online", "healthy", "success":
+		return "ok"
+	case "warn", "warning", "degraded":
+		return "warn"
+	case "error", "err", "critical", "failed":
+		return "error"
+	case "offline", "down", "unreachable":
+		return "offline"
+	case "info", "idle":
+		return "info"
+	case "":
+		return ""
+	default:
+		return "unknown"
+	}
+}
+
+func clampWidgetText(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen-1]) + "…"
+}
+
+func sanitizeWidgetMetrics(in []WidgetMetric) []WidgetMetric {
+	if len(in) == 0 {
+		return nil
+	}
+	n := len(in)
+	if n > MaxWidgetMetrics {
+		n = MaxWidgetMetrics
+	}
+	out := make([]WidgetMetric, 0, n)
+	for _, m := range in[:n] {
+		label := clampWidgetText(m.Label, 64)
+		val := clampWidgetText(m.Value, 128)
+		if label == "" && val == "" {
+			continue
+		}
+		var pct *float64
+		if m.Percent != nil {
+			v := *m.Percent
+			if v < 0 {
+				v = 0
+			} else if v > 100 {
+				v = 100
+			}
+			// Guard against NaN.
+			if v == v {
+				vc := v
+				pct = &vc
+			}
+		}
+		out = append(out, WidgetMetric{
+			Label:   label,
+			Value:   val,
+			Percent: pct,
+			Status:  NormalizeWidgetStatus(m.Status),
+		})
+	}
+	return out
+}
+
+// Sanitize clamps sizes, percentages, and semantic statuses on d in-place.
+func (d *WidgetData) Sanitize() {
+	if d == nil {
+		return
+	}
+	d.Title = clampWidgetText(d.Title, 120)
+	d.Subtitle = clampWidgetText(d.Subtitle, 160)
+	d.Status = NormalizeWidgetStatus(d.Status)
+	d.Badge = clampWidgetText(d.Badge, 64)
+	d.Summary = clampWidgetText(d.Summary, 160)
+	d.UpdatedAt = clampWidgetText(d.UpdatedAt, 64)
+	d.EmptyText = clampWidgetText(d.EmptyText, MaxWidgetTextLen)
+	d.Error = clampWidgetText(d.Error, MaxWidgetTextLen)
+	if d.Statusbar != nil {
+		sb := &WidgetSummary{
+			Text:    clampWidgetText(d.Statusbar.Text, 120),
+			Status:  NormalizeWidgetStatus(d.Statusbar.Status),
+			Tooltip: clampWidgetText(d.Statusbar.Tooltip, MaxWidgetTextLen),
+		}
+		if sb.Text == "" {
+			d.Statusbar = nil
+		} else {
+			d.Statusbar = sb
+		}
+	}
+	d.Metrics = sanitizeWidgetMetrics(d.Metrics)
+	if len(d.Items) > 0 {
+		n := len(d.Items)
+		if n > MaxWidgetItems {
+			n = MaxWidgetItems
+		}
+		items := make([]WidgetItem, 0, n)
+		for _, it := range d.Items[:n] {
+			title := clampWidgetText(it.Title, 120)
+			if title == "" {
+				continue
+			}
+			items = append(items, WidgetItem{
+				ID:       clampWidgetText(it.ID, 64),
+				Title:    title,
+				Subtitle: clampWidgetText(it.Subtitle, 120),
+				Status:   NormalizeWidgetStatus(it.Status),
+				Badge:    clampWidgetText(it.Badge, 48),
+				Error:    clampWidgetText(it.Error, MaxWidgetTextLen),
+				Metrics:  sanitizeWidgetMetrics(it.Metrics),
+			})
+		}
+		d.Items = items
+	}
+}
+
 // Manifest is the plugin.describe response schema (§4.1).
 type Manifest struct {
 	Name             string             `json:"name"`
@@ -160,10 +426,49 @@ type Manifest struct {
 	Description      string             `json:"description,omitempty"`
 	Hooks            []string           `json:"hooks,omitempty"`
 	Commands         []CommandSpec      `json:"commands,omitempty"`
+	Widgets          []WidgetSpec       `json:"widgets,omitempty"`
 	Permissions      []string           `json:"permissions,omitempty"`
 	HostCallbacks    bool               `json:"host_callbacks,omitempty"`
 	TimeoutOverrides map[string]int     `json:"timeout_overrides,omitempty"`
 	Agent            *ExternalAgentSpec `json:"agent,omitempty"`
+}
+
+// ValidWidgets returns the subset of manifest.Widgets with valid IDs and commands,
+// deduplicated by widget ID.
+func (m *Manifest) ValidWidgets() []WidgetSpec {
+	if m == nil || len(m.Widgets) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(m.Widgets))
+	out := make([]WidgetSpec, 0, len(m.Widgets))
+	for _, w := range m.Widgets {
+		id := strings.TrimSpace(w.ID)
+		cmd := strings.TrimSpace(w.Command)
+		if !ValidWidgetID(id) || cmd == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		w.ID = id
+		w.Command = cmd
+		if strings.TrimSpace(w.Title) == "" {
+			w.Title = id
+		}
+		w.Slots = w.EffectiveSlots()
+		w.Slot = ""
+		out = append(out, w)
+	}
+	return out
+}
+
+// LookupWidget finds a valid WidgetSpec by ID.
+func (m *Manifest) LookupWidget(widgetID string) (WidgetSpec, bool) {
+	want := strings.TrimSpace(widgetID)
+	for _, w := range m.ValidWidgets() {
+		if w.ID == want {
+			return w, true
+		}
+	}
+	return WidgetSpec{}, false
 }
 
 // SupportsHook reports whether the manifest subscribes to hookName

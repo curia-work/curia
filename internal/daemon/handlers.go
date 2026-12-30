@@ -42,8 +42,9 @@ var (
 	reWorkerSteps      = regexp.MustCompile(`^/api/workers/([^/]+)/steps$`)
 	reWorkerPeek       = regexp.MustCompile(`^/api/workers/([^/]+)/peek$`)
 	reWorkerAction     = regexp.MustCompile(`^/api/workers/([^/]+)/(send|interrupt|wake|shelve|kill|resize)$`)
-	reDecisionAnswer   = regexp.MustCompile(`^/api/decisions/([^/]+)/answer$`)
-	reTodoDone         = regexp.MustCompile(`^/api/todos/([^/]+)/done$`)
+	reDecisionAnswer       = regexp.MustCompile(`^/api/decisions/([^/]+)/answer$`)
+	reTodoDone             = regexp.MustCompile(`^/api/todos/([^/]+)/done$`)
+	rePluginWidgetRefresh  = regexp.MustCompile(`^/api/plugins/widgets/([^/]+)/([^/]+)/refresh$`)
 )
 
 // normalizeAPIPath maps optional `/api/v1/*` and alias routes onto canonical `/api/*` paths
@@ -250,6 +251,9 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 			return
 		}
 		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "builtins": []any{}, "plugins": []any{}, "warnings": []any{}})
+		return
+	case path == "/api/plugins/widgets":
+		d.handleGetPluginWidgets(w, r)
 		return
 	case path == "/api/locales":
 		if !d.requireAuth(w, r, false) {
@@ -610,6 +614,11 @@ func (d *Daemon) handlePOST(w http.ResponseWriter, r *http.Request, path string)
 	}
 
 	// ----- Unified v1 POST routes -----
+
+	if m := rePluginWidgetRefresh.FindStringSubmatch(path); len(m) == 3 {
+		d.handleRefreshPluginWidget(w, r, m[1], m[2])
+		return
+	}
 
 	if m := reQueueDecide.FindStringSubmatch(path); len(m) == 2 {
 		num, _ := strconv.Atoi(m[1])

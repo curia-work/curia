@@ -1013,5 +1013,14 @@
   "voice.toastEnabled": "已开启输入框语音听写按钮",
   "voice.toastDisabled": "已关闭语音听写按钮",
   "voice.toastSaved": "语音听写配置已保存",
-  "voice.toastApiKeyCleared": "已清除语音 API Key"
+  "voice.toastApiKeyCleared": "已清除语音 API Key",
+
+  "plugins.widgetRefreshAria": "刷新 {title}",
+  "plugins.widgetRefreshTitle": "立即刷新 {title}",
+  "plugins.widgetUpdatedAt": "更新于 {time}",
+  "plugins.widgetLoading": "正在刷新组件...",
+  "plugins.widgetEmpty": "暂无数据",
+  "plugins.widgetCircuitOpen": "连续失败已触发保护性暂停，点击刷新可手动重试",
+  "plugins.widgetFocusSidebar": "在右侧栏显示",
+  "plugins.widgetStatusbarAria": "查看 {title} 详情"
 }

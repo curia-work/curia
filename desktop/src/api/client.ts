@@ -19,6 +19,8 @@ import type {
   ModelsCatalogResponse,
   ParseReminderRequest,
   ParseReminderResponse,
+  PluginWidgetRefreshResponse,
+  PluginWidgetsResponse,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -392,6 +394,14 @@ export interface DaemonClient {
     },
   ): Promise<DaemonLocaleItemResponse>;
   deleteLocale?(localeId: string): Promise<{ ok: boolean; id: string }>;
+  getPluginWidgets?(opts?: {
+    slot?: string;
+    refresh?: boolean;
+  }): Promise<PluginWidgetsResponse>;
+  refreshPluginWidget?(
+    plugin: string,
+    widgetId: string,
+  ): Promise<PluginWidgetRefreshResponse>;
   subscribeEvents(
     onEvent: (event: WsEventMessage) => void,
     onStatusChange?: (connected: boolean) => void,
@@ -1333,6 +1343,28 @@ export class HttpDaemonClient implements DaemonClient {
     return this.request<ShellDeleteResponse>(
       'DELETE',
       `/api/shells/${encodeURIComponent(shellId)}`,
+    );
+  }
+
+  async getPluginWidgets(opts?: {
+    slot?: string;
+    refresh?: boolean;
+  }): Promise<PluginWidgetsResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.slot) qs.set('slot', opts.slot);
+    if (opts?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<PluginWidgetsResponse>('GET', `/api/plugins/widgets${suffix}`);
+  }
+
+  async refreshPluginWidget(
+    plugin: string,
+    widgetId: string,
+  ): Promise<PluginWidgetRefreshResponse> {
+    return this.request<PluginWidgetRefreshResponse>(
+      'POST',
+      `/api/plugins/widgets/${encodeURIComponent(plugin)}/${encodeURIComponent(widgetId)}/refresh`,
+      {},
     );
   }
 

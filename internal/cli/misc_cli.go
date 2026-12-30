@@ -341,6 +341,13 @@ func runPluginList(home string, cfg *config.Config, pm *plugins.Manager, args []
 			}
 			fmt.Printf("    %scuria plugin %s %s\n", cfg.Tr("命令：", "commands: "), rec.Plugin.Name, strings.Join(names, "|"))
 		}
+		if ws := m.ValidWidgets(); len(ws) > 0 {
+			parts := make([]string, len(ws))
+			for i, w := range ws {
+				parts[i] = fmt.Sprintf("%s [%s]", w.ID, strings.Join(w.EffectiveSlots(), ", "))
+			}
+			fmt.Printf("    %s%s\n", cfg.Tr("界面挂载点：", "widgets: "), strings.Join(parts, "; "))
+		}
 		if len(m.Permissions) > 0 {
 			fmt.Printf("    %s%s\n", cfg.Tr("声明权限：", "permissions: "), strings.Join(m.Permissions, ", "))
 		}
