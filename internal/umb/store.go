@@ -657,6 +657,31 @@ func (s *Store) MarkAcked(ids []int64) (int64, error) {
 	return affected, nil
 }
 
+// RequeueEvents moves 'delivered' rows back to 'new' in SQLite (incrementing retry_count).
+// Used by hooks to requeue UMB-only events (legacy_file_id IS NULL) on turn error/cancel.
+func (s *Store) RequeueEvents(ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	s.mu.Lock()
+	res, err := s.db.Exec(
+		"UPDATE events SET status = 'new', delivered_at = NULL, acked_at = NULL, conv_id = '', retry_count = retry_count + 1 WHERE id IN ("+strings.Join(ph, ",")+") AND status = 'delivered'",
+		args...,
+	)
+	s.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected, nil
+}
+
 // SyncStatusByLegacyID updates ONLY the SQLite `events` row matching (target, legacyFileID)
 // across all three states ("new", "delivered", "acked") without touching legacy files or
 // acquiring events.lock. Callers that already updated the legacy file use this to keep umb.db

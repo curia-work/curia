@@ -13,18 +13,20 @@ import (
 )
 
 const (
-	AgySilentFile = "agy-silent-turn.json"
-	AgySilentTTL  = 120 * time.Second
-	eventTurnFile = "events-turn.json"
+	AgySilentFile    = "agy-silent-turn.json"
+	AgySilentTTL     = 120 * time.Second
+	eventTurnFile    = "events-turn.json"
+	eventTurnUMBFile = "events-turn-umb.json"
 )
 
 // SilentMarker represents the one-shot marker consumed by `agy-secretary-post-invocation`.
 type SilentMarker struct {
-	Mode       string  `json:"mode"`
-	Conv       string  `json:"conv"`
-	At         float64 `json:"at"`
-	FromStop   bool    `json:"from_stop"`
-	ClaimedIDs []int   `json:"claimed_ids"`
+	Mode          string  `json:"mode"`
+	Conv          string  `json:"conv"`
+	At            float64 `json:"at"`
+	FromStop      bool    `json:"from_stop"`
+	ClaimedIDs    []int   `json:"claimed_ids"`
+	UMBClaimedIDs []int64 `json:"umb_claimed_ids,omitempty"`
 }
 
 // SilentOptions configures MarkSilentFromEnv.
@@ -62,12 +64,14 @@ func MarkSilentFromEnv(opts SilentOptions) (bool, error) {
 		nowFn = time.Now
 	}
 	claimed := readTurnClaimedIDs(home, conv)
+	umbClaimed := readTurnClaimedUMBIDs(home, conv)
 	return true, MarkSilent(home, SilentMarker{
-		Mode:       "explicit",
-		Conv:       conv,
-		At:         float64(nowFn().UnixNano()) / 1e9,
-		FromStop:   false,
-		ClaimedIDs: claimed,
+		Mode:          "explicit",
+		Conv:          conv,
+		At:            float64(nowFn().UnixNano()) / 1e9,
+		FromStop:      false,
+		ClaimedIDs:    claimed,
+		UMBClaimedIDs: umbClaimed,
 	})
 }
 
@@ -153,6 +157,28 @@ func readTurnClaimedIDs(home, conv string) []int {
 		return []int{}
 	}
 	return dedupSortedInts(raw[conv])
+}
+
+func readTurnClaimedUMBIDs(home, conv string) []int64 {
+	b, err := os.ReadFile(filepath.Join(home, eventTurnUMBFile))
+	if err != nil {
+		return nil
+	}
+	var raw struct {
+		Claimed map[string][]int64 `json:"claimed"`
+	}
+	if json.Unmarshal(b, &raw) != nil || len(raw.Claimed[conv]) == 0 {
+		return nil
+	}
+	cp := append([]int64(nil), raw.Claimed[conv]...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	out := cp[:0]
+	for i, v := range cp {
+		if i == 0 || v != cp[i-1] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func dedupSortedInts(in []int) []int {

@@ -810,7 +810,16 @@ func (e *Engine) UpdateAgySecretarySession(sid string, fields map[string]any) ma
 
 var notUserPrefixes = []string{"<cross-session-message", "<task-notification", "[curia", "<system-reminder"}
 
+func isDesktopUserPromptPrefix(s string) bool {
+	t := strings.TrimLeft(s, " \t\r\n")
+	return strings.HasPrefix(t, "[curia] 用户从桌面端发来的消息") ||
+		strings.HasPrefix(t, "[curia] User message from desktop")
+}
+
 func startsWithNotUser(s string) bool {
+	if isDesktopUserPromptPrefix(s) {
+		return false
+	}
 	t := strings.TrimLeft(s, " \t\r\n")
 	for _, p := range notUserPrefixes {
 		if strings.HasPrefix(t, p) {

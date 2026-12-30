@@ -74,14 +74,7 @@ func runWatch(args []string) int {
 
 	convID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
 	if convID == "" && owner == "secretary" {
-		if b, err := os.ReadFile(filepath.Join(home, "secretary-agy.json")); err == nil {
-			var m map[string]any
-			if json.Unmarshal(b, &m) == nil {
-				if sid, ok := m["session_id"].(string); ok {
-					convID = strings.TrimSpace(sid)
-				}
-			}
-		}
+		convID = resolveSecretaryWatchConvID(home)
 	}
 
 	// 1. Fast path: try UDS Control Server streaming watch.subscribe + watch.ack (0ms in-memory wakeup!).
@@ -132,6 +125,27 @@ func resolveWatchOwner(home string, cfg *config.Config) (owner string, errMsg st
 		return "", `curia watch is for an agy session: an agy secretary (config "secretary_agent": "agy"), or an agy worker's own turn. A Claude Code secretary is woken by its asyncRewake watcher instead (` + "`curia hook secretary-watch`" + `).`
 	}
 	return "secretary", ""
+}
+
+func resolveSecretaryWatchConvID(home string) string {
+	for _, fname := range []string{"agy-secretary-state.json", "secretary-agy.json"} {
+		b, err := os.ReadFile(filepath.Join(home, fname))
+		if err != nil {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(b, &m) == nil {
+			if sid, ok := m["session_id"].(string); ok && strings.TrimSpace(sid) != "" {
+				return strings.TrimSpace(sid)
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(home, "secretary.session")); err == nil {
+		if s := strings.TrimSpace(string(b)); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func runWatchOffline(home string, cfg *config.Config, owner, convID string, timeoutSec int, once bool, coalesceMs int) int {

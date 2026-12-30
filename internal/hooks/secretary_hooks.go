@@ -868,6 +868,8 @@ func (e *Engine) hookSecretaryPrompt(data map[string]any) Result {
 				contextParts = append([]string{daily}, contextParts...)
 			}
 		}
+	} else {
+		_ = os.Remove(filepath.Join(e.Home, UserTurnFile))
 	}
 	if overdue := e.overdueAskNote(); overdue != "" {
 		contextParts = append(contextParts, overdue)
@@ -1514,8 +1516,10 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 				"[curia progress] Status only (don't pass it on to the user or answer workers):")
 			contextParts = append(contextParts, strings.Join(append([]string{head}, progress...), "\n"))
 		}
+		leaked, armed, desktopUser := e.prepareTurnEvents("", conv, true, true, 5)
+		userOpened := byUser || desktopUser
 		prevUserSeenDate := ""
-		if byUser {
+		if userOpened {
 			if b, err := os.ReadFile(filepath.Join(e.Home, "user-seen.date")); err == nil {
 				prevUserSeenDate = strings.TrimSpace(string(b))
 			}
@@ -1527,16 +1531,18 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 					contextParts = append([]string{daily}, contextParts...)
 				}
 			}
+		} else {
+			_ = os.Remove(filepath.Join(e.Home, UserTurnFile))
 		}
 		if !newCheckpoint {
 			if softTip := e.AgyCtxSoftReminder(sid, rec, prevUserSeenDate); softTip != "" {
 				contextParts = append(contextParts, softTip)
 			}
 		}
-		leaked, armed := e.PrepareTurnEvents("", conv, true, true, 5)
 		claimedAfter := e.TurnClaimedIDs(conv, "")
+		umbClaimedAfter := e.TurnClaimedUMBIDs(conv, "")
 		marker := e.ReadAgySilent(conv)
-		if !byUser && len(leaked) == 0 && len(claimedAfter) == 0 && marker != nil && marker.Mode == "watch_heal" && marker.FromStop {
+		if !userOpened && len(leaked) == 0 && len(claimedAfter) == 0 && len(umbClaimedAfter) == 0 && marker != nil && marker.Mode == "watch_heal" && marker.FromStop {
 			e.MarkAgySilent("watch_heal", conv, false, claimedAfter)
 		} else {
 			e.ClearAgySilent()
@@ -1559,8 +1565,17 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 		for _, id := range e.TurnClaimedIDs(conv, "") {
 			prevClaimed[id] = true
 		}
-		leaked, _ := e.PrepareTurnEvents("", conv, false, false, 5)
+		prevUMBClaimed := make(map[int64]bool)
+		for _, id := range e.TurnClaimedUMBIDs(conv, "") {
+			prevUMBClaimed[id] = true
+		}
+		leaked, _, desktopUser := e.prepareTurnEvents("", conv, false, false, 5)
+		if desktopUser {
+			_ = atomicWriteFile(filepath.Join(e.Home, UserTurnFile), []byte(e.nowISO()), 0o644)
+			_ = os.Remove(filepath.Join(e.Home, IdleNudgesFile))
+		}
 		claimedAfter := e.TurnClaimedIDs(conv, "")
+		umbClaimedAfter := e.TurnClaimedUMBIDs(conv, "")
 		grew := false
 		for _, id := range claimedAfter {
 			if !prevClaimed[id] {
@@ -1568,7 +1583,15 @@ func (e *Engine) hookAgySecretaryPrompt(data map[string]any) Result {
 				break
 			}
 		}
-		if len(leaked) > 0 || grew {
+		if !grew {
+			for _, id := range umbClaimedAfter {
+				if !prevUMBClaimed[id] {
+					grew = true
+					break
+				}
+			}
+		}
+		if len(leaked) > 0 || grew || desktopUser {
 			e.ClearAgySilent()
 		} else if marker := e.ReadAgySilent(conv); marker != nil && marker.Mode == "watch_heal" && marker.FromStop {
 			e.MarkAgySilent("watch_heal", conv, false, claimedAfter)
@@ -1615,6 +1638,15 @@ func (e *Engine) silentClaimedGrew(conv string, marker *AgySilentMarker) bool {
 	}
 	for _, id := range e.TurnClaimedIDs(conv, "") {
 		if !marked[id] {
+			return true
+		}
+	}
+	markedUMB := make(map[int64]bool, len(marker.UMBClaimedIDs))
+	for _, id := range marker.UMBClaimedIDs {
+		markedUMB[id] = true
+	}
+	for _, id := range e.TurnClaimedUMBIDs(conv, "") {
+		if !markedUMB[id] {
 			return true
 		}
 	}

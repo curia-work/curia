@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curia-work/curia/internal/hooks"
 	"github.com/curia-work/curia/internal/registry"
 	"github.com/curia-work/curia/internal/umb"
 	"github.com/curia-work/curia/internal/util"
@@ -795,5 +796,137 @@ func TestUDSNewHookEngineFiltersDaemonEnv(t *testing.T) {
 	}
 	if v, ok := eng.EnvLookupFn("CURIA_WORKER"); !ok || v != "w1" {
 		t.Fatalf("expected CURIA_WORKER=w1, got (%q, %v)", v, ok)
+	}
+}
+
+func TestUDSWatchDesktopUserMessageAskQuestionE2E(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"language":"zh","secretary_agent":"agy"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "user-seen.date"), []byte(time.Now().Format("2006-01-02")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "secretary-prompt.md"), []byte("# RULES"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, hooks.AskToldFile), []byte(time.Now().Format(time.RFC3339)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := filepath.Join(home, "daemon.sock")
+	srv := NewServer(home, sockPath)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	st, err := srv.Service.UMB()
+	if err != nil {
+		t.Fatalf("UMB: %v", err)
+	}
+
+	conv := "conv-e2e-desktop"
+	client := NewClient(sockPath)
+	eng := hooks.NewEngine(home)
+	eng.SleepFn = func(time.Duration) {}
+	eng.InSecretaryPaneFn = func(string) bool { return true }
+	eng.EnsureReminderCheckFn = func() string { return "" }
+	eng.EnvLookupFn = func(k string) (string, bool) {
+		if k == "CURIA_SECRETARY" {
+			return "1", true
+		}
+		return "", false
+	}
+	eng.AgyUserTurnFn = func(data, st map[string]any) (bool, map[string]any) { return false, map[string]any{} }
+
+	invoke := func(ev string, payload map[string]any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		res := eng.Invoke(ev, "", func() []byte { return b })
+		var out map[string]any
+		_ = json.Unmarshal([]byte(res.Stdout), &out)
+		return out
+	}
+
+	// 1) Desktop user sends message -> UDS watch.subscribe + watch.ack consumes it.
+	if _, _, err := st.Publish("请用选择框问我选哪个方案", umb.PublishOptions{
+		Source:     "user:workbench",
+		Target:     "secretary",
+		Kind:       "user_message",
+		WakePolicy: "immediate",
+		Ring:       true,
+	}); err != nil {
+		t.Fatalf("Publish desktop msg: %v", err)
+	}
+
+	var gotText string
+	wRes, err := client.WatchSubscribe(map[string]any{
+		"owner":       "secretary",
+		"timeout_sec": 3,
+		"once":        true,
+		"conv_id":     conv,
+	}, &RequestContext{ConvID: conv, Secretary: true}, func(formatted string) error {
+		gotText = formatted
+		return nil
+	})
+	if err != nil || wRes == nil || wRes.Reason != "delivered" {
+		t.Fatalf("WatchSubscribe desktop msg: res=%+v err=%v", wRes, err)
+	}
+	if !strings.Contains(gotText, "用户从桌面端发来的消息") {
+		t.Fatalf("unexpected desktop watch output: %q", gotText)
+	}
+
+	// 2) PreInvocation + PreToolUse(ask_question) MUST allow!
+	invoke("agy-secretary-prompt", map[string]any{
+		"conversationId": conv, "rootConversationId": conv,
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "",
+	})
+	ask1 := invoke("agy-secretary-ask", map[string]any{
+		"conversationId": conv, "rootConversationId": conv,
+		"toolCall": map[string]any{"name": "ask_question", "args": map[string]any{"question": "A 还是 B？"}},
+	})
+	if ask1["decision"] != "allow" {
+		t.Fatalf("expected ask_question allow after UDS watch desktop user msg, got %+v", ask1)
+	}
+
+	// 3) Turn ends -> Stop clears UserTurnFile and acks the UMB event.
+	eng.WatcherArmedFn = func(string, string) bool { return true }
+	invoke("agy-secretary-stop", map[string]any{
+		"conversationId": conv, "rootConversationId": conv,
+		"terminationReason": "NO_TOOL_CALL",
+	})
+
+	// 4) Next turn woken solely by worker report via UDS watch -> PreToolUse(ask_question) MUST deny!
+	if _, _, err := st.Publish("worker w1 TYPE: NEED_DECISION\nASK: 合并吗？", umb.PublishOptions{
+		Source:     "worker:w1",
+		Target:     "secretary",
+		Kind:       "notice",
+		WakePolicy: "immediate",
+		Ring:       true,
+	}); err != nil {
+		t.Fatalf("Publish worker report: %v", err)
+	}
+	wRes2, err := client.WatchSubscribe(map[string]any{
+		"owner":       "secretary",
+		"timeout_sec": 3,
+		"once":        true,
+		"conv_id":     conv,
+	}, &RequestContext{ConvID: conv, Secretary: true}, func(string) error { return nil })
+	if err != nil || wRes2 == nil || wRes2.Reason != "delivered" {
+		t.Fatalf("WatchSubscribe worker report: res=%+v err=%v", wRes2, err)
+	}
+
+	eng.WatcherArmedFn = func(string, string) bool { return false }
+	invoke("agy-secretary-prompt", map[string]any{
+		"conversationId": conv, "rootConversationId": conv,
+		"invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "",
+	})
+	ask2 := invoke("agy-secretary-ask", map[string]any{
+		"conversationId": conv, "rootConversationId": conv,
+		"toolCall": map[string]any{"name": "ask_question", "args": map[string]any{"question": "合并吗？"}},
+	})
+	if ask2["decision"] != "deny" {
+		t.Fatalf("expected ask_question deny on subsequent worker-report turn, got %+v", ask2)
 	}
 }
