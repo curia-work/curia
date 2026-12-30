@@ -40,6 +40,7 @@ import type {
   SessionCommandsResponse,
   SessionDialogAnswerRequest,
   SessionInspector,
+  SessionMetrics,
   SessionStatus,
   SessionSummary,
   SessionTurnsResponse,
@@ -542,6 +543,67 @@ function nextTurnsFullFetchSeq(key: string): number {
   return next;
 }
 
+function hasAnyFiniteSessionMetric(m?: SessionMetrics | null): m is SessionMetrics {
+  if (!m || typeof m !== 'object') return false;
+  return (
+    (typeof m.context_pct === 'number' && Number.isFinite(m.context_pct)) ||
+    (typeof m.context_tokens === 'number' && Number.isFinite(m.context_tokens)) ||
+    (typeof m.context_window === 'number' && Number.isFinite(m.context_window)) ||
+    (typeof m.cache_hit_rate === 'number' && Number.isFinite(m.cache_hit_rate)) ||
+    (typeof m.tokens_total === 'number' && Number.isFinite(m.tokens_total))
+  );
+}
+
+function applySessionMetricsToServers(
+  servers: Record<string, ServerRuntimeEntry>,
+  serverId: string,
+  sessionName: string,
+  metrics?: SessionMetrics | null,
+): Record<string, ServerRuntimeEntry> {
+  if (!hasAnyFiniteSessionMetric(metrics)) return servers;
+  const entry = servers[serverId];
+  if (!entry?.state) return servers;
+  const idx = entry.state.sessions.findIndex((sess) => sess.name === sessionName);
+  if (idx < 0) return servers;
+  const cur = entry.state.sessions[idx];
+  const next = flattenSessionMetrics({
+    ...cur,
+    metrics: {
+      ...(cur.metrics ?? {}),
+      ...metrics,
+    },
+    ...(typeof metrics.context_pct === 'number' ? { context_pct: metrics.context_pct } : {}),
+    ...(typeof metrics.context_tokens === 'number' ? { context_tokens: metrics.context_tokens } : {}),
+    ...(typeof metrics.context_window === 'number' ? { context_window: metrics.context_window } : {}),
+    ...(typeof metrics.cache_hit_rate === 'number' ? { cache_hit_rate: metrics.cache_hit_rate } : {}),
+    ...(typeof metrics.tokens_total === 'number' ? { tokens_total: metrics.tokens_total } : {}),
+    ...(metrics.token_breakdown !== undefined ? { token_breakdown: metrics.token_breakdown } : {}),
+  });
+  if (
+    cur.context_pct === next.context_pct &&
+    cur.context_tokens === next.context_tokens &&
+    cur.context_window === next.context_window &&
+    cur.cache_hit_rate === next.cache_hit_rate &&
+    cur.tokens_total === next.tokens_total &&
+    areJsonValuesEqual(cur.token_breakdown, next.token_breakdown) &&
+    areJsonValuesEqual(cur.metrics, next.metrics)
+  ) {
+    return servers;
+  }
+  const nextSessions = entry.state.sessions.slice();
+  nextSessions[idx] = next;
+  return {
+    ...servers,
+    [serverId]: {
+      ...entry,
+      state: {
+        ...entry.state,
+        sessions: nextSessions,
+      },
+    },
+  };
+}
+
 function mergeSessionTurnsResponse(
   prev: SessionTurnsResponse | undefined,
   incoming: SessionTurnsResponse,
@@ -648,12 +710,17 @@ function mergeSessionTurnsResponse(
     incoming.live_thinking === undefined ? prev.live_thinking : incoming.live_thinking;
   const nextModel =
     incoming.live_model === undefined ? prev.live_model : incoming.live_model;
+  const incomingMetrics = hasAnyFiniteSessionMetric(incoming.live_metrics)
+    ? incoming.live_metrics
+    : hasAnyFiniteSessionMetric(incoming.metrics)
+      ? incoming.metrics
+      : undefined;
   const nextLiveMetrics =
-    incoming.live_metrics === undefined
+    incomingMetrics === undefined
       ? prev.live_metrics
-      : areJsonValuesEqual(prev.live_metrics, incoming.live_metrics)
+      : areJsonValuesEqual(prev.live_metrics, incomingMetrics)
         ? prev.live_metrics
-        : incoming.live_metrics;
+        : incomingMetrics;
   const nextAfter =
     incoming.next_after === undefined ? prev.next_after : incoming.next_after;
   const nextOffset =
@@ -3436,9 +3503,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         );
         const prevTurns = state.turnsCache[key]?.turns ?? [];
         const mergedTurns = reconcileOptimisticTurns(turns.turns, prevTurns);
+        const turnMetrics = hasAnyFiniteSessionMetric(turns.live_metrics)
+          ? turns.live_metrics
+          : hasAnyFiniteSessionMetric(turns.metrics)
+            ? turns.metrics
+            : undefined;
+        const normalizedTurns: SessionTurnsResponse = {
+          ...turns,
+          ...(turnMetrics ? { live_metrics: turnMetrics } : {}),
+          turns: mergedTurns,
+        };
         const nextTurnsResp =
-          mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns };
+          mergedTurns === turns.turns && !turnMetrics ? turns : normalizedTurns;
+        const nextServers = applySessionMetricsToServers(
+          state.servers,
+          serverId,
+          sessionName,
+          turnMetrics,
+        );
         return {
+          ...(nextServers !== state.servers ? { servers: nextServers } : {}),
           turnsCache: upsertLruRecord(
             state.turnsCache,
             key,
@@ -5522,14 +5606,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           key,
           merged.turns,
         );
+        const freshMetrics = hasAnyFiniteSessionMetric(merged.live_metrics)
+          ? merged.live_metrics
+          : hasAnyFiniteSessionMetric(fresh.metrics)
+            ? fresh.metrics
+            : undefined;
+        const nextServers = applySessionMetricsToServers(
+          s.servers,
+          targetServerId,
+          targetSessionName,
+          freshMetrics,
+        );
         if (
           merged === cur &&
+          nextServers === s.servers &&
           nextPendingReply === s.pendingReplyBySession &&
           nextPendingOutgoing === s.pendingOutgoingBySession
         ) {
           return s;
         }
         return {
+          ...(nextServers !== s.servers ? { servers: nextServers } : {}),
           turnsCache:
             merged === cur
               ? s.turnsCache
@@ -5726,8 +5823,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (event.type === 'inspector.updated' && sessionName) {
       const key = sessionCacheKey(serverId, sessionName);
+      const nextGoal =
+        payload.goal !== undefined
+          ? (payload.goal as SessionInspector['goal'])
+          : undefined;
       const nextSteps = Array.isArray(payload.steps)
         ? (payload.steps as WorkerStep[])
+        : undefined;
+      const nextTimeline = Array.isArray(payload.timeline)
+        ? (payload.timeline as SessionInspector['timeline'])
         : undefined;
       const nextSubtasks = Array.isArray(payload.subtasks)
         ? (payload.subtasks as WorkerSubtask[])
@@ -5760,27 +5864,46 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             discuss: sessMeta?.discuss,
             status: sessMeta?.status,
           },
+          goal: null,
           steps: [],
+          timeline: [],
           subtasks: [],
           children: [],
           git_diff: { repo_dir: sessMeta?.dir ?? '', files: [] },
           reports: [],
           leftovers: [],
         };
+        const goalSame =
+          nextGoal === undefined || areJsonValuesEqual(existing.goal, nextGoal);
         const stepsSame =
           nextSteps === undefined || areJsonValuesEqual(existing.steps, nextSteps);
+        const timelineSame =
+          nextTimeline === undefined ||
+          areJsonValuesEqual(existing.timeline, nextTimeline);
         const subtasksSame =
           nextSubtasks === undefined ||
           areJsonValuesEqual(existing.subtasks, nextSubtasks);
         const childrenSame =
           nextChildren === undefined ||
           areWorkerChildrenEqual(existing.children, nextChildren);
-        if (existingInCache && stepsSame && subtasksSame && childrenSame) {
+        if (
+          existingInCache &&
+          goalSame &&
+          stepsSame &&
+          timelineSame &&
+          subtasksSame &&
+          childrenSame
+        ) {
           return s;
         }
         const updatedInspector: SessionInspector = {
           ...existing,
+          goal: nextGoal !== undefined && !goalSame ? nextGoal : existing.goal,
           steps: nextSteps !== undefined && !stepsSame ? nextSteps : existing.steps,
+          timeline:
+            nextTimeline !== undefined && !timelineSame
+              ? nextTimeline
+              : existing.timeline,
           subtasks:
             nextSubtasks !== undefined && !subtasksSame
               ? nextSubtasks
@@ -5973,6 +6096,54 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     ) {
       const liveNow = get();
       const targetSess = sessionName || liveNow.activeSessionName;
+      const rawWsMetrics = (payload.metrics ?? payload.live_metrics) as
+        | SessionMetrics
+        | null
+        | undefined;
+      if (targetSess && hasAnyFiniteSessionMetric(rawWsMetrics)) {
+        const key = sessionCacheKey(serverId, targetSess);
+        set((s) => {
+          const nextServers = applySessionMetricsToServers(
+            s.servers,
+            serverId,
+            targetSess,
+            rawWsMetrics,
+          );
+          const curTurns = s.turnsCache[key];
+          let nextTurnsCache = s.turnsCache;
+          if (curTurns && !areJsonValuesEqual(curTurns.live_metrics, rawWsMetrics)) {
+            const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+            const updatedTurns: SessionTurnsResponse = {
+              ...curTurns,
+              live_metrics: rawWsMetrics,
+              metrics: rawWsMetrics,
+            };
+            nextTurnsCache =
+              key === activeKey
+                ? upsertLruRecord(
+                    s.turnsCache,
+                    key,
+                    updatedTurns,
+                    MAX_CACHED_SESSIONS,
+                    activeKey,
+                  )
+                : updateExistingLruRecord(
+                    s.turnsCache,
+                    key,
+                    updatedTurns,
+                    MAX_CACHED_SESSIONS,
+                    activeKey,
+                  );
+          }
+          if (nextServers === s.servers && nextTurnsCache === s.turnsCache) {
+            return s;
+          }
+          return {
+            servers: nextServers,
+            turnsCache: nextTurnsCache,
+          };
+        });
+      }
       if (
         liveNow.selectedServerId === serverId &&
         targetSess &&

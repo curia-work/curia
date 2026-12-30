@@ -187,6 +187,10 @@ type Daemon struct {
 	remoteHostKeyMu    sync.Mutex
 	remoteHostKeyCache map[string]remoteHostKeyCacheEntry
 
+	remoteInspectorMu    sync.Mutex
+	remoteInspectorCache map[string]*remoteInspectorCacheEntry
+	remoteInspectorCmdFn func(ctx context.Context, mux *remote.HostMux, hostKey, method string, params map[string]any) (*remote.MuxFrame, error)
+
 	stateBroadcastMu      sync.Mutex
 	stateBroadcastTimer   *time.Timer
 	stateBroadcastPending bool
@@ -2353,6 +2357,111 @@ func attachSessionMetrics(item map[string]any, m *usage.SessionMetrics) {
 	if m.TokenBreakdown != nil {
 		item["token_breakdown"] = m.TokenBreakdown
 	}
+}
+
+func (d *Daemon) sessionMetricsFor(sname, eng string, meta registry.Worker) *usage.SessionMetrics {
+	if d == nil || meta == nil {
+		return nil
+	}
+	smp, ok := d.Providers.Usage.(SessionMetricsProvider)
+	if !ok {
+		return nil
+	}
+	sid := strings.TrimSpace(meta.String("session_id"))
+	if sid == "" {
+		sid = strings.TrimSpace(meta.String("session"))
+	}
+	tp := strings.TrimSpace(meta.String("transcript_path"))
+	if sid == "" && tp == "" {
+		return nil
+	}
+	if eng == "" {
+		eng = strings.TrimSpace(meta.String("agent"))
+	}
+	return smp.SessionMetrics(d.Home, eng, sid, strings.TrimSpace(meta.String("model")), tp)
+}
+
+func mergeSessionMetrics(live usage.SessionMetrics, fresh *usage.SessionMetrics) usage.SessionMetrics {
+	if fresh == nil {
+		return live
+	}
+	preferFresh := false
+	if fresh.TokensTotal != nil {
+		if live.TokensTotal == nil || *fresh.TokensTotal >= *live.TokensTotal {
+			preferFresh = true
+		}
+	} else if live.TokensTotal == nil && fresh.ContextTokens != nil {
+		preferFresh = true
+	}
+
+	pickInt := func(a, b *int64) *int64 {
+		if preferFresh {
+			if b != nil {
+				return b
+			}
+			return a
+		}
+		if a != nil {
+			return a
+		}
+		return b
+	}
+	pickFloat := func(a, b *float64) *float64 {
+		if preferFresh {
+			if b != nil {
+				return b
+			}
+			return a
+		}
+		if a != nil {
+			return a
+		}
+		return b
+	}
+	merged := usage.SessionMetrics{
+		ContextPct:    pickFloat(live.ContextPct, fresh.ContextPct),
+		ContextTokens: pickInt(live.ContextTokens, fresh.ContextTokens),
+		ContextWindow: pickInt(live.ContextWindow, fresh.ContextWindow),
+		CacheHitRate:  pickFloat(live.CacheHitRate, fresh.CacheHitRate),
+		TokensTotal:   pickInt(live.TokensTotal, fresh.TokensTotal),
+	}
+	if preferFresh {
+		if fresh.TokenBreakdown != nil {
+			merged.TokenBreakdown = fresh.TokenBreakdown
+		} else {
+			merged.TokenBreakdown = live.TokenBreakdown
+		}
+	} else if live.TokenBreakdown != nil {
+		merged.TokenBreakdown = live.TokenBreakdown
+	} else {
+		merged.TokenBreakdown = fresh.TokenBreakdown
+	}
+	return merged
+}
+
+func (d *Daemon) enrichTurnsWithMetrics(sname, eng string, meta registry.Worker, resp map[string]any) {
+	if d == nil || resp == nil {
+		return
+	}
+	fresh := d.sessionMetricsFor(sname, eng, meta)
+	var live usage.SessionMetrics
+	hasLive := false
+	switch v := resp["live_metrics"].(type) {
+	case usage.SessionMetrics:
+		live = v
+		hasLive = v.ContextTokens != nil || v.ContextPct != nil || v.TokensTotal != nil || v.CacheHitRate != nil
+	case *usage.SessionMetrics:
+		if v != nil {
+			live = *v
+			hasLive = v.ContextTokens != nil || v.ContextPct != nil || v.TokensTotal != nil || v.CacheHitRate != nil
+		}
+	}
+	if fresh == nil && !hasLive {
+		return
+	}
+	merged := mergeSessionMetrics(live, fresh)
+	resp["live_metrics"] = merged
+	resp["metrics"] = merged
 }
 
 func readJSONStatusField(path string) string {

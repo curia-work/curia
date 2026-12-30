@@ -422,13 +422,13 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
     expect(screen.getByText('步骤与子 Worker 树')).toBeInTheDocument();
     expect(screen.getByText(/封装 tmux -CC 控制通道状态机/)).toBeInTheDocument();
 
-    // Switch to shelved worker WITHOUT any steps/children/leftovers -> RightInspector collapses cleanly (no empty shell!)
+    // Switch to shelved worker WITHOUT any steps/children/leftovers -> RightInspector stays visible via worker_meta (Goal / Steps / Timeline)
     fireEvent.click(within(sidebar).getByRole('button', { name: /已搁置/ }));
     fireEvent.click(within(sidebar).getByRole('button', { name: /docs-cleanup/ }));
     await waitFor(() => {
       expect(useWorkbenchStore.getState().activeSessionName).toBe('docs-cleanup');
     });
-    // Ensure docs-cleanup inspector has no steps/children/leftovers
+    // Ensure docs-cleanup inspector has worker_meta even with empty steps/children/leftovers
     act(() => {
       useWorkbenchStore.setState((s) => ({
         inspectorCache: {
@@ -446,8 +446,12 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
       }));
     });
     await waitFor(() => {
-      expect(screen.queryByLabelText('Worker 检查器')).not.toBeInTheDocument();
-      expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
+      const workerInsp = screen.getByLabelText('Worker 检查器');
+      expect(workerInsp).toBeInTheDocument();
+      expect(within(workerInsp).getByTestId('inspector-goal-block')).toBeInTheDocument();
+      expect(within(workerInsp).getByTestId('inspector-steps-list')).toHaveTextContent('执行步骤 (0/0)');
+      expect(within(workerInsp).getByTestId('inspector-timeline-list')).toBeInTheDocument();
+      expect(screen.queryByLabelText('工作区概览')).not.toBeInTheDocument();
     });
 
     // Return to pinned secretary -> global panels immediately reappear, while duplicate cost card and worker tree stay hidden
@@ -690,7 +694,7 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
 
     const topbar = document.querySelector('header.topbar') as HTMLElement;
     const sidebar = screen.getByLabelText('项目与会话列表');
-    const rightInspector = screen.getByLabelText('秘书与下钻工作台');
+    const rightInspector = screen.getByLabelText('工作区概览');
     expect(sidebar).toBeInTheDocument();
     expect(rightInspector).toBeInTheDocument();
 
@@ -730,7 +734,7 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
 
     // Collapse right inspector via RightInspector topbar button -> persisted, topbar reveals single expand button
     fireEvent.click(within(rightInspector).getByRole('button', { name: '收起右侧信息栏' }));
-    expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('工作区概览')).not.toBeInTheDocument();
     expect(localStorage.getItem('curia.desktop.right_inspector')).toBe('false');
     expect(screen.queryByRole('button', { name: '收起右侧信息栏' })).not.toBeInTheDocument();
     const expandRightBtn = within(topbar).getByRole('button', { name: '展开右侧信息栏' });
@@ -738,7 +742,7 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
 
     // Clicking topbar expand button restores RightInspector and moves collapse button back inside RightInspector
     fireEvent.click(expandRightBtn);
-    const restoredInspector = screen.getByLabelText('秘书与下钻工作台');
+    const restoredInspector = screen.getByLabelText('工作区概览');
     expect(restoredInspector).toBeInTheDocument();
     expect(localStorage.getItem('curia.desktop.right_inspector')).toBe('true');
     expect(within(restoredInspector).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
@@ -746,10 +750,10 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
 
     // Collapse & re-expand right inspector via Ctrl+Shift+B shortcut -> persisted
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true, shiftKey: true });
-    expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('工作区概览')).not.toBeInTheDocument();
     expect(within(topbar).getByRole('button', { name: '展开右侧信息栏' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true, shiftKey: true });
-    const reexpandedInspector = screen.getByLabelText('秘书与下钻工作台');
+    const reexpandedInspector = screen.getByLabelText('工作区概览');
     expect(reexpandedInspector).toBeInTheDocument();
     expect(localStorage.getItem('curia.desktop.right_inspector')).toBe('true');
     expect(screen.getAllByRole('button', { name: '收起右侧信息栏' })).toHaveLength(1);
@@ -1213,7 +1217,7 @@ describe('Sidebar Pinned Secretary, Collapsible Project Tree, Shelved Sink, Serv
     expect(completeBtn.className).toContain('inspector-todo-complete-btn');
 
     // Decision card question has wrapping class
-    const inspector = screen.getByLabelText('秘书与下钻工作台');
+    const inspector = screen.getByLabelText('工作区概览');
     const decisionQuestion = inspector.querySelector('.decision-question');
     expect(decisionQuestion).not.toBeNull();
     expect(decisionQuestion).toHaveTextContent(longUrl);

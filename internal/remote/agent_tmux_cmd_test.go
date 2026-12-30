@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +111,97 @@ func TestRemoteAgentTmuxHostCommandsSecurityAndIsolatedTmux(t *testing.T) {
 	}
 	if r := sendCmd(7, "tmux.send_keys", map[string]any{"target": winID, "keys": []string{"rm -rf /"}}); r.OK {
 		t.Fatalf("expected disallowed key rejected, got %+v", r)
+	}
+}
+
+func TestRemoteAgentReadInspectorDataHostCmd(t *testing.T) {
+	remoteDir := t.TempDir()
+	agyDir := t.TempDir()
+	t.Setenv("AGY_DATA_DIR", agyDir)
+
+	sid := "rem-agy-conv-42"
+	logDir := filepath.Join(agyDir, "brain", sid, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptLines := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-30T06:00:00Z","content":"Run build"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T06:00:03Z","tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"Build binary\"},{\"status\":\"in_progress\",\"title\":\"Run tests\"}]"}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcriptLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wDir := filepath.Join(remoteDir, "workers", "rem-w1")
+	if err := os.MkdirAll(wDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wDir, "initial.md"), []byte("# Remote Task\n\nVerify steps.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ag := NewRemoteAgent(RemoteAgentOptions{
+		RemoteDir:  remoteDir,
+		SocketPath: filepath.Join(t.TempDir(), "a.sock"),
+		In:         inR,
+		Out:        outW,
+	})
+	if err := ag.Start(); err != nil {
+		t.Fatalf("RemoteAgent.Start: %v", err)
+	}
+	defer func() {
+		_ = inW.Close()
+		_ = ag.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+	}()
+
+	dec := json.NewDecoder(outR)
+	sendCmd := func(id uint64, params map[string]any) MuxFrame {
+		t.Helper()
+		b, _ := json.Marshal(MuxFrame{
+			V:        ProtocolVersion,
+			StreamID: id,
+			Dir:      "l2r",
+			Kind:     "host_cmd",
+			Method:   "worker.read_inspector_data",
+			Params:   params,
+		})
+		if _, err := inW.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write host_cmd: %v", err)
+		}
+		var resp MuxFrame
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return resp
+	}
+
+	// Valid request returns remote agy steps + initial.md
+	r1 := sendCmd(1, map[string]any{
+		"worker":       "rem-w1",
+		"agent":        "agy",
+		"session_id":   sid,
+		"need_initial": true,
+	})
+	if !r1.OK || r1.Payload == nil {
+		t.Fatalf("worker.read_inspector_data failed: %+v", r1)
+	}
+	steps, _ := r1.Payload["steps"].([]any)
+	if len(steps) != 2 {
+		t.Fatalf("expected 2 remote agy steps, got %+v", r1.Payload["steps"])
+	}
+	if !strings.Contains(fmt.Sprint(r1.Payload["initial_md"]), "# Remote Task") {
+		t.Fatalf("expected remote initial_md, got %+v", r1.Payload["initial_md"])
+	}
+
+	// Security validation: reject path traversal in worker name or session_id
+	if r := sendCmd(2, map[string]any{"worker": "../etc", "session_id": sid}); r.OK {
+		t.Fatalf("expected invalid worker rejected, got %+v", r)
+	}
+	if r := sendCmd(3, map[string]any{"worker": "rem-w1", "session_id": "../../etc/passwd"}); r.OK {
+		t.Fatalf("expected invalid session_id rejected, got %+v", r)
 	}
 }

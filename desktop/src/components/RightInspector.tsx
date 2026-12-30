@@ -13,6 +13,8 @@ import {
   Clock,
   ExternalLink,
   GitFork,
+  History,
+  ListChecks,
   Loader2,
   MinusCircle,
   PanelRightClose,
@@ -21,6 +23,7 @@ import {
   Scale,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Terminal,
   X,
   XCircle,
@@ -43,6 +46,8 @@ import { isSafeExternalHttpUrl } from '../utils/url';
 import { extractDecisionCardChoices } from '../utils/choiceExtractor';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
+  InspectorGoal,
+  InspectorTimelineEntry,
   ParseReminderResponse,
   SessionInspector,
   SessionSummary,
@@ -62,21 +67,65 @@ export function isSecretaryActiveSession(
   return activeSessionName === 'secretary';
 }
 
+function deriveFallbackGoal(inspector?: SessionInspector): InspectorGoal | null {
+  if (inspector?.goal && (inspector.goal.title?.trim() || inspector.goal.summary?.trim())) {
+    return {
+      title: (inspector.goal.title || '').trim(),
+      summary: (inspector.goal.summary || '').trim(),
+      source: inspector.goal.source,
+    };
+  }
+  const rawTask = (inspector?.worker_meta?.task || '').trim();
+  if (!rawTask) return null;
+  const lines = rawTask
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  const first = lines[0].replace(/^#{1,6}\s+/, '').trim();
+  const rest = lines.slice(1).join('\n').trim();
+  return {
+    title: first.length > 120 ? `${first.slice(0, 119)}…` : first,
+    summary: rest.length > 400 ? `${rest.slice(0, 399)}…` : rest,
+    source: 'meta',
+  };
+}
+
+function deriveFallbackTimeline(inspector?: SessionInspector): InspectorTimelineEntry[] {
+  if (Array.isArray(inspector?.timeline) && inspector.timeline.length > 0) {
+    return inspector.timeline;
+  }
+  const lastSummary = (inspector?.worker_meta?.last_summary || '').trim();
+  if (!lastSummary) return [];
+  const rawStatus = (inspector?.worker_meta?.status || 'PROGRESS').toString().toUpperCase();
+  return [
+    {
+      timestamp: (inspector?.worker_meta?.last_report_at || '').trim(),
+      type: rawStatus,
+      summary: lastSummary,
+    },
+  ];
+}
+
 export function resolveEffectiveInspectorData(
   activeSessionName: string,
   inspector?: SessionInspector,
   turnsResp?: SessionTurnsResponse,
   serverSessions?: SessionSummary[],
 ): {
+  goal: InspectorGoal | null;
   steps: WorkerStep[];
+  timeline: InspectorTimelineEntry[];
   subtasks: WorkerSubtask[];
   children: WorkerChildSummary[];
   leftovers: SessionInspector['leftovers'];
 } {
+  const goal = deriveFallbackGoal(inspector);
   const steps =
     inspector?.steps && inspector.steps.length > 0
       ? inspector.steps
       : turnsResp?.live_steps ?? [];
+  const timeline = deriveFallbackTimeline(inspector);
   const subtasks =
     inspector?.subtasks && inspector.subtasks.length > 0
       ? inspector.subtasks
@@ -104,7 +153,7 @@ export function resolveEffectiveInspectorData(
   }
   const children = Array.from(childMap.values());
   const leftovers = inspector?.leftovers ?? [];
-  return { steps, subtasks, children, leftovers };
+  return { goal, steps, timeline, subtasks, children, leftovers };
 }
 
 export function hasWorkerInspectorDetails(
@@ -116,6 +165,12 @@ export function hasWorkerInspectorDetails(
   },
 ): boolean {
   if (!inspector && !extra?.turnsResp && !extra?.serverSessions) return false;
+  if (
+    inspector?.worker_meta &&
+    Object.keys(inspector.worker_meta).length > 0
+  ) {
+    return true;
+  }
   const resolved = resolveEffectiveInspectorData(
     extra?.activeSessionName || inspector?.session || '',
     inspector,
@@ -123,7 +178,9 @@ export function hasWorkerInspectorDetails(
     extra?.serverSessions,
   );
   return (
+    Boolean(resolved.goal && (resolved.goal.title || resolved.goal.summary)) ||
     resolved.steps.length > 0 ||
+    resolved.timeline.length > 0 ||
     resolved.subtasks.length > 0 ||
     resolved.children.length > 0 ||
     resolved.leftovers.length > 0
@@ -230,6 +287,9 @@ export const RightInspector: React.FC = React.memo(() => {
   const [backlogOpen, setBacklogOpen] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [todosOpen, setTodosOpen] = useState(false);
+  const [goalOpen, setGoalOpen] = useState(true);
+  const [stepsOpen, setStepsOpen] = useState(true);
+  const [timelineOpen, setTimelineOpen] = useState(true);
   const [reminderFormOpen, setReminderFormOpen] = useState(false);
   const [remInput, setRemInput] = useState('');
   const [remShowOverride, setRemShowOverride] = useState(false);
@@ -1073,55 +1133,179 @@ export const RightInspector: React.FC = React.memo(() => {
             </div>
           ) : null}
 
-          {effectiveInspector.steps.length > 0 && (
-            <div className="inspector-subblock" data-testid="inspector-steps-list">
-              <div className="inspector-subblock-title">
+          {/* 1. Task Goal */}
+          <div className="inspector-subblock" data-testid="inspector-goal-block">
+            <button
+              type="button"
+              className="inspector-subblock-title inspector-subblock-toggle"
+              data-testid="inspector-goal-toggle"
+              aria-expanded={goalOpen}
+              onClick={() => setGoalOpen((open) => !open)}
+            >
+              <span className="inspector-subblock-label">
+                {goalOpen ? (
+                  <ChevronDown size={12} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={12} aria-hidden="true" />
+                )}
+                <Target size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                <span>{t('inspector.goalTitle')}</span>
+              </span>
+            </button>
+            {goalOpen && (
+              effectiveInspector.goal ? (
+                <div className="inspector-goal-card">
+                  {effectiveInspector.goal.title && (
+                    <div className="inspector-goal-title">
+                      {effectiveInspector.goal.title}
+                    </div>
+                  )}
+                  {effectiveInspector.goal.summary && (
+                    <div className="inspector-goal-summary">
+                      {effectiveInspector.goal.summary}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="inspector-empty-hint">{t('inspector.goalEmpty')}</div>
+              )
+            )}
+          </div>
+
+          {/* 2. Execution Steps */}
+          <div className="inspector-subblock" data-testid="inspector-steps-list">
+            <button
+              type="button"
+              className="inspector-subblock-title inspector-subblock-toggle"
+              data-testid="inspector-steps-toggle"
+              aria-expanded={stepsOpen}
+              onClick={() => setStepsOpen((open) => !open)}
+            >
+              <span className="inspector-subblock-label">
+                {stepsOpen ? (
+                  <ChevronDown size={12} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={12} aria-hidden="true" />
+                )}
+                <ListChecks size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                 <span>
                   {t('inspector.stepsSectionLabel', {
                     done: doneStepsCount,
                     total: effectiveInspector.steps.length,
                   })}
                 </span>
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                {effectiveInspector.steps.map((st, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      gap: 6,
-                      fontSize: 12,
-                    }}
-                  >
-                    {st.status === 'done' ? (
-                      <CheckCircle2 size={13} style={{ color: 'var(--green)', marginTop: 2, flexShrink: 0 }} />
-                    ) : st.status === 'in_progress' ? (
-                      <Loader2 size={13} style={{ color: 'var(--accent)', marginTop: 2, flexShrink: 0 }} />
-                    ) : st.status === 'failed' ? (
-                      <XCircle size={13} style={{ color: 'var(--red)', marginTop: 2, flexShrink: 0 }} />
-                    ) : st.status === 'skipped' ? (
-                      <MinusCircle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
-                    ) : (
-                      <Circle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
-                    )}
-                    <span
+              </span>
+            </button>
+            {stepsOpen && (
+              effectiveInspector.steps.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {effectiveInspector.steps.map((st, idx) => (
+                    <div
+                      key={idx}
                       style={{
-                        color:
-                          st.status === 'done' || st.status === 'skipped'
-                            ? 'var(--text-secondary)'
-                            : st.status === 'failed'
-                              ? 'var(--red)'
-                              : 'var(--text-primary)',
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 6,
+                        fontSize: 12,
                       }}
                     >
-                      {st.title}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+                      {st.status === 'done' ? (
+                        <CheckCircle2 size={13} style={{ color: 'var(--green)', marginTop: 2, flexShrink: 0 }} />
+                      ) : st.status === 'in_progress' ? (
+                        <Loader2 size={13} style={{ color: 'var(--accent)', marginTop: 2, flexShrink: 0 }} />
+                      ) : st.status === 'failed' ? (
+                        <XCircle size={13} style={{ color: 'var(--red)', marginTop: 2, flexShrink: 0 }} />
+                      ) : st.status === 'skipped' ? (
+                        <MinusCircle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
+                      ) : (
+                        <Circle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
+                      )}
+                      <span
+                        style={{
+                          color:
+                            st.status === 'done' || st.status === 'skipped'
+                              ? 'var(--text-secondary)'
+                              : st.status === 'failed'
+                                ? 'var(--red)'
+                                : 'var(--text-primary)',
+                        }}
+                      >
+                        {st.title}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="inspector-empty-hint">{t('inspector.stepsEmpty')}</div>
+              )
+            )}
+          </div>
+
+          {/* 3. Progress Timeline */}
+          <div className="inspector-subblock" data-testid="inspector-timeline-list">
+            <button
+              type="button"
+              className="inspector-subblock-title inspector-subblock-toggle"
+              data-testid="inspector-timeline-toggle"
+              aria-expanded={timelineOpen}
+              onClick={() => setTimelineOpen((open) => !open)}
+            >
+              <span className="inspector-subblock-label">
+                {timelineOpen ? (
+                  <ChevronDown size={12} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={12} aria-hidden="true" />
+                )}
+                <History size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                <span>{t('inspector.timelineTitle')}</span>
+              </span>
+              <span className="tag">{effectiveInspector.timeline.length}</span>
+            </button>
+            {timelineOpen && (
+              effectiveInspector.timeline.length > 0 ? (
+                <div className="inspector-timeline">
+                  {effectiveInspector.timeline.map((item, idx) => {
+                    const upperType = (item.type || 'PROGRESS').toUpperCase();
+                    const badgeClass =
+                      upperType === 'DONE'
+                        ? 'ok'
+                        : upperType === 'WAITING'
+                          ? 'warn'
+                          : upperType === 'NEED_DECISION' ||
+                              upperType === 'BLOCKED' ||
+                              upperType === 'FAILED' ||
+                              upperType === 'ERROR'
+                            ? 'danger'
+                            : 'info';
+                    return (
+                      <div
+                        key={`${item.timestamp}-${idx}`}
+                        className="inspector-timeline-item"
+                        data-testid="inspector-timeline-item"
+                      >
+                        <div className="inspector-timeline-meta">
+                          <span className={`tag inspector-timeline-badge ${badgeClass}`}>
+                            {upperType}
+                          </span>
+                          {item.timestamp && (
+                            <span
+                              className="mono inspector-timeline-time"
+                              title={item.timestamp}
+                            >
+                              {formatReminderTime(item.timestamp)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="inspector-timeline-summary">{item.summary}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="inspector-empty-hint">{t('inspector.timelineEmpty')}</div>
+              )
+            )}
+          </div>
 
           {effectiveInspector.subtasks.length > 0 && (
             <div className="inspector-subblock" data-testid="inspector-subtasks-list">

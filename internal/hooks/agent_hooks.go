@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/curia-work/curia/internal/registry"
+	"github.com/curia-work/curia/internal/transcript"
 )
 
 const (
@@ -248,6 +249,7 @@ func (e *Engine) hookAgentPrompt(arg string, data map[string]any) Result {
 	busyFile := filepath.Join(d, "busy")
 	wasBusy := fileExists(busyFile)
 	_ = os.WriteFile(busyFile, []byte(e.nowISO()), 0o644)
+	e.persistSyncedSteps(name, data)
 
 	e.MarkWorkerStarted(name, proto.sessionID(data))
 
@@ -408,6 +410,7 @@ func (e *Engine) hookAgentStop(arg string, data map[string]any) Result {
 		}
 	}
 	d := e.workerDir(name)
+	e.persistSyncedSteps(name, data)
 	if b, err := json.MarshalIndent(data, "", "  "); err == nil {
 		_ = atomicWriteFile(filepath.Join(d, "last-stop.json"), b, 0o644)
 	}
@@ -819,4 +822,23 @@ func (e *Engine) hookCursorLaunch(name string) Result {
 		}
 	}
 	return e.hookAgentExit(name, map[string]any{"rc": strconv.Itoa(rc)})
+}
+
+func (e *Engine) persistSyncedSteps(name string, data map[string]any) {
+	if name == "" || data == nil {
+		return
+	}
+	raw, ok := data["curia_live_steps"]
+	if !ok || raw == nil {
+		return
+	}
+	steps := transcript.NormalizeLiveStepsFromAny(raw)
+	if len(steps) == 0 {
+		return
+	}
+	b, err := json.Marshal(steps)
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(filepath.Join(e.workerDir(name), "steps.json"), append(b, '\n'), 0o600)
 }

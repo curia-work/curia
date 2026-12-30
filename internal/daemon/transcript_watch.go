@@ -314,11 +314,17 @@ func (d *Daemon) broadcastTurnsUpdated(affected map[string]string, reason string
 	sort.Strings(names)
 	for _, sname := range names {
 		d.onSessionTranscriptUpdated(sname)
-		d.Events.Broadcast("turns.updated", map[string]any{
+		payload := map[string]any{
 			"session": sname,
 			"path":    affected[sname],
 			"reason":  reason,
-		}, sname)
+		}
+		meta, eng := d.sessionMetaAndEngine(sname)
+		if metrics := d.sessionMetricsFor(sname, eng, meta); metrics != nil {
+			payload["metrics"] = metrics
+			payload["live_metrics"] = metrics
+		}
+		d.Events.Broadcast("turns.updated", payload, sname)
 	}
 	d.markTodayCacheDirty()
 	d.broadcastStateAsync(false, "transcript.updated", true)

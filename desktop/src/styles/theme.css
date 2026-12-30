@@ -5137,7 +5137,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  margin-top: 2px;
+  margin-top: 4px;
 }
 
 .inspector-subblock-title {
@@ -5148,6 +5148,126 @@ button {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
+}
+
+.inspector-subblock-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-muted);
+  transition: color 0.12s ease;
+}
+
+.inspector-subblock-toggle:hover {
+  color: var(--text-primary);
+}
+
+.inspector-subblock-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inspector-goal-card {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 7px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inspector-goal-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.inspector-goal-summary {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.inspector-empty-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 0 2px 16px;
+}
+
+.inspector-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-left: 1.5px solid var(--border-subtle);
+  margin-left: 5px;
+  padding-left: 9px;
+}
+
+.inspector-timeline-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  position: relative;
+}
+
+.inspector-timeline-item::before {
+  content: '';
+  position: absolute;
+  left: -13px;
+  top: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.inspector-timeline-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.inspector-timeline-badge {
+  font-size: 9.5px;
+  line-height: 1.2;
+  padding: 1px 5px;
+  font-weight: 600;
+}
+
+.inspector-timeline-badge.info {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.inspector-timeline-badge.danger {
+  color: var(--red);
+  border-color: var(--red);
+}
+
+.inspector-timeline-time {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.inspector-timeline-summary {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 
 .interactive-parent-tag {

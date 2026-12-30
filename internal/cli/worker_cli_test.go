@@ -212,4 +212,37 @@ func TestWorkerLifecycleCLIZeroPythonEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("sessions failed: code=%d out=%q err=%q", code, out, errOut)
 	}
+
+	// 7. spawn --help documents --brief-file, and spawn --brief-file combines files + positional note
+	out, errOut, code = runCLI("", "spawn", "--help")
+	if code != 0 || !strings.Contains(out, "--brief-file") {
+		t.Fatalf("spawn --help should document --brief-file: code=%d out=%q err=%q", code, out, errOut)
+	}
+	b1 := filepath.Join(home, "reports", "rv-1.md")
+	b2 := filepath.Join(home, "reports", "rv-2.md")
+	_ = os.MkdirAll(filepath.Dir(b1), 0o755)
+	_ = os.WriteFile(b1, []byte("# Review 1\nFix A\n"), 0o644)
+	_ = os.WriteFile(b2, []byte("# Review 2\nFix B\n"), 0o644)
+
+	out, errOut, code = runCLI("", "spawn", "w-brief", "--dir", workDir, "--agent", "codex", "--no-wait",
+		"--brief-file", b1, "--brief-file", b2, "请按两份报告一起修")
+	if code != 0 || !strings.Contains(out, "spawned w-brief") {
+		t.Fatalf("spawn --brief-file failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	initBytes, rerr := os.ReadFile(filepath.Join(home, "workers", "w-brief", "initial.md"))
+	if rerr != nil {
+		t.Fatalf("read w-brief initial.md: %v", rerr)
+	}
+	initStr := string(initBytes)
+	if !strings.Contains(initStr, "请按两份报告一起修") || !strings.Contains(initStr, "Fix A") || !strings.Contains(initStr, "Fix B") {
+		t.Fatalf("w-brief initial.md missing merged brief content: %q", initStr)
+	}
+	_, _, _ = runCLI("", "close", "w-brief")
+
+	// Missing --brief-file returns non-zero error
+	_, errOut, code = runCLI("", "spawn", "w-brief-bad", "--dir", workDir, "--agent", "codex", "--no-wait",
+		"--brief-file", filepath.Join(home, "reports", "missing.md"))
+	if code == 0 || !strings.Contains(errOut, "not found") {
+		t.Fatalf("expected error for missing --brief-file: code=%d err=%q", code, errOut)
+	}
 }
