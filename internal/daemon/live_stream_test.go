@@ -73,6 +73,18 @@ func setupAgySecretaryDaemonForLiveStream(t *testing.T, captureFn func(ctx conte
 	return d, transcriptPath
 }
 
+func dialSubscribedTestWS(t *testing.T, d *Daemon) *testWS {
+	t.Helper()
+	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	// Consume initial hello frame so d.Events.Subscribe has completed before
+	// subsequent GET /turns calls inspect d.Events.ClientCount().
+	ev := ws.recvJSON(t, 2*time.Second)
+	if ev["type"] != "hello" {
+		t.Fatalf("expected initial hello frame on /ws/events, got %+v", ev)
+	}
+	return ws
+}
+
 func fetchTurnsJSON(t *testing.T, d *Daemon, session string) map[string]any {
 	t.Helper()
 	req, _ := http.NewRequest("GET", d.URL()+"/api/sessions/"+session+"/turns", nil)
@@ -111,7 +123,7 @@ func TestDaemonLiveStream_ZeroSamplingWhenIdleOrNoSubscribers(t *testing.T) {
 	})
 
 	// 1. Connect WS subscriber while session is IDLE and fetch /turns once.
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	body := fetchTurnsJSON(t, d, "secretary")
@@ -180,7 +192,7 @@ func TestDaemonLiveStream_StreamsIncrementallyAndClearsAtomicallyOnPersist(t *te
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Initial GET /turns while agy is in pure thinking phase arms the active watcher
@@ -330,7 +342,7 @@ func TestDaemonLiveStream_ClearsOnInterruptAndDialog(t *testing.T) {
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Arm via GET /turns while streaming.
@@ -549,7 +561,7 @@ func TestDaemonLiveStream_P1_1_RemoteSocketCacheConcurrencyBackoffAndSwitchConve
 	}
 	t.Cleanup(func() { _ = d.Stop() })
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// 1. Verify tmux_socket is forwarded on GET /turns and live stream arms for rw1.
@@ -672,7 +684,7 @@ func TestDaemonLiveStream_P1_2_RoundDoneSuppressesReplayAndDetectsNewUnpersisted
 	_ = f.Close()
 	time.Sleep(120 * time.Millisecond)
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Arm watcher while screen still shows Round 1 with stale spinner -> RoundDone=true MUST suppress replay!
@@ -730,7 +742,7 @@ func TestDaemonLiveStream_P2_2_SecretaryIdleClearsSilentlyWithoutFlashBroadcast(
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Seed secretary state as busy and arm live stream.
@@ -800,7 +812,7 @@ func TestDaemonLiveStream_StreamsRunningToolPreviewAndClearsOnPersist(t *testing
 		return curScreen
 	})
 
-	ws := dialTestWS(t, d.URL(), "/ws/events?token="+url.QueryEscape(d.Token), nil)
+	ws := dialSubscribedTestWS(t, d)
 	defer ws.Close()
 
 	// Arm watcher via GET /turns while agy is actively executing a tool.
