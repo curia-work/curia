@@ -25,6 +25,7 @@ import {
 import {
   getSessionPromptDialog,
   hasActiveSessionDialog,
+  isLocalContextSlashCommand,
   modelCatalogCacheKey,
   normalizeCatalogEngine,
   resolveEffectiveSessionStatus,
@@ -254,6 +255,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     cliVoiceActive,
     loadingModels,
     modelPickerOpen,
+    contextPopoverOpen,
     terminalMode,
     shellDrawerOpen,
     shellDrawerMaximized,
@@ -285,6 +287,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
         cliVoiceActive: Boolean(s.voiceActiveBySession[key]),
         loadingModels: s.loadingModels,
         modelPickerOpen: s.modelPickerOpen,
+        contextPopoverOpen: s.contextPopoverOpen,
         terminalMode: s.terminalMode,
         shellDrawerOpen: s.shellDrawerOpen,
         shellDrawerMaximized: s.shellDrawerMaximized,
@@ -469,6 +472,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     if (
       anyModalOverlayOpen ||
       modelPickerOpen ||
+      contextPopoverOpen ||
       slashMenuOpen ||
       voiceRecording ||
       cliVoiceActive ||
@@ -479,7 +483,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     if (
       typeof document !== 'undefined' &&
       document.querySelector(
-        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .chrome-more-popover, .quota-popover, [data-testid="quota-popover"], .ask-question-dialog, .permission-banner',
+        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .chrome-more-popover, .quota-popover, [data-testid="quota-popover"], .context-usage-popover, [data-testid="context-usage-popover"], .ask-question-dialog, .permission-banner',
       )
     ) {
       return true;
@@ -488,6 +492,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   }, [
     anyModalOverlayOpen,
     modelPickerOpen,
+    contextPopoverOpen,
     slashMenuOpen,
     voiceRecording,
     cliVoiceActive,
@@ -762,7 +767,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   const handleSend = async (force = false, overrideText?: string) => {
     const rawPayload = overrideText !== undefined ? overrideText : text;
     if (sending || (!rawPayload.trim() && attachments.length === 0)) return;
-    if (hasActiveDialog) {
+    const isLocalContext = isLocalContextSlashCommand(rawPayload, attachments);
+    if (hasActiveDialog && !isLocalContext) {
       setDraftConflict(false);
       showToast(dialogGuardHint, 'info');
       return;
@@ -1746,16 +1752,24 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                 ) : (
                   <button
                     type="button"
-                    className={`composer-send-btn ${hasContent && !hasActiveDialog ? 'ready' : ''}`}
+                    className={`composer-send-btn ${
+                      hasContent && (!hasActiveDialog || isLocalContextSlashCommand(text, attachments))
+                        ? 'ready'
+                        : ''
+                    }`}
                     aria-label={t('composer.send')}
                     title={
-                      hasActiveDialog
+                      hasActiveDialog && !isLocalContextSlashCommand(text, attachments)
                         ? t('composer.dialogActiveSendTitle')
                         : sendShortcut === 'enter'
                           ? t('composer.sendTitleEnter')
                           : t('composer.sendTitleModEnter')
                     }
-                    disabled={sending || !hasContent || hasActiveDialog}
+                    disabled={
+                      sending ||
+                      !hasContent ||
+                      (hasActiveDialog && !isLocalContextSlashCommand(text, attachments))
+                    }
                     onClick={() => void handleSend()}
                   >
                     <ArrowUp size={16} strokeWidth={2.25} />

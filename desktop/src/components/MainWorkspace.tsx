@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowLeft,
@@ -12,6 +13,7 @@ import {
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
 import {
+  buildFallbackSessionContext,
   formatShortServerName,
   getSessionPromptDialog,
   isRemoteServerProfile,
@@ -32,6 +34,7 @@ import { AskQuestionDialog } from './AskQuestionDialog';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { BootstrapStatusOverlay } from './BootstrapStatusOverlay';
 import { ComposerBar, formatCompactModelChip } from './ComposerBar';
+import { ContextUsagePopover } from './ContextUsagePopover';
 import { GitDiffView } from './GitDiffView';
 import { PermissionBanner } from './PermissionBanner';
 import { ReportView } from './ReportView';
@@ -134,6 +137,10 @@ export const MainWorkspace: React.FC = React.memo(() => {
     serverEntry,
     turnsResp,
     inspector,
+    contextPopoverOpen,
+    sessionContextCached,
+    sessionContextLoading,
+    anyModalOverlayOpen,
     popBreadcrumb,
     jumpBreadcrumb,
     setViewTab,
@@ -142,6 +149,8 @@ export const MainWorkspace: React.FC = React.memo(() => {
     openSettingsModal,
     sendTuiAction,
     answerDialog,
+    setContextPopoverOpen,
+    fetchSessionContext,
   } = useWorkbenchStore(
     useShallow((s) => {
       const cacheKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
@@ -157,6 +166,17 @@ export const MainWorkspace: React.FC = React.memo(() => {
         serverEntry: s.servers[s.selectedServerId],
         turnsResp: s.turnsCache[cacheKey],
         inspector: s.inspectorCache[cacheKey],
+        contextPopoverOpen: s.contextPopoverOpen,
+        sessionContextCached: s.sessionContextCache[cacheKey],
+        sessionContextLoading: Boolean(s.sessionContextLoading[cacheKey]),
+        anyModalOverlayOpen:
+          s.memoryInsightsOpen ||
+          s.settingsModalOpen ||
+          s.commandPaletteOpen ||
+          s.addServerModalOpen ||
+          s.simModalOpen ||
+          s.helpModalOpen ||
+          s.spawnModalOpen,
         popBreadcrumb: s.popBreadcrumb,
         jumpBreadcrumb: s.jumpBreadcrumb,
         setViewTab: s.setViewTab,
@@ -165,6 +185,8 @@ export const MainWorkspace: React.FC = React.memo(() => {
         openSettingsModal: s.openSettingsModal,
         sendTuiAction: s.sendTuiAction,
         answerDialog: s.answerDialog,
+        setContextPopoverOpen: s.setContextPopoverOpen,
+        fetchSessionContext: s.fetchSessionContext,
       };
     }),
   );
@@ -268,12 +290,198 @@ export const MainWorkspace: React.FC = React.memo(() => {
     ? getCacheHitSeverity(displayMetrics.cache_hit_rate!)
     : 'good';
   const ctxTooltip = hasCtxPct ? buildContextTooltip(t, displayMetrics) : '';
+  const ctxButtonTitle = ctxTooltip
+    ? `${ctxTooltip} · ${t('context.clickToInspect')}`
+    : t('context.clickToInspect');
   const cacheTooltip = hasCacheHit ? buildCacheHitTooltip(t, displayMetrics) : '';
+
+  const topbarRef = useRef<HTMLElement | null>(null);
+  const ctxTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const ctxPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [ctxPopoverStyle, setCtxPopoverStyle] = useState<React.CSSProperties | undefined>(
+    undefined,
+  );
+
+  const closeContextPopover = useCallback(
+    (restoreFocus = false) => {
+      setContextPopoverOpen(false);
+      if (restoreFocus) {
+        ctxTriggerRef.current?.focus();
+      }
+    },
+    [setContextPopoverOpen],
+  );
+
+  // Close popover when switching server/session or opening a full-screen modal
+  useEffect(() => {
+    if (anyModalOverlayOpen && contextPopoverOpen) {
+      setContextPopoverOpen(false);
+    }
+  }, [anyModalOverlayOpen, contextPopoverOpen, setContextPopoverOpen]);
+
+  const prevCtxTargetRef = useRef(`${selectedServerId}::${activeSessionName}`);
+  useEffect(() => {
+    const nextTarget = `${selectedServerId}::${activeSessionName}`;
+    if (prevCtxTargetRef.current !== nextTarget) {
+      prevCtxTargetRef.current = nextTarget;
+      if (contextPopoverOpen) {
+        setContextPopoverOpen(false);
+      }
+    }
+  }, [selectedServerId, activeSessionName, contextPopoverOpen, setContextPopoverOpen]);
+
+  // Dismiss popover on outside click or Escape key
+  useEffect(() => {
+    if (!contextPopoverOpen) return;
+
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        ctxPopoverRef.current?.contains(target) ||
+        ctxTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setContextPopoverOpen(false);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      closeContextPopover(true);
+    };
+
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [contextPopoverOpen, closeContextPopover, setContextPopoverOpen]);
+
+  const updateCtxPopoverPosition = useCallback(() => {
+    const anchorEl = ctxTriggerRef.current ?? topbarRef.current;
+    if (!anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const edgePad = 10;
+    const popEl = ctxPopoverRef.current;
+    const popWidth =
+      popEl && popEl.getBoundingClientRect().width > 0
+        ? popEl.getBoundingClientRect().width
+        : Math.min(344, Math.max(240, vw - edgePad * 2));
+    const anchorLeft = ctxTriggerRef.current
+      ? rect.left
+      : rect.left + Math.min(220, rect.width * 0.25);
+    const maxLeft = Math.max(edgePad, vw - popWidth - edgePad);
+    const clampedLeft = Math.max(edgePad, Math.min(Math.round(anchorLeft), maxLeft));
+    const top = Math.max(edgePad, Math.round(rect.bottom + 6));
+    const maxHeight = Math.max(180, Math.floor(vh - top - edgePad));
+    setCtxPopoverStyle({
+      position: 'fixed',
+      top: `${top}px`,
+      left: `${clampedLeft}px`,
+      maxHeight: `${maxHeight}px`,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!contextPopoverOpen) {
+      setCtxPopoverStyle(undefined);
+      return;
+    }
+    updateCtxPopoverPosition();
+    window.addEventListener('resize', updateCtxPopoverPosition);
+    window.addEventListener('scroll', updateCtxPopoverPosition, true);
+    return () => {
+      window.removeEventListener('resize', updateCtxPopoverPosition);
+      window.removeEventListener('scroll', updateCtxPopoverPosition, true);
+    };
+  }, [contextPopoverOpen, updateCtxPopoverPosition, hasCtxPct]);
+
+  const handleToggleContextPopover = useCallback(() => {
+    if (contextPopoverOpen) {
+      setContextPopoverOpen(false);
+      return;
+    }
+    setContextPopoverOpen(true);
+    void fetchSessionContext(selectedServerId, activeSessionName);
+  }, [
+    contextPopoverOpen,
+    setContextPopoverOpen,
+    fetchSessionContext,
+    selectedServerId,
+    activeSessionName,
+  ]);
+
+  const handleRefreshContextPopover = useCallback(() => {
+    void fetchSessionContext(selectedServerId, activeSessionName);
+  }, [fetchSessionContext, selectedServerId, activeSessionName]);
+
+  const resolvedPopoverContextData = useMemo(() => {
+    if (sessionContextCached && sessionContextCached.session === activeSessionName) {
+      const hasLive =
+        isFiniteMetric(displayMetrics.context_pct) ||
+        isFiniteMetric(displayMetrics.context_tokens) ||
+        isFiniteMetric(displayMetrics.tokens_total);
+      const cachedTotal = isFiniteMetric(sessionContextCached.tokens_total)
+        ? sessionContextCached.tokens_total
+        : null;
+      const dispTotal = isFiniteMetric(displayMetrics.tokens_total)
+        ? displayMetrics.tokens_total
+        : null;
+      if (hasLive && dispTotal !== null && (cachedTotal === null || dispTotal > cachedTotal)) {
+        const ctxTokens = displayMetrics.context_tokens ?? sessionContextCached.context_tokens ?? null;
+        const ctxWindow = displayMetrics.context_window ?? sessionContextCached.context_window ?? null;
+        return {
+          ...sessionContextCached,
+          model: activeModel || sessionContextCached.model || '',
+          engine: activeEngine || sessionContextCached.engine || '',
+          context_pct: displayMetrics.context_pct ?? sessionContextCached.context_pct ?? null,
+          context_tokens: ctxTokens,
+          context_window: ctxWindow,
+          remaining_tokens:
+            isFiniteMetric(ctxTokens) && isFiniteMetric(ctxWindow) && ctxWindow > 0
+              ? Math.max(0, ctxWindow - ctxTokens)
+              : sessionContextCached.remaining_tokens ?? null,
+          cache_hit_rate:
+            displayMetrics.cache_hit_rate ?? sessionContextCached.cache_hit_rate ?? null,
+          tokens_total: dispTotal,
+          token_breakdown:
+            displayMetrics.token_breakdown ?? sessionContextCached.token_breakdown ?? null,
+          has_data: true,
+        };
+      }
+      return sessionContextCached;
+    }
+    return buildFallbackSessionContext(
+      selectedServerId,
+      activeSessionName,
+      useWorkbenchStore.getState(),
+    );
+  }, [
+    sessionContextCached,
+    activeSessionName,
+    selectedServerId,
+    displayMetrics,
+    activeModel,
+    activeEngine,
+  ]);
 
   return (
     <main className="main-workspace" aria-label={t('topbar.workspaceAria')}>
       {/* Slim Modern Single-Row Top Bar (fixed 48px, zero wrap, zero overlap) */}
       <header
+        ref={topbarRef}
         className="topbar"
         onDoubleClick={(e) => handleTitlebarDoubleClick(e)}
       >
@@ -375,16 +583,26 @@ export const MainWorkspace: React.FC = React.memo(() => {
               data-testid="topbar-session-metrics"
             >
               {hasCtxPct && (
-                <span
-                  className={`topbar-metric-pill mono ctx-${ctxSeverity}`}
+                <button
+                  ref={ctxTriggerRef}
+                  type="button"
+                  className={`topbar-metric-pill topbar-ctx-trigger mono ctx-${ctxSeverity}${
+                    contextPopoverOpen ? ' active' : ''
+                  }`}
                   data-testid="topbar-ctx-badge"
                   data-severity={ctxSeverity}
-                  title={ctxTooltip}
+                  aria-expanded={contextPopoverOpen}
+                  aria-haspopup="dialog"
+                  aria-controls={
+                    contextPopoverOpen ? 'topbar-context-popover' : undefined
+                  }
+                  title={ctxButtonTitle}
+                  onClick={handleToggleContextPopover}
                 >
                   {t('metrics.ctxBadge', {
                     pct: formatMetricPct(displayMetrics.context_pct!),
                   })}
-                </span>
+                </button>
               )}
               {hasCacheHit && (
                 <span
@@ -508,6 +726,23 @@ export const MainWorkspace: React.FC = React.memo(() => {
           <ShellDrawer />
         </div>
       </div>
+      {contextPopoverOpen &&
+        (() => {
+          const popoverNode = (
+            <ContextUsagePopover
+              sessionName={activeSessionName}
+              data={resolvedPopoverContextData}
+              loading={sessionContextLoading}
+              popoverRef={ctxPopoverRef}
+              style={ctxPopoverStyle}
+              onRefresh={handleRefreshContextPopover}
+              onClose={() => closeContextPopover(true)}
+            />
+          );
+          return typeof document !== 'undefined'
+            ? createPortal(popoverNode, document.body)
+            : popoverNode;
+        })()}
     </main>
   );
 });

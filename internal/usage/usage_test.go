@@ -565,3 +565,65 @@ func TestCollectTodaySummary_AutoIncludesActiveAgySecretaryWALAcrossMidnight(t *
 		t.Fatalf("expected 0.0735 USD, got %v", sum.ComputedUSD)
 	}
 }
+
+func TestCollectSessionContextWith5m1hCacheSplitAndCost(t *testing.T) {
+	root := t.TempDir()
+	cdir := filepath.Join(root, "claude")
+	proj := filepath.Join(cdir, "projects", "demo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	line := `{"type":"assistant","timestamp":"2026-12-30T07:00:00Z","message":{"id":"m-1","model":"claude-sonnet-4-6","usage":{"input_tokens":10000,"cache_creation_input_tokens":6000,"cache_creation":{"ephemeral_5m_input_tokens":4000,"ephemeral_1h_input_tokens":2000},"cache_read_input_tokens":84000,"output_tokens":2000}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(proj, "sess-ctx-1.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	col := NewCollector()
+	sc := col.CollectSessionContext(SessionCollectOptions{
+		Engine:     "claude",
+		SessionID:  "sess-ctx-1",
+		ClaudeDirs: []string{cdir},
+	}, nil)
+
+	if sc.Model != "claude-sonnet-4-6" {
+		t.Fatalf("expected model claude-sonnet-4-6, got %q", sc.Model)
+	}
+	if sc.ContextTokens == nil || *sc.ContextTokens != 100_000 {
+		t.Fatalf("expected context_tokens=100000, got %v", sc.ContextTokens)
+	}
+	if sc.ContextWindow == nil || *sc.ContextWindow != 200_000 {
+		t.Fatalf("expected context_window=200000, got %v", sc.ContextWindow)
+	}
+	if sc.RemainingTokens == nil || *sc.RemainingTokens != 100_000 {
+		t.Fatalf("expected remaining_tokens=100000, got %v", sc.RemainingTokens)
+	}
+	if sc.ContextPct == nil || *sc.ContextPct != 50.0 {
+		t.Fatalf("expected context_pct=50.0, got %v", sc.ContextPct)
+	}
+	if sc.CacheHitRate == nil || *sc.CacheHitRate != 84.0 {
+		t.Fatalf("expected cache_hit_rate=84.0, got %v", sc.CacheHitRate)
+	}
+	if sc.TokenBreakdown == nil || sc.TokenBreakdown.CacheCreation5mTokens != 4000 || sc.TokenBreakdown.CacheCreation1hTokens != 2000 {
+		t.Fatalf("expected 5m=4000 and 1h=2000 cache creation breakdown, got %+v", sc.TokenBreakdown)
+	}
+	// claude-sonnet-4-6 rates: [3, 3.75, 6, 0.30, 15] per 1M
+	// 10k*3 + 4k*3.75 + 2k*6 + 84k*0.30 + 2k*15 = (30000 + 15000 + 12000 + 25200 + 30000)/1e6 = 0.1122
+	if sc.EstimatedCostUSD == nil || math.Abs(*sc.EstimatedCostUSD-0.1122) > 1e-6 {
+		t.Fatalf("expected estimated_cost_usd=0.1122, got %v", sc.EstimatedCostUSD)
+	}
+
+	// Missing session returns empty context without inventing fields
+	empty := col.CollectSessionContext(SessionCollectOptions{
+		Engine:     "claude",
+		SessionID:  "nonexistent",
+		Model:      "claude-sonnet-4-6",
+		ClaudeDirs: []string{cdir},
+	}, nil)
+	if empty.ContextTokens != nil || empty.ContextPct != nil || empty.RemainingTokens != nil || empty.EstimatedCostUSD != nil || empty.TokenBreakdown != nil {
+		t.Fatalf("expected nil metrics for missing session, got %+v", empty)
+	}
+	if empty.Model != "claude-sonnet-4-6" {
+		t.Fatalf("expected fallback model preserved, got %q", empty.Model)
+	}
+}

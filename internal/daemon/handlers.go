@@ -25,6 +25,7 @@ import (
 
 var (
 	reSessionTurns     = regexp.MustCompile(`^/api/sessions/([^/]+)/turns$`)
+	reSessionContext   = regexp.MustCompile(`^/api/sessions/([^/]+)/context$`)
 	reSessionInspector = regexp.MustCompile(`^/api/sessions/([^/]+)/inspector$`)
 	reSessionCommands  = regexp.MustCompile(`^/api/sessions/([^/]+)/commands$`)
 	reSessionSend      = regexp.MustCompile(`^/api/sessions/([^/]+)/send$`)
@@ -431,6 +432,15 @@ func (d *Daemon) handleGET(w http.ResponseWriter, r *http.Request, path string) 
 		d.enrichTurnsWithLiveStream(sname, eng, meta, resp)
 		d.enrichTurnsWithMetrics(sname, eng, meta, resp)
 		writeJSON(w, r, http.StatusOK, resp)
+		return
+	}
+	if m := reSessionContext.FindStringSubmatch(path); len(m) == 2 {
+		sname := m[1]
+		if err := validateSessionName(sname); err != nil {
+			d.writeDomainError(w, r, err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, d.sessionContextSnapshot(sname))
 		return
 	}
 	if m := reSessionInspector.FindStringSubmatch(path); len(m) == 2 {
